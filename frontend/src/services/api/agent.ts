@@ -197,6 +197,36 @@ export const agentApi = {
     return res.json()
   },
 
+  /** 代码历史版本列表（V4） */
+  async listVersions(agentId: string): Promise<{ versions: Array<Record<string, unknown>> }> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/versions`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
+  /** 读取某个历史版本的代码（含与当前代码的 unified diff） */
+  async getVersion(agentId: string, seq: number): Promise<{ seq: number; code: string; diff: string }> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/versions/${seq}`)
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
+  /** 回滚到指定历史版本（写前会先快照当前代码） */
+  async rollbackVersion(agentId: string, seq: number): Promise<{ saved: string; rolled_back_to: number }> {
+    const res = await fetch(
+      `${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/versions/${seq}/rollback`,
+      { method: 'POST' },
+    )
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
   /**
    * 自动调试（SSE 流）：试运行 → LLM 分析 → 改代码 → 再试运行。
    * 事件回调与工具自动调试同构（debug_start/round_start/exec_result/

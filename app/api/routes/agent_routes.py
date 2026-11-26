@@ -700,6 +700,13 @@ async def register_agent(req: RegisterAgentRequest):
     # 保存生成的代码到 implementations 目录（已在注册前通过静态安全审查）。
     # 与 registry 条目同根：public 落系统用户目录（全员可用），private 落私有根。
     if req.code.strip():
+        # 覆盖已有 Agent 前先快照旧代码（新建时 _locate 返回 None，直接跳过）
+        _existing_impl = _locate_agent_impl_dir(registered_id)
+        if _existing_impl is not None:
+            from core.resource.versioning import VersionStore
+            from core.user_context import get_current_user_id
+            VersionStore(_existing_impl, "agent.py").snapshot(
+                "register", get_current_user_id())
         impl_dir = registry._get_impl_dir(visibility) / registered_id
         impl_dir.mkdir(parents=True, exist_ok=True)
         (impl_dir / "agent.py").write_text(req.code, encoding="utf-8")
@@ -878,8 +885,105 @@ async def save_agent_code(agent_id: str, req: SaveCodeRequest):
     # 优先写回原位置（内置资源就地更新）；不存在则写私有目录
     impl_dir = _locate_agent_impl_dir(agent_id) or (registry._get_impl_dir() / agent_id)
     impl_dir.mkdir(parents=True, exist_ok=True)
+    # 写前快照：把磁盘上的旧代码存成历史版本（内容未变时自动跳过）
+    from core.resource.versioning import VersionStore
+    from core.user_context import get_current_user_id
+    VersionStore(impl_dir, "agent.py").snapshot(
+        "save-code", get_current_user_id())
     (impl_dir / "agent.py").write_text(req.code, encoding="utf-8")
     return {"saved": agent_id}
+
+
+# ── 代码历史版本（V4）────────────────────────────────────────────
+
+def _agent_version_store(agent_id: str):
+    """定位 Agent 实现目录对应的版本仓库；实现不存在时 404。"""
+    from core.resource.versioning import VersionStore
+
+    impl_dir = _locate_agent_impl_dir(agent_id)
+    if impl_dir is None:
+        raise HTTPException(404, f"Agent 实现不存在: {agent_id}")
+    return VersionStore(impl_dir, "agent.py")
+
+
+def _agent_version_diff(store, code: str, seq: int) -> str:
+    """历史版本与当前代码的 unified diff（仅供前端展示）。"""
+    import difflib
+
+    current = ""
+    try:
+        current = store.code_path.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    return "".join(difflib.unified_diff(
+        current.splitlines(keepends=True),
+        code.splitlines(keepends=True),
+        fromfile="current", tofile=f"v{int(seq):06d}",
+    ))
+
+
+@router.get("/{agent_id}/versions")
+async def list_agent_versions(agent_id: str):
+    """列出 Agent 代码的历史版本（按 seq 升序）。"""
+    if not await registry.get(agent_id):
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    return {"versions": _agent_version_store(agent_id).list_versions()}
+
+
+@router.get("/{agent_id}/versions/{seq}")
+async def get_agent_version(agent_id: str, seq: int):
+    """读取某个历史版本的代码，并返回与当前代码的 unified diff。"""
+    if not await registry.get(agent_id):
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    store = _agent_version_store(agent_id)
+    try:
+        code = store.read(seq)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    return {"seq": seq, "code": code, "diff": _agent_version_diff(store, code, seq)}
+
+
+@router.post("/{agent_id}/versions/{seq}/rollback")
+async def rollback_agent_version(agent_id: str, seq: int):
+    """回滚到指定版本：先快照当前代码，再写回目标版本。"""
+    entry = await registry.get(agent_id)
+    if not entry:
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    from app.api.deps import ensure_can_touch_builtin
+    ensure_can_touch_builtin(entry.get("source"), action="回滚")
+
+    store = _agent_version_store(agent_id)
+    try:
+        code = store.read(seq)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+    # 历史代码可能早于当前安全规则：回滚同样过两道闸门（enforce 下拒绝）
+    from core.security.code_scan import scan_code
+    scan = scan_code(code)
+    if not scan.ok:
+        raise HTTPException(400, "历史版本未通过静态安全审查：\n" + "\n".join(scan.errors))
+    from core.security.review import gate as _review_gate
+    _blocks, _ = _review_gate(code, agent_id)
+    if _blocks:
+        raise HTTPException(400, "历史版本未通过代码安全审查：\n" + "\n".join(
+            f"- {v.message}（第 {v.line} 行）" for v in _blocks))
+
+    from core.user_context import get_current_user_id
+    store.snapshot("pre-rollback", get_current_user_id())
+    store.code_path.write_text(code, encoding="utf-8")
+    return {"saved": agent_id, "rolled_back_to": seq}
+
+
+@router.post("/{agent_id}/versions/{seq}/pin")
+async def pin_agent_version(agent_id: str, seq: int, req: dict):
+    """标记/取消标记版本；pinned 版本不会被保留策略淘汰。"""
+    if not await registry.get(agent_id):
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    pinned = bool((req or {}).get("pinned", True))
+    if not _agent_version_store(agent_id).pin(seq, pinned):
+        raise HTTPException(404, f"版本不存在: {seq}")
+    return {"seq": seq, "pinned": pinned}
 
 
 class SaveStep1Request(BaseModel):

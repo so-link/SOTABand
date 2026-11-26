@@ -411,6 +411,36 @@ export const toolApi = {
     return res.json()
   },
 
+  /** 代码历史版本列表（V4） */
+  async listVersions(toolId: string): Promise<{ versions: Array<Record<string, unknown>> }> {
+    const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/versions`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
+  /** 读取某个历史版本的代码（含与当前代码的 unified diff） */
+  async getVersion(toolId: string, seq: number): Promise<{ seq: number; code: string; diff: string }> {
+    const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/versions/${seq}`)
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
+  /** 回滚到指定历史版本（写前会先快照当前代码） */
+  async rollbackVersion(toolId: string, seq: number): Promise<{ saved: string; rolled_back_to: number }> {
+    const res = await fetch(
+      `${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/versions/${seq}/rollback`,
+      { method: 'POST' },
+    )
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
   /** fork 状态（覆盖层）：是否内置、是否已有我的副本、上游是否有更新 */
   async getForkStatus(toolId: string): Promise<{
     is_builtin: boolean

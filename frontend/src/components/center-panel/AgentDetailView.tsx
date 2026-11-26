@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import {
-  Bot, Send, Play, Square, RefreshCw, Loader2, FileText, FileCode, X, Pencil, Save, Eraser, Database, Download,
+  Bot, Send, Play, Square, RefreshCw, Loader2, FileText, FileCode, X, Pencil, Save, Eraser, Database, Download, History,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -130,6 +130,11 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
   const [draftCode, setDraftCode] = useState('')
   const [isSaving, setIsSaving] = useState(false)
   const [saveMsg, setSaveMsg] = useState('')
+  // 代码历史版本（V4）
+  const [showVersions, setShowVersions] = useState(false)
+  const [versions, setVersions] = useState<Array<Record<string, unknown>>>([])
+  const [versionPreview, setVersionPreview] = useState<{ seq: number; code: string; diff?: string } | null>(null)
+  const [versionBusy, setVersionBusy] = useState(false)
 
   // 覆盖层（fork）状态：内置 Agent 要修改先复制为私有副本；null=非内置/未知
   const [forkStatus, setForkStatus] = useState<{
@@ -388,6 +393,46 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
       setIsSaving(false)
       setTimeout(() => setSaveMsg(''), 3000)
     }
+  }
+
+  const openVersions = async () => {
+    if (!agent) return
+    setVersionBusy(true)
+    try {
+      const data = await agentApi.listVersions(agent.id)
+      setVersions(data.versions || [])
+      setShowVersions(true)
+    } catch (e) { setSaveMsg(`加载历史失败: ${String(e)}`) } finally { setVersionBusy(false) }
+  }
+
+  const previewVersion = async (seq: number) => {
+    if (!agent) return
+    setVersionBusy(true)
+    try {
+      const data = await agentApi.getVersion(agent.id, seq)
+      setVersionPreview(data)
+    } catch (e) { setSaveMsg(`读取版本失败: ${String(e)}`) } finally { setVersionBusy(false) }
+  }
+
+  const rollbackTo = async (seq: number) => {
+    if (!agent) return
+    if (!(await ensurePrivateCopy())) return
+    const ok = await confirmDialog({
+      title: '回滚代码',
+      description: `确定回滚到版本 v${String(seq).padStart(6, '0')}？当前代码会先保存为历史版本，回滚可再撤销。`,
+    })
+    if (!ok) return
+    setVersionBusy(true)
+    try {
+      await agentApi.rollbackVersion(agent.id, seq)
+      const data = await agentApi.listVersions(agent.id)
+      setVersions(data.versions || [])
+      const restored = await agentApi.getVersion(agent.id, seq)
+      setCode(restored.code)
+      setDraftCode(restored.code)
+      setVersionPreview(null)
+      setSaveMsg(running ? '已回滚，重启后生效' : '已回滚')
+    } catch (e) { setSaveMsg(`回滚失败: ${String(e)}`) } finally { setVersionBusy(false) }
   }
 
   const handleEditInEditor = async () => {
@@ -919,6 +964,15 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
                       {isSaving ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Save className="h-2.5 w-2.5" />}
                       保存代码
                     </button>
+                    <button
+                      data-testid="agent-versions-toggle"
+                      onClick={() => void openVersions()}
+                      disabled={versionBusy}
+                      className="flex items-center gap-1 text-[12px] px-1.5 py-0.5 rounded border border-maia-border text-maia-text-muted hover:text-maia-accent disabled:opacity-40"
+                    >
+                      {versionBusy ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <History className="h-2.5 w-2.5" />}
+                      历史版本
+                    </button>
                     <button onClick={() => setShowCode(false)}><X className="h-3 w-3 text-maia-text-muted" /></button>
                   </div>
                 </div>
@@ -934,6 +988,46 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
                   <pre className="text-[13px] font-mono leading-[22px] text-maia-text whitespace-pre-wrap bg-maia-bg rounded p-3 border border-maia-border">
                     {code || '加载中...'}
                   </pre>
+                )}
+                {showVersions && (
+                  <div data-testid="agent-versions-panel" className="mt-3 rounded-lg border border-maia-border bg-maia-surface p-2">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[12px] font-medium text-maia-text-secondary">代码历史</span>
+                      <button onClick={() => { setShowVersions(false); setVersionPreview(null) }}>
+                        <X className="h-3 w-3 text-maia-text-muted" />
+                      </button>
+                    </div>
+                    <div className="max-h-36 overflow-auto divide-y divide-maia-border-light">
+                      {versions.length === 0 && (
+                        <p className="text-[12px] text-maia-text-muted py-1">暂无历史版本（下次保存前会生成）</p>
+                      )}
+                      {versions.slice().reverse().map((v) => {
+                        const seq = Number(v.seq)
+                        return (
+                          <div key={seq} className="flex items-center gap-2 py-1 text-[12px]">
+                            <span className="font-mono text-maia-text-muted">v{String(seq).padStart(6, '0')}</span>
+                            <span className="text-maia-text-muted truncate">{String(v.created_at || '')}</span>
+                            <span className="text-maia-text-muted">{String(v.source || '')}</span>
+                            {v.pinned ? <span className="text-[11px] text-maia-success">保留</span> : null}
+                            <button className="ml-auto text-maia-accent hover:underline" onClick={() => void previewVersion(seq)}>查看</button>
+                            <button className="text-maia-warning hover:underline" onClick={() => void rollbackTo(seq)}>回滚</button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                    {versionPreview && (
+                      <div className="mt-2">
+                        <div className="mb-1 text-[11px] text-maia-text-muted">
+                          {versionPreview.diff
+                            ? `与当前代码的差异（current → v${String(versionPreview.seq).padStart(6, '0')}）`
+                            : `版本 v${String(versionPreview.seq).padStart(6, '0')} 代码`}
+                        </div>
+                        <pre data-testid="agent-version-preview" className="max-h-40 overflow-auto rounded bg-maia-code-bg p-2 text-[12px] font-mono text-maia-code-text whitespace-pre">
+                          {versionPreview.diff || versionPreview.code}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
                 )}
               </CardBody>
             </Card>

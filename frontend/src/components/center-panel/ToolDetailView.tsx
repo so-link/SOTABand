@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import {
   Wrench, FileCode, FileText, X, Play, Loader2, Download,
   CheckCheck, Save, Bot, Code, Pencil, Plus, Square,
-  Database,
+  Database, History,
 } from 'lucide-react'
 import { FileSelect } from '@/components/ui/file-select'
 import { DataFilePicker } from '@/components/ui/data-file-picker'
@@ -94,6 +94,11 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   const [forkStatus, setForkStatus] = useState<ForkStatus | null>(null)
   const [detailSource, setDetailSource] = useState<string | null>(null)
   const [forkBusy, setForkBusy] = useState(false)
+  // 代码历史版本（V4）
+  const [showVersions, setShowVersions] = useState(false)
+  const [versions, setVersions] = useState<Array<Record<string, unknown>>>([])
+  const [versionPreview, setVersionPreview] = useState<{ seq: number; code: string; diff?: string } | null>(null)
+  const [versionBusy, setVersionBusy] = useState(false)
 
   // AI 修改 + 自动调试状态
   const [modifyRequest, setModifyRequest] = useState('')
@@ -317,7 +322,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   }
 
   const runTests = async () => {
-    if (!editedCode.trim()) return
+    if (!tool || !editedCode.trim()) return
     setIsTesting(true)
     setError(null)
     setTestResults(null)
@@ -370,7 +375,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   }
 
   const updateCode = async () => {
-    if (!editedCode.trim()) return
+    if (!tool || !editedCode.trim()) return
     if (!(await ensurePrivateCopy())) return
     setIsUpdating(true)
     setError(null)
@@ -385,6 +390,45 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
       setTestResults(null)
     } catch (e) { setError(String(e)) }
     setIsUpdating(false)
+  }
+
+  const openVersions = async () => {
+    if (!tool) return
+    setVersionBusy(true)
+    try {
+      const data = await toolApi.listVersions(tool.id)
+      setVersions(data.versions || [])
+      setShowVersions(true)
+    } catch (e) { setError(String(e)) } finally { setVersionBusy(false) }
+  }
+
+  const previewVersion = async (seq: number) => {
+    if (!tool) return
+    setVersionBusy(true)
+    try {
+      const data = await toolApi.getVersion(tool.id, seq)
+      setVersionPreview(data)
+    } catch (e) { setError(String(e)) } finally { setVersionBusy(false) }
+  }
+
+  const rollbackTo = async (seq: number) => {
+    if (!tool) return
+    const ok = await confirmDialog({
+      title: '回滚代码',
+      description: `确定回滚到版本 v${String(seq).padStart(6, '0')}？当前代码会先保存为历史版本，回滚可再撤销。`,
+    })
+    if (!ok) return
+    setVersionBusy(true)
+    try {
+      await toolApi.rollbackVersion(tool.id, seq)
+      const data = await toolApi.listVersions(tool.id)
+      setVersions(data.versions || [])
+      const restored = await toolApi.getVersion(tool.id, seq)
+      setCode(restored.code)
+      setEditedCode(restored.code)
+      setCodeModified(false)
+      setVersionPreview(null)
+    } catch (e) { setError(String(e)) } finally { setVersionBusy(false) }
   }
 
   const passed = (testResults?.passed as string[]) || []
@@ -696,7 +740,49 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
                       {isTesting ? <><Loader2 className="h-3 w-3 animate-spin" />测试中</> : <><Play className="h-3 w-3" />沙箱测试</>}</Button>
                     <Button size="sm" onClick={updateCode} disabled={isUpdating || !codeModified || failed.length > 0}>
                       {isUpdating ? <><Loader2 className="h-3 w-3 animate-spin" />更新中</> : <><Save className="h-3 w-3" />更新代码</>}</Button>
+                    <Button data-testid="tool-versions-toggle" size="sm" variant="outline" onClick={() => void openVersions()} disabled={versionBusy}>
+                      {versionBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <History className="h-3 w-3" />}历史版本</Button>
                   </div>
+                  {showVersions && (
+                    <div data-testid="tool-versions-panel" className="mt-2 rounded-lg border border-maia-border bg-maia-surface p-2 shrink-0">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-[12px] font-medium text-maia-text-secondary">代码历史</span>
+                        <button onClick={() => { setShowVersions(false); setVersionPreview(null) }}>
+                          <X className="h-3 w-3 text-maia-text-muted" />
+                        </button>
+                      </div>
+                      <div className="max-h-36 overflow-auto divide-y divide-maia-border-light">
+                        {versions.length === 0 && (
+                          <p className="text-[12px] text-maia-text-muted py-1">暂无历史版本（下次保存前会生成）</p>
+                        )}
+                        {versions.slice().reverse().map((v) => {
+                          const seq = Number(v.seq)
+                          return (
+                            <div key={seq} className="flex items-center gap-2 py-1 text-[12px]">
+                              <span className="font-mono text-maia-text-muted">v{String(seq).padStart(6, '0')}</span>
+                              <span className="text-maia-text-muted truncate">{String(v.created_at || '')}</span>
+                              <span className="text-maia-text-muted">{String(v.source || '')}</span>
+                              {v.pinned ? <span className="text-[11px] text-maia-success">保留</span> : null}
+                              <button className="ml-auto text-maia-accent hover:underline" onClick={() => void previewVersion(seq)}>查看</button>
+                              <button className="text-maia-warning hover:underline" onClick={() => void rollbackTo(seq)}>回滚</button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                      {versionPreview && (
+                        <div className="mt-2">
+                          <div className="mb-1 text-[11px] text-maia-text-muted">
+                            {versionPreview.diff
+                              ? `与当前代码的差异（current → v${String(versionPreview.seq).padStart(6, '0')}）`
+                              : `版本 v${String(versionPreview.seq).padStart(6, '0')} 代码`}
+                          </div>
+                          <pre data-testid="tool-version-preview" className="max-h-40 overflow-auto rounded bg-maia-code-bg p-2 text-[12px] font-mono text-maia-code-text whitespace-pre">
+                            {versionPreview.diff || versionPreview.code}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {testResults && (<div className="mt-2 space-y-1 shrink-0">
                     {passed.map((m, i) => <div key={i} className="text-[12px] text-maia-success flex items-center gap-1"><CheckCheck className="h-3 w-3" />{m}</div>)}
                     {failed.map((m, i) => <div key={i} className="text-[12px] text-maia-danger flex items-center gap-1"><X className="h-3 w-3" />{m}</div>)}
