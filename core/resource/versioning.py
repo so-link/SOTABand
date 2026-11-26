@@ -34,14 +34,32 @@ from pathlib import Path
 DEFAULT_KEEP = 20
 
 
+def line_of(impl_dir: str | Path) -> str:
+    """该实现目录属于哪条版本线：``system``（公共层）/ ``local``（用户私有层）。
+
+    版本物理上已经分层（公共层在 100，副本在各自 home），这里只是把层
+    写成 meta 字段，供前端区分「上游历史」与「本地历史」。
+    """
+    try:
+        from core.resource import paths
+
+        Path(impl_dir).resolve().relative_to(paths.system_root().resolve())
+        return "system"
+    except Exception:
+        return "local"
+
+
 class VersionStore:
     """某个实现目录的代码版本管理。"""
 
     def __init__(self, impl_dir: str | Path, filename: str = "tool.py",
-                 keep: int = DEFAULT_KEEP):
+                 keep: int = DEFAULT_KEEP, line: str | None = None,
+                 based_on: str | None = None):
         self.impl_dir = Path(impl_dir)
         self.filename = filename
         self.keep = max(1, int(keep))
+        self.line = line or line_of(self.impl_dir)
+        self.based_on = based_on or ""
         self.root = self.impl_dir / "versions"
 
     @property
@@ -101,6 +119,8 @@ class VersionStore:
             "size": len(data),
             "pinned": False,
             "message": str(message or ""),
+            "line": self.line,
+            "based_on": self.based_on,
         }
         (vdir / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

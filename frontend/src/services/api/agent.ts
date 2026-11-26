@@ -164,6 +164,37 @@ export const agentApi = {
     return res.json()
   },
 
+  /** 上游 vs 本地副本的三方差异（fork 基准 → 上游 / 本地） */
+  async forkDiff(agentId: string): Promise<{
+    base_available: boolean
+    files: Array<Record<string, unknown>>
+  }> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/fork-diff`)
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
+  /** 把上游选中的文件同步到私有副本；本地改动默认受保护 */
+  async forkSync(agentId: string, files: string[], force = false): Promise<{
+    synced: string[]
+    skipped: Array<Record<string, unknown>>
+    conflicts: Array<Record<string, unknown>>
+  }> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/fork-sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files, force }),
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
   /** 把内置 Agent 复制为我的私有副本（已存在则按当前内置重新复制） */
   async fork(agentId: string): Promise<{ forked: string; files: number }> {
     const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/fork`, { method: 'POST' })

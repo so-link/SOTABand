@@ -705,8 +705,10 @@ async def register_agent(req: RegisterAgentRequest):
         if _existing_impl is not None:
             from core.resource.versioning import VersionStore
             from core.user_context import get_current_user_id
-            VersionStore(_existing_impl, "agent.py").snapshot(
-                "register", get_current_user_id())
+            VersionStore(
+                _existing_impl, "agent.py",
+                based_on=str(((_prev or {}).get("forked_from") or {}).get("builtin_hash") or ""),
+            ).snapshot("register", get_current_user_id())
         impl_dir = registry._get_impl_dir(visibility) / registered_id
         impl_dir.mkdir(parents=True, exist_ok=True)
         (impl_dir / "agent.py").write_text(req.code, encoding="utf-8")
@@ -888,8 +890,10 @@ async def save_agent_code(agent_id: str, req: SaveCodeRequest):
     # 写前快照：把磁盘上的旧代码存成历史版本（内容未变时自动跳过）
     from core.resource.versioning import VersionStore
     from core.user_context import get_current_user_id
-    VersionStore(impl_dir, "agent.py").snapshot(
-        "save-code", get_current_user_id())
+    VersionStore(
+        impl_dir, "agent.py",
+        based_on=str((entry.get("forked_from") or {}).get("builtin_hash") or ""),
+    ).snapshot("save-code", get_current_user_id())
     (impl_dir / "agent.py").write_text(req.code, encoding="utf-8")
     return {"saved": agent_id}
 
@@ -1020,18 +1024,27 @@ async def get_agent_fork_status(agent_id: str):
     in_private = _fork.exists_in_private("agents", agent_id)
     forked_from = entry.get("forked_from") or {}
     upstream_changed = False
-    up_root = _fork.upstream_root("agents", agent_id)
-    if in_builtin and in_private and forked_from.get("builtin_hash") and up_root is not None:
-        upstream_changed = (
-            _fork.content_hash(up_root, "agents", agent_id)
-            != forked_from["builtin_hash"]
-        )
+    base_available = False
+    if in_builtin and in_private:
+        # 有 fork-base：文件级三方对比；旧副本退回聚合哈希
+        try:
+            diff = _fork.compare_line("agents", agent_id)
+            base_available = bool(diff.get("base_available"))
+            upstream_changed = any(f.get("upstream_changed") for f in diff["files"])
+        except Exception:
+            up_root = _fork.upstream_root("agents", agent_id)
+            if forked_from.get("builtin_hash") and up_root is not None:
+                upstream_changed = (
+                    _fork.content_hash(up_root, "agents", agent_id)
+                    != forked_from["builtin_hash"]
+                )
     return {
         "is_builtin": in_builtin,
         "has_copy": in_private,
         "forked": bool(forked_from) and in_private,
         "forked_from": forked_from or None,
         "upstream_changed": upstream_changed,
+        "base_available": base_available,
     }
 
 
@@ -1045,6 +1058,8 @@ async def fork_agent(agent_id: str):
         raise HTTPException(400, "该 Agent 不是公共 Agent（本就是用户资源，直接编辑即可）")
 
     n = _fork.fork_copy("agents", agent_id)
+    # fork 基准快照：三方对比（base/upstream/local）的依据
+    _fork.snapshot_fork_base("agents", agent_id)
     from datetime import datetime as _dt
     await registry.update(agent_id, {
         "forked_from": {
@@ -1054,6 +1069,53 @@ async def fork_agent(agent_id: str):
         }
     })
     return {"forked": agent_id, "files": n}
+
+
+class AgentForkSyncRequest(BaseModel):
+    """把上游选中的文件同步到私有副本。"""
+    files: list[str] = []
+    force: bool = False
+
+
+@router.get("/{agent_id}/fork-diff")
+async def agent_fork_diff(agent_id: str):
+    """上游 vs 本地副本的三方差异（按文件，含 unified diff）。"""
+    from core.resource import fork as _fork
+
+    entry = await _visible_agent(agent_id)
+    if not entry:
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    if not _fork.exists_in_private("agents", agent_id):
+        raise HTTPException(400, "该 Agent 没有私有副本，无法对比")
+    try:
+        return _fork.compare_line("agents", agent_id)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/{agent_id}/fork-sync")
+async def agent_fork_sync(agent_id: str, req: AgentForkSyncRequest):
+    """把上游选中的文件同步到私有副本；本地改动默认受保护。"""
+    from app.api.deps import ensure_can_touch_builtin
+    from core.resource import fork as _fork
+
+    entry = await _visible_agent(agent_id)
+    if not entry:
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    ensure_can_touch_builtin(entry.get("source"), action="同步上游")
+    if not req.files:
+        raise HTTPException(400, "files 不能为空")
+
+    impl_dir = _locate_agent_impl_dir(agent_id)
+    if impl_dir is not None and (impl_dir / "agent.py").is_file():
+        from core.resource.versioning import VersionStore
+        from core.user_context import get_current_user_id
+        VersionStore(impl_dir, "agent.py").snapshot(
+            "pre-sync", get_current_user_id())
+    try:
+        return _fork.sync_files("agents", agent_id, req.files, force=req.force)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
 
 
 @router.delete("/{agent_id}/fork")

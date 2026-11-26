@@ -135,6 +135,10 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
   const [versions, setVersions] = useState<Array<Record<string, unknown>>>([])
   const [versionPreview, setVersionPreview] = useState<{ seq: number; code: string; diff?: string } | null>(null)
   const [versionBusy, setVersionBusy] = useState(false)
+  // V5 上游差异（fork 基准 → 上游 / 本地）
+  const [forkDiff, setForkDiff] = useState<{ base_available: boolean; files: Array<Record<string, unknown>> } | null>(null)
+  const [forkDiffBusy, setForkDiffBusy] = useState(false)
+  const [forkSyncMsg, setForkSyncMsg] = useState('')
 
   // 覆盖层（fork）状态：内置 Agent 要修改先复制为私有副本；null=非内置/未知
   const [forkStatus, setForkStatus] = useState<{
@@ -516,6 +520,31 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     setForkBusy(false)
   }
 
+  const openForkDiff = async () => {
+    if (!agent) return
+    setForkDiffBusy(true)
+    try {
+      setForkDiff(await agentApi.forkDiff(agent.id))
+      setForkSyncMsg('')
+    } catch (e) { await alertDialog('读取上游差异失败', String(e)) } finally { setForkDiffBusy(false) }
+  }
+
+  const syncForkFile = async (path: string, force = false) => {
+    if (!agent) return
+    setForkDiffBusy(true)
+    try {
+      const r = await agentApi.forkSync(agent.id, [path], force)
+      if (r.conflicts?.length) {
+        setForkSyncMsg(`冲突：${path} 本地也改过，确认后用「强制覆盖」`)
+      } else if (r.synced?.length) {
+        setForkSyncMsg(`已同步 ${path}`)
+        setForkDiff(await agentApi.forkDiff(agent.id))
+      } else {
+        setForkSyncMsg(`未同步 ${path}（上游无变化）`)
+      }
+    } catch (e) { setForkSyncMsg(`同步失败: ${String(e)}`) } finally { setForkDiffBusy(false) }
+  }
+
   // 来源徽章（公共/系统、我的副本、我的 Agent）——span 而非 Badge：需要 title 悬浮解释
   const forkBadge = (() => {
     if (forkStatus?.is_builtin) {
@@ -785,6 +814,17 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
             )}
             {forkStatus?.upstream_changed && (
               <button
+                onClick={() => void openForkDiff()}
+                disabled={forkDiffBusy}
+                title="查看上游改了什么、本地改了什么；可按文件选择性同步"
+                className="inline-flex items-center h-7 px-2.5 rounded text-[12px] whitespace-nowrap border border-maia-border text-maia-text-muted hover:bg-maia-sidebar-hover hover:text-maia-text transition-colors shrink-0 disabled:opacity-40"
+              >
+                {forkDiffBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                上游差异
+              </button>
+            )}
+            {forkStatus?.upstream_changed && (
+              <button
                 onClick={handleRefork}
                 disabled={forkBusy}
                 title="内置版本已被更新（例如系统升级）。重新复制会以最新内置内容覆盖我的副本"
@@ -820,6 +860,55 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
             </a>
           </div>
         </div>
+        {forkDiff && (
+          <div className="px-3 py-2 border-t border-maia-border/60 max-h-64 overflow-auto">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-[12px] font-medium text-maia-text-secondary">
+                上游差异（fork 基准 → 当前上游 / 当前本地）
+              </span>
+              <button onClick={() => setForkDiff(null)}>
+                <X className="h-3 w-3 text-maia-text-muted" />
+              </button>
+            </div>
+            {!forkDiff.base_available && (
+              <p className="text-[12px] text-maia-warning mb-1">
+                该副本创建于 V5 之前，缺少基准快照，只能展示当前差异；可重新复制副本后再对比。
+              </p>
+            )}
+            {forkDiff.files.filter((f) => String(f.status) !== 'unchanged').map((f) => {
+              const status = String(f.status)
+              const label: Record<string, string> = {
+                upstream: '上游已改', local: '本地已改', both: '双方都改',
+                same: '内容一致', unknown: '无法判断',
+                local_added: '本地新增', upstream_added: '上游新增',
+              }
+              return (
+                <div key={String(f.path)} className="py-1 border-t border-maia-border-light">
+                  <div className="flex items-center gap-2 text-[12px]">
+                    <span className="font-mono text-maia-text-muted truncate">{String(f.path)}</span>
+                    <span className={status === 'both' ? 'text-maia-danger' : status === 'upstream' ? 'text-maia-warning' : 'text-maia-text-muted'}>
+                      {label[status] || status}
+                    </span>
+                    {(status === 'upstream' || status === 'both' || status === 'unknown') && (
+                      <button className="ml-auto text-maia-accent hover:underline"
+                        onClick={() => void syncForkFile(String(f.path))}>同步上游</button>
+                    )}
+                    {status === 'both' && (
+                      <button className="text-maia-warning hover:underline"
+                        onClick={() => void syncForkFile(String(f.path), true)}>强制覆盖</button>
+                    )}
+                  </div>
+                  {typeof f.upstream_diff === 'string' && f.upstream_diff && (
+                    <pre className="mt-1 max-h-32 overflow-auto rounded bg-maia-code-bg p-2 text-[12px] font-mono text-maia-code-text whitespace-pre">
+                      {f.upstream_diff}
+                    </pre>
+                  )}
+                </div>
+              )
+            })}
+            {forkSyncMsg && <p className="mt-1 text-[12px] text-maia-text-muted">{forkSyncMsg}</p>}
+          </div>
+        )}
         <div className="flex items-center gap-1 px-3 h-9 border-t border-maia-border/60 overflow-x-auto">
           {hasDemand && (
             <button

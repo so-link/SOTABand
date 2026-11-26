@@ -683,8 +683,10 @@ async def register_tool(req: RegisterToolRequest):
     if _existing_impl is not None:
         from core.resource.versioning import VersionStore
         from core.user_context import get_current_user_id
-        VersionStore(_existing_impl, "tool.py").snapshot(
-            "register", get_current_user_id())
+        VersionStore(
+            _existing_impl, "tool.py",
+            based_on=str(((_prev or {}).get("forked_from") or {}).get("builtin_hash") or ""),
+        ).snapshot("register", get_current_user_id())
     tool_id = await registry.register(resource)
 
     # 需求描述/参考代码：编辑已有工具时（含内置工具）就地更新原文件，
@@ -2093,8 +2095,10 @@ async def save_code(tool_id: str, req: dict):
     # 写前快照：把磁盘上的旧代码存成历史版本（内容未变时自动跳过）
     from core.resource.versioning import VersionStore
     from core.user_context import get_current_user_id
-    VersionStore(impl_dir, "tool.py").snapshot(
-        "save-code", get_current_user_id())
+    VersionStore(
+        impl_dir, "tool.py",
+        based_on=str((entry.get("forked_from") or {}).get("builtin_hash") or ""),
+    ).snapshot("save-code", get_current_user_id())
     (impl_dir / "tool.py").write_text(code, encoding="utf-8")
     return {"saved": tool_id}
 
@@ -2294,18 +2298,28 @@ async def get_fork_status(tool_id: str):
     in_private = _fork.exists_in_private("tools", tool_id)
     forked_from = entry.get("forked_from") or {}
     upstream_changed = False
-    up_root = _fork.upstream_root("tools", tool_id)
-    if in_builtin and in_private and forked_from.get("builtin_hash") and up_root is not None:
-        upstream_changed = (
-            _fork.content_hash(up_root, "tools", tool_id)
-            != forked_from["builtin_hash"]
-        )
+    base_available = False
+    if in_builtin and in_private:
+        # 有 fork-base：按文件级三方对比，能区分“上游改了”与“本地改了”；
+        # 旧副本没有基准：退回聚合哈希（只知道上游变了，不知道变在哪）。
+        try:
+            diff = _fork.compare_line("tools", tool_id)
+            base_available = bool(diff.get("base_available"))
+            upstream_changed = any(f.get("upstream_changed") for f in diff["files"])
+        except Exception:
+            up_root = _fork.upstream_root("tools", tool_id)
+            if forked_from.get("builtin_hash") and up_root is not None:
+                upstream_changed = (
+                    _fork.content_hash(up_root, "tools", tool_id)
+                    != forked_from["builtin_hash"]
+                )
     return {
         "is_builtin": in_builtin,
         "has_copy": in_private,
         "forked": bool(forked_from) and in_private,
         "forked_from": forked_from or None,
         "upstream_changed": upstream_changed,
+        "base_available": base_available,
     }
 
 
@@ -2321,6 +2335,9 @@ async def fork_tool(tool_id: str):
         raise HTTPException(400, "该工具不是公共资源（本就是用户资源，直接编辑即可）")
 
     n = _fork.fork_copy("tools", tool_id)
+    # fork 基准快照：三方对比（base/upstream/local）的依据。必须放在
+    # fork_copy 之后——fork_copy 会清掉旧副本与旧基准。
+    _fork.snapshot_fork_base("tools", tool_id)
     # registry 条目落私有并记 fork 血缘；param_meta 等字段原样带走。
     # 用 fork_copy 后「当前上游内容」的哈希做基准——上游比对以此为锚。
     from datetime import datetime as _dt
@@ -2332,6 +2349,54 @@ async def fork_tool(tool_id: str):
         }
     })
     return {"forked": tool_id, "files": n}
+
+
+class ForkSyncRequest(BaseModel):
+    """把上游选中的文件同步到私有副本。"""
+    files: list[str] = []
+    force: bool = False
+
+
+@router.get("/{tool_id}/fork-diff")
+async def tool_fork_diff(tool_id: str):
+    """上游 vs 本地副本的三方差异（按文件，含 unified diff）。"""
+    from core.resource import fork as _fork
+
+    entry = await registry.get(tool_id)
+    if not entry:
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    if not _fork.exists_in_private("tools", tool_id):
+        raise HTTPException(400, "该工具没有私有副本，无法对比")
+    try:
+        return _fork.compare_line("tools", tool_id)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/{tool_id}/fork-sync")
+async def tool_fork_sync(tool_id: str, req: ForkSyncRequest):
+    """把上游选中的文件同步到私有副本；本地改动默认受保护。"""
+    from app.api.deps import ensure_can_touch_builtin
+    from core.resource import fork as _fork
+
+    entry = await registry.get(tool_id)
+    if not entry:
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    ensure_can_touch_builtin(entry.get("source"), action="同步上游")
+    if not req.files:
+        raise HTTPException(400, "files 不能为空")
+
+    # 同步前先把当前代码存一份，误覆盖也能从历史回滚
+    impl_dir = registry.find_impl_dir(tool_id)
+    if impl_dir is not None and (impl_dir / "tool.py").is_file():
+        from core.resource.versioning import VersionStore
+        from core.user_context import get_current_user_id
+        VersionStore(impl_dir, "tool.py").snapshot(
+            "pre-sync", get_current_user_id())
+    try:
+        return _fork.sync_files("tools", tool_id, req.files, force=req.force)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
 
 
 @router.delete("/{tool_id}/fork")

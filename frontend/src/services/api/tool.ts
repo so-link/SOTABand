@@ -445,9 +445,41 @@ export const toolApi = {
     forked: boolean
     forked_from: { forked_at: string; builtin_hash: string } | null
     upstream_changed: boolean
+    base_available?: boolean
   }> {
     const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/fork-status`)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
+  /** 上游 vs 本地副本的三方差异（fork 基准 → 上游 / 本地） */
+  async forkDiff(toolId: string): Promise<{
+    base_available: boolean
+    files: Array<Record<string, unknown>>
+  }> {
+    const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/fork-diff`)
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
+  /** 把上游选中的文件同步到私有副本；本地改动默认受保护 */
+  async forkSync(toolId: string, files: string[], force = false): Promise<{
+    synced: string[]
+    skipped: Array<Record<string, unknown>>
+    conflicts: Array<Record<string, unknown>>
+  }> {
+    const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/fork-sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files, force }),
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
     return res.json()
   },
 
