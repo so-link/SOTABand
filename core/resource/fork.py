@@ -18,6 +18,7 @@ import shutil
 from pathlib import Path
 
 from core.resource import paths
+from core.user_paths import SYSTEM_UID, current_uid
 
 # 复制/哈希时排除的目录：虚拟环境、缓存与**运行时元数据**不属于资源内容。
 # versions/ 是 V4 的本地历史，fork-base/ 是 V5 的 fork 基准快照——两者都
@@ -294,6 +295,47 @@ def exists_in_private(space: str, resource_id: str) -> bool:
     return bool(iter_resource_files(paths.private_root(), space, resource_id))
 
 
+def owner_of(entry: dict, space: str, resource_id: str) -> str:
+    """资源作者 uid。
+
+    - 有条目 owner：以它为准（fork 不改变作者）；
+    - 缺 owner 的历史条目：有上游 → 系统用户，否则视为当前用户所有。
+    """
+    owner = str((entry or {}).get("owner") or "").strip()
+    if owner:
+        return owner
+    if exists_in_upstream(space, resource_id):
+        return SYSTEM_UID
+    return current_uid()
+
+
+def is_owner(entry: dict, space: str, resource_id: str) -> bool:
+    """当前身份是否是该资源的作者（与「是否有副本」无关）。"""
+    return owner_of(entry, space, resource_id) == current_uid()
+
+
+def has_private_copy(space: str, resource_id: str) -> bool:
+    """当前用户是否真的有一份独立的私有副本。
+
+    关键：不能只看 ``private_root()`` 下有没有文件——系统用户（uid=100）的
+    私有根就是系统根，会把公共资源误判成副本。这里比较实现目录的物理路径：
+    私有实现与上游实现是同一个目录时，说明仍在公共层，没有副本。
+    """
+    up_root = upstream_root(space, resource_id)
+    if up_root is None:
+        return False
+    private_impl = _impl_dir(paths.private_root(), space, resource_id)
+    upstream_impl = _impl_dir(up_root, space, resource_id)
+    if not private_impl.is_dir():
+        return False
+    if not any(p.is_file() for p in private_impl.rglob("*")):
+        return False
+    try:
+        return private_impl.resolve() != upstream_impl.resolve()
+    except OSError:
+        return False
+
+
 def fork_copy(space: str, resource_id: str) -> int:
     """把上游内容复制到私有根，返回复制的文件数。
 
@@ -301,6 +343,13 @@ def fork_copy(space: str, resource_id: str) -> int:
     先清掉私有残留再复制：重复 fork（例如丢弃后又 fork）必须得到与当前
     上游一致的内容，否则上一次的修改会混进「新副本」。
     """
+    # 物理层守卫：私有根与系统根重合时，fork_copy 会先 drop_copy 删掉源
+    # 再复制，等于直接删除公共资源。这里用路径判断，不依赖具体 uid。
+    try:
+        if paths.private_root().resolve() == paths.system_root().resolve():
+            raise ValueError("当前身份位于公共层，不能把公共资源复制为副本")
+    except OSError:
+        pass
     src_root = upstream_root(space, resource_id)
     if src_root is None:
         raise FileNotFoundError(f"上游资源不存在: {space}/{resource_id}")

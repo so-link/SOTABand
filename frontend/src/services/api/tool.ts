@@ -408,6 +408,20 @@ export const toolApi = {
     return res.json()
   },
 
+  /** 业务流程图（规范流程 + 业务标记，V6） */
+  async businessFlow(toolId: string): Promise<import('@/types/business-flow').BusinessFlowGraph> {
+    const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/business-flow`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
+  /** 代码流程图（AST 调用图，保留未展示） */
+  async flowchart(toolId: string): Promise<import('@/types/flowchart').FlowchartGraph> {
+    const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/flowchart`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
   /** 代码历史版本列表（V4） */
   async listVersions(toolId: string): Promise<{ versions: Array<Record<string, unknown>> }> {
     const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/versions`)
@@ -441,6 +455,8 @@ export const toolApi = {
   /** fork 状态（覆盖层）：是否内置、是否已有我的副本、上游是否有更新 */
   async getForkStatus(toolId: string): Promise<{
     is_builtin: boolean
+    owner?: string
+    is_owner: boolean
     has_copy: boolean
     forked: boolean
     forked_from: { forked_at: string; builtin_hash: string } | null

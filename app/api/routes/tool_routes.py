@@ -2131,6 +2131,27 @@ def _version_diff(store, code: str, seq: int) -> str:
     ))
 
 
+@router.get("/{tool_id}/business-flow")
+async def tool_business_flow(tool_id: str):
+    """业务流程图：规范执行流程 + 错误处理 + 代码里的工具/API 调用。"""
+    if not await registry.get(tool_id):
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    from core.resource.business_flow import business_flow_cached
+
+    spec_md, _ = registry.read_def_text(tool_id)
+    return business_flow_cached("tool", spec_md or "", registry.read_code_text(tool_id))
+
+
+@router.get("/{tool_id}/flowchart")
+async def tool_flowchart(tool_id: str):
+    """代码预览旁的流程图（AST 调用图）；失败时返回 available=False。"""
+    if not await registry.get(tool_id):
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    from core.resource.flowchart import flowchart_for
+
+    return flowchart_for(registry.read_code_text(tool_id))
+
+
 @router.get("/{tool_id}/versions")
 async def list_tool_versions(tool_id: str):
     """列出工具代码的历史版本（按 seq 升序）。"""
@@ -2295,11 +2316,15 @@ async def get_fork_status(tool_id: str):
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
     in_builtin = _fork.exists_in_upstream("tools", tool_id)
-    in_private = _fork.exists_in_private("tools", tool_id)
+    owner = _fork.owner_of(entry, "tools", tool_id)
+    is_owner = _fork.is_owner(entry, "tools", tool_id)
+    # 只有「私有实现目录与上游目录不是同一个物理路径」才算副本。
+    # 系统用户（uid=100）两层重合，has_copy 必须为 False。
+    has_copy = _fork.has_private_copy("tools", tool_id)
     forked_from = entry.get("forked_from") or {}
     upstream_changed = False
     base_available = False
-    if in_builtin and in_private:
+    if in_builtin and has_copy:
         # 有 fork-base：按文件级三方对比，能区分“上游改了”与“本地改了”；
         # 旧副本没有基准：退回聚合哈希（只知道上游变了，不知道变在哪）。
         try:
@@ -2315,8 +2340,10 @@ async def get_fork_status(tool_id: str):
                 )
     return {
         "is_builtin": in_builtin,
-        "has_copy": in_private,
-        "forked": bool(forked_from) and in_private,
+        "owner": owner,
+        "is_owner": is_owner,
+        "has_copy": has_copy,
+        "forked": bool(forked_from) and has_copy,
         "forked_from": forked_from or None,
         "upstream_changed": upstream_changed,
         "base_available": base_available,
@@ -2333,6 +2360,8 @@ async def fork_tool(tool_id: str):
         raise HTTPException(404, f"Tool '{tool_id}' not found")
     if not _fork.exists_in_upstream("tools", tool_id):
         raise HTTPException(400, "该工具不是公共资源（本就是用户资源，直接编辑即可）")
+    if _fork.is_owner(entry, "tools", tool_id):
+        raise HTTPException(400, "当前身份已是该工具的所有者，直接编辑即可，无需复制副本")
 
     n = _fork.fork_copy("tools", tool_id)
     # fork 基准快照：三方对比（base/upstream/local）的依据。必须放在
@@ -2365,7 +2394,7 @@ async def tool_fork_diff(tool_id: str):
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
-    if not _fork.exists_in_private("tools", tool_id):
+    if not _fork.has_private_copy("tools", tool_id):
         raise HTTPException(400, "该工具没有私有副本，无法对比")
     try:
         return _fork.compare_line("tools", tool_id)
@@ -2382,6 +2411,8 @@ async def tool_fork_sync(tool_id: str, req: ForkSyncRequest):
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
+    if not _fork.has_private_copy("tools", tool_id):
+        raise HTTPException(400, "该工具没有私有副本，无法同步")
     ensure_can_touch_builtin(entry.get("source"), action="同步上游")
     if not req.files:
         raise HTTPException(400, "files 不能为空")
@@ -2407,10 +2438,9 @@ async def discard_tool_fork(tool_id: str):
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
-    if not _fork.exists_in_private("tools", tool_id):
-        raise HTTPException(400, "该工具没有私有副本")
-    if not _fork.exists_in_upstream("tools", tool_id):
-        raise HTTPException(400, "该工具无公共版本可恢复（删除请走删除工具）")
+    if not _fork.has_private_copy("tools", tool_id):
+        raise HTTPException(
+            400, "当前没有私有副本，不能丢弃；系统/公共资源请走删除工具")
 
     _fork.drop_copy("tools", tool_id)
     # 私有条目必须一并移除，否则 _read 合并仍会以私有优先命中它

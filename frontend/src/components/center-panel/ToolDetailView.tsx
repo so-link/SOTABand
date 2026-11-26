@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import {
   Wrench, FileCode, FileText, X, Play, Loader2, Download,
   CheckCheck, Save, Bot, Code, Pencil, Plus, Square,
-  Database, History,
+  Database, History, GitBranch,
 } from 'lucide-react'
 import { FileSelect } from '@/components/ui/file-select'
 import { DataFilePicker } from '@/components/ui/data-file-picker'
@@ -15,6 +15,9 @@ import { useResourceStore } from '@/stores/resource-store'
 import { useUIStore } from '@/stores/ui-store'
 import { useToolEditorStore } from '@/stores/tool-editor-store'
 import { toolApi } from '@/services/api/tool'
+import { BusinessFlowPanel } from './BusinessFlowPanel'
+import { VersionHistoryView } from './VersionHistoryView'
+import type { BusinessFlowGraph } from '@/types/business-flow'
 import { authedUrl } from '@/services/api/auth'
 import { useTabIndent } from '@/hooks/use-tab-indent'
 import { useStickToBottom } from '@/hooks/use-stick-to-bottom'
@@ -25,6 +28,9 @@ import { clearToolDraft, loadToolDraft, saveToolDraft, type ToolDetailDraft } fr
 const BASE_URL = ''
 
 interface InputField { name: string; type: string; required: boolean; default: string | null; desc: string }
+
+/** 详情页页签：同一时刻只有一个激活，再次点击收起为 null。 */
+type DetailTab = 'demand' | 'spec' | 'reference' | 'code' | 'versions' | 'flowchart' | null
 
 /** 判断参数是否为"文件路径"类（名称/类型/描述含 path/file/目录/路径 关键词，且类型不是数值/布尔/列表） */
 function isFilePathParam(f: InputField): boolean {
@@ -69,11 +75,12 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   const [specMd, setSpecMd] = useState('')
   const [code, setCode] = useState('')
   const [editedCode, setEditedCode] = useState('')
-  const [showSpec, setShowSpec] = useState(false)
-  const [showCode, setShowCode] = useState(false)
+  const [activeTab, setActiveTab] = useState<DetailTab>('demand')
   const [isEditing, setIsEditing] = useState(false)
-  const [showDemand, setShowDemand] = useState(true)
-  const [showReference, setShowReference] = useState(false)
+  const hasCode = !!(editedCode.trim() || code.trim())
+  const toggleTab = (tab: Exclude<DetailTab, null>) => {
+    setActiveTab((cur) => (cur === tab ? null : tab))
+  }
   const [demandText, setDemandText] = useState('')
   const [referenceCode, setReferenceCode] = useState('')
   const [hasReference, setHasReference] = useState(false)
@@ -90,12 +97,19 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   const [error, setError] = useState<string | null>(null)
   const [codeModified, setCodeModified] = useState(false)
   // 覆盖层（fork）状态：内置资源要修改先复制为私有副本；null=未知/非内置
-  interface ForkStatus { is_builtin: boolean; has_copy: boolean; forked: boolean; upstream_changed: boolean; forked_from?: { forked_at: string } | null }
+  interface ForkStatus {
+    is_builtin: boolean
+    owner?: string
+    is_owner: boolean
+    has_copy: boolean
+    forked: boolean
+    upstream_changed: boolean
+    forked_from?: { forked_at: string } | null
+  }
   const [forkStatus, setForkStatus] = useState<ForkStatus | null>(null)
   const [detailSource, setDetailSource] = useState<string | null>(null)
   const [forkBusy, setForkBusy] = useState(false)
   // 代码历史版本（V4）
-  const [showVersions, setShowVersions] = useState(false)
   const [versions, setVersions] = useState<Array<Record<string, unknown>>>([])
   const [versionPreview, setVersionPreview] = useState<{ seq: number; code: string; diff?: string } | null>(null)
   const [versionBusy, setVersionBusy] = useState(false)
@@ -103,6 +117,9 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   const [forkDiff, setForkDiff] = useState<{ base_available: boolean; files: Array<Record<string, unknown>> } | null>(null)
   const [forkDiffBusy, setForkDiffBusy] = useState(false)
   const [forkSyncMsg, setForkSyncMsg] = useState('')
+  // V6 业务流程图
+  const [flowchart, setFlowchart] = useState<BusinessFlowGraph | null>(null)
+  const [flowchartBusy, setFlowchartBusy] = useState(false)
 
   // AI 修改 + 自动调试状态
   const [modifyRequest, setModifyRequest] = useState('')
@@ -150,9 +167,9 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
           setReferenceCode('')
           setHasReference(false)
         }
-        // fork 状态决定徽章与编辑入口行为：非内置直接返回 null 不打扰
+        // fork 状态决定徽章与编辑入口行为：自建工具也要拿到 is_owner
         toolApi.getForkStatus(id)
-          .then((fs) => setForkStatus(fs.is_builtin ? fs : null))
+          .then(setForkStatus)
           .catch(() => setForkStatus(null))
 
         // 同一工具被重新拉取（列表刷新/注册后 tools 换新数组）：保留用户
@@ -220,7 +237,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
    *  直接编辑内置 = 改 git 里的系统文件，一人改动全员跟着变，禁止。 */
   const openEditor = async () => {
     if (!tool) return
-    if (forkStatus?.is_builtin && !forkStatus.has_copy) {
+    if (forkStatus?.is_builtin && !forkStatus.is_owner && !forkStatus.has_copy) {
       const ok = await confirmDialog({
         title: '编辑前先复制为我的副本？',
         description: `「${tool.name}」是内置工具（随系统分发，不可直接修改）。确认后会复制为你的副本并进入编辑，内置版本不受影响。`,
@@ -262,7 +279,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
 
   /** 丢弃副本：删除私有文件后详情重新加载，回到内置版本 */
   const discardFork = async () => {
-    if (!tool) return
+    if (!tool || forkStatus?.is_owner) return
     const ok = await confirmDialog({
       title: `丢弃「${tool.name}」的我的副本？`,
       description: '副本上的所有修改将丢失，之后直接使用内置版本。',
@@ -273,7 +290,9 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
     setForkBusy(true)
     try {
       await toolApi.discardFork(tool.id)
-      setForkStatus({ is_builtin: true, has_copy: false, forked: false, upstream_changed: false })
+      setForkStatus((prev) => prev
+        ? { ...prev, has_copy: false, forked: false, upstream_changed: false }
+        : prev)
       // 详情内容也要跟着变（读回内置版本），重新拉一次
       const data = await (await fetch(`${BASE_URL}/api/tool/${tool.id}`)).json()
       setSpecMd(data.spec_md || '')
@@ -287,7 +306,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
 
   /** 上游有更新时：按当前内置重新复制（我的副本改动会丢弃） */
   const refork = async () => {
-    if (!tool) return
+    if (!tool || forkStatus?.is_owner) return
     const ok = await confirmDialog({
       title: '用最新内置版本重新复制？',
       description: '内置版本已有更新。重新复制将以最新内置内容覆盖我的副本，副本上的修改会丢失。',
@@ -298,7 +317,9 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
     setForkBusy(true)
     try {
       await toolApi.fork(tool.id)
-      setForkStatus({ is_builtin: true, has_copy: true, forked: true, upstream_changed: false })
+      setForkStatus((prev) => prev
+        ? { ...prev, has_copy: true, forked: true, upstream_changed: false }
+        : prev)
     } catch (e) {
       await alertDialog('复制失败', String(e))
     }
@@ -308,6 +329,11 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   // 来源徽章：内置（未 fork）/ 我的副本 / 我的工具。
   // 用原生 span 而非 Badge：需要 title 悬浮解释三者区别，Badge 不透传 title。
   const forkBadge = (() => {
+    if (forkStatus?.is_owner) {
+      return forkStatus.is_builtin
+        ? { label: '内置（所有者）', cls: 'bg-maia-accent-light text-maia-accent border-maia-accent-border', title: '当前身份是该内置工具的作者：直接编辑公共层，不存在副本与上游' }
+        : { label: '我的工具', cls: 'bg-maia-success-bg text-maia-success border-maia-success/20', title: '我创建的工具（私有目录）' }
+    }
     if (forkStatus?.is_builtin) {
       return forkStatus.has_copy
         ? { label: '我的副本', cls: 'bg-maia-warning-bg text-maia-warning border-maia-warning/20', title: '已复制为私有副本：编辑与执行都用副本，内置版本不受影响' }
@@ -360,8 +386,8 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   const ensurePrivateCopy = async (): Promise<boolean> => {
     if (!tool) return false
     const st = await toolApi.getForkStatus(tool.id).catch(() => null)
-    if (st) setForkStatus(st.is_builtin ? st : null)
-    if (!st || !st.is_builtin || st.has_copy) return true
+    if (st) setForkStatus(st)
+    if (!st || st.is_owner || !st.is_builtin || st.has_copy) return true
     const ok = await confirmDialog({
       title: '保存前先复制为我的副本？',
       description: `「${tool.name}」是内置工具（随系统分发，不可直接修改）。确认后会先复制为你的副本，再保存本次修改。`,
@@ -396,13 +422,34 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
     setIsUpdating(false)
   }
 
+  const openFlowchart = async () => {
+    if (!tool || !hasCode) return
+    if (activeTab === 'flowchart') {
+      setActiveTab(null)
+      return
+    }
+    setActiveTab('flowchart')
+    setVersionPreview(null)
+    setFlowchartBusy(true)
+    try {
+      setFlowchart(await toolApi.businessFlow(tool.id))
+    } catch (e) {
+      setFlowchart({ available: false, reason: `加载失败: ${String(e)}` })
+    } finally { setFlowchartBusy(false) }
+  }
+
   const openVersions = async () => {
-    if (!tool) return
+    if (!tool || !hasCode) return
+    if (activeTab === 'versions') {
+      setActiveTab(null)
+      setVersionPreview(null)
+      return
+    }
+    setActiveTab('versions')
     setVersionBusy(true)
     try {
       const data = await toolApi.listVersions(tool.id)
       setVersions(data.versions || [])
-      setShowVersions(true)
     } catch (e) { setError(String(e)) } finally { setVersionBusy(false) }
   }
 
@@ -590,6 +637,37 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
     }).catch(() => {})
   }, [tool])
 
+  // 切换工具时回到默认页签，避免把上一个工具的版本/流程图状态带过来
+  useEffect(() => {
+    setActiveTab('demand')
+    setVersionPreview(null)
+    setVersions([])
+    setFlowchart(null)
+  }, [tool?.id])
+
+  // 代码被清空/尚未加载时，若正停在这两个依赖代码的页签上，自动回到默认页
+  useEffect(() => {
+    if (!hasCode && (activeTab === 'versions' || activeTab === 'flowchart')) {
+      setActiveTab(null)
+    }
+  }, [hasCode, activeTab])
+
+  // Esc 收起当前页签；输入框/文本域聚焦时不拦截，避免影响编辑
+  useEffect(() => {
+    if (!activeTab) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      const target = e.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return
+      }
+      setActiveTab(null)
+      setVersionPreview(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [activeTab])
+
   // 所有 hooks 必须在提前 return 之前声明，否则 tool 从 null 变为有值时
   // hooks 调用数量变化会触发 React "Rendered more hooks than during the previous render"
   if (!tool) {
@@ -623,7 +701,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
           )}
 
           <div className="ml-auto flex items-center gap-2 shrink-0">
-            {forkStatus?.is_builtin && forkStatus.has_copy && (
+            {forkStatus?.is_builtin && !forkStatus.is_owner && forkStatus.has_copy && (
               <button
                 onClick={discardFork}
                 disabled={forkBusy}
@@ -633,7 +711,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
                 丢弃副本
               </button>
             )}
-            {forkStatus?.upstream_changed && (
+            {forkStatus?.has_copy && !forkStatus.is_owner && forkStatus.upstream_changed && (
               <button
                 onClick={() => void openForkDiff()}
                 disabled={forkDiffBusy}
@@ -644,7 +722,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
                 上游差异
               </button>
             )}
-            {forkStatus?.upstream_changed && (
+            {forkStatus?.has_copy && !forkStatus.is_owner && forkStatus.upstream_changed && (
               <button
                 onClick={refork}
                 disabled={forkBusy}
@@ -718,65 +796,97 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
         <div className="flex items-center gap-1 px-3 h-9 border-t border-maia-border/60 overflow-x-auto">
           {demandText && (
             <button
-              onClick={() => setShowDemand(!showDemand)}
+              onClick={() => toggleTab('demand')}
               className={cn(
                 'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
-                showDemand
+                activeTab === 'demand'
                   ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
                   : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
               )}
-              title="需求描述"
+              title="需求描述（再次点击收起）"
             >
               <FileText className="h-3.5 w-3.5" />
-              {showDemand ? '收起需求' : '需求描述'}
+              {activeTab === 'demand' ? '收起需求' : '需求描述'}
             </button>
           )}
           <button
             data-testid="tool-md-toggle"
-            onClick={() => setShowSpec(!showSpec)}
+            onClick={() => toggleTab('spec')}
+            title="MD 文档（再次点击收起）"
             className={cn(
               'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
-              showSpec
+              activeTab === 'spec'
                 ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
                 : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
             )}
           >
             <FileText className="h-3.5 w-3.5" />
-            {showSpec ? '收起 MD 文档' : 'MD 文档'}
+            {activeTab === 'spec' ? '收起 MD 文档' : 'MD 文档'}
           </button>
           {hasReference && (
             <button
-              onClick={() => setShowReference(!showReference)}
+              onClick={() => toggleTab('reference')}
               className={cn(
                 'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
-                showReference
+                activeTab === 'reference'
                   ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
                   : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
               )}
-              title="参考代码"
+              title="参考代码（再次点击收起）"
             >
               <Code className="h-3.5 w-3.5" />
-              {showReference ? '收起参考' : '参考代码'}
+              {activeTab === 'reference' ? '收起参考' : '参考代码'}
             </button>
           )}
           <button
             data-testid="tool-code-toggle"
-            onClick={() => setShowCode(!showCode)}
+            onClick={() => toggleTab('code')}
+            title="代码（再次点击收起）"
             className={cn(
               'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
-              showCode
+              activeTab === 'code'
                 ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
                 : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
             )}
           >
             <FileCode className="h-3.5 w-3.5" />
-            {showCode ? '收起代码' : '代码'}
+            {activeTab === 'code' ? '收起代码' : '代码'}
           </button>
+          {hasCode && (
+            <>
+              <button
+                data-testid="tool-versions-toggle"
+                onClick={() => void openVersions()}
+                className={cn(
+                  'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
+                  activeTab === 'versions'
+                    ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
+                    : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
+                )}
+              >
+                <History className="h-3.5 w-3.5" />
+                历史版本
+              </button>
+              <button
+                data-testid="tool-flowchart-toggle"
+                onClick={() => void openFlowchart()}
+                className={cn(
+                  'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
+                  activeTab === 'flowchart'
+                    ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
+                    : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
+                )}
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                业务流程图
+              </button>
+            </>
+          )}
           <button
             onClick={() => void openEditor()}
             disabled={forkBusy}
             className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border border-transparent text-maia-text-muted hover:bg-maia-sidebar-hover hover:text-maia-text transition-colors shrink-0 ml-auto disabled:opacity-40"
-            title={forkStatus?.is_builtin && !forkStatus.has_copy
+            title={forkStatus?.is_builtin && !forkStatus.is_owner && !forkStatus.has_copy
               ? '内置工具：先复制为我的副本再编辑'
               : '带齐现有文档与代码，从审阅步进入编辑'}
           >
@@ -786,8 +896,23 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-auto p-4">
-        {showCode ? (
+      <div className="flex-1 min-h-0 overflow-auto p-4 relative">
+        {activeTab === 'versions' && hasCode ? (
+          <div className="h-full">
+            <VersionHistoryView
+              testIdPrefix="tool"
+              versions={versions}
+              preview={versionPreview}
+              busy={versionBusy}
+              onPreview={(seq) => void previewVersion(seq)}
+              onRollback={(seq) => void rollbackTo(seq)}
+              onClose={() => { setActiveTab(null); setVersionPreview(null) }}
+            />
+          </div>
+        ) : activeTab === 'flowchart' && hasCode ? (
+          <BusinessFlowPanel full graph={flowchart} busy={flowchartBusy}
+            onClose={() => setActiveTab(null)} />
+        ) : activeTab === 'code' ? (
           /* 双栏：代码左 + 参数右 */
           <div className="flex h-full min-h-0">
             {/* 左：代码 */}
@@ -803,7 +928,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
                       <button onClick={() => setIsEditing(!isEditing)} className="flex items-center gap-1 text-[12px] text-maia-text-muted hover:text-maia-accent px-1.5 py-0.5 rounded border border-maia-border">
                         <Pencil className="h-2.5 w-2.5" />{isEditing ? '预览' : '编辑'}
                       </button>
-                      <button onClick={() => setShowCode(false)}><X className="h-3 w-3 text-maia-text-muted" /></button>
+                      <button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button>
                     </div>
                   </div>
                   {isEditing ? (
@@ -830,49 +955,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
                       {isTesting ? <><Loader2 className="h-3 w-3 animate-spin" />测试中</> : <><Play className="h-3 w-3" />沙箱测试</>}</Button>
                     <Button size="sm" onClick={updateCode} disabled={isUpdating || !codeModified || failed.length > 0}>
                       {isUpdating ? <><Loader2 className="h-3 w-3 animate-spin" />更新中</> : <><Save className="h-3 w-3" />更新代码</>}</Button>
-                    <Button data-testid="tool-versions-toggle" size="sm" variant="outline" onClick={() => void openVersions()} disabled={versionBusy}>
-                      {versionBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <History className="h-3 w-3" />}历史版本</Button>
                   </div>
-                  {showVersions && (
-                    <div data-testid="tool-versions-panel" className="mt-2 rounded-lg border border-maia-border bg-maia-surface p-2 shrink-0">
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-[12px] font-medium text-maia-text-secondary">代码历史</span>
-                        <button onClick={() => { setShowVersions(false); setVersionPreview(null) }}>
-                          <X className="h-3 w-3 text-maia-text-muted" />
-                        </button>
-                      </div>
-                      <div className="max-h-36 overflow-auto divide-y divide-maia-border-light">
-                        {versions.length === 0 && (
-                          <p className="text-[12px] text-maia-text-muted py-1">暂无历史版本（下次保存前会生成）</p>
-                        )}
-                        {versions.slice().reverse().map((v) => {
-                          const seq = Number(v.seq)
-                          return (
-                            <div key={seq} className="flex items-center gap-2 py-1 text-[12px]">
-                              <span className="font-mono text-maia-text-muted">v{String(seq).padStart(6, '0')}</span>
-                              <span className="text-maia-text-muted truncate">{String(v.created_at || '')}</span>
-                              <span className="text-maia-text-muted">{String(v.source || '')}</span>
-                              {v.pinned ? <span className="text-[11px] text-maia-success">保留</span> : null}
-                              <button className="ml-auto text-maia-accent hover:underline" onClick={() => void previewVersion(seq)}>查看</button>
-                              <button className="text-maia-warning hover:underline" onClick={() => void rollbackTo(seq)}>回滚</button>
-                            </div>
-                          )
-                        })}
-                      </div>
-                      {versionPreview && (
-                        <div className="mt-2">
-                          <div className="mb-1 text-[11px] text-maia-text-muted">
-                            {versionPreview.diff
-                              ? `与当前代码的差异（current → v${String(versionPreview.seq).padStart(6, '0')}）`
-                              : `版本 v${String(versionPreview.seq).padStart(6, '0')} 代码`}
-                          </div>
-                          <pre data-testid="tool-version-preview" className="max-h-40 overflow-auto rounded bg-maia-code-bg p-2 text-[12px] font-mono text-maia-code-text whitespace-pre">
-                            {versionPreview.diff || versionPreview.code}
-                          </pre>
-                        </div>
-                      )}
-                    </div>
-                  )}
                   {testResults && (<div className="mt-2 space-y-1 shrink-0">
                     {passed.map((m, i) => <div key={i} className="text-[12px] text-maia-success flex items-center gap-1"><CheckCheck className="h-3 w-3" />{m}</div>)}
                     {failed.map((m, i) => <div key={i} className="text-[12px] text-maia-danger flex items-center gap-1"><X className="h-3 w-3" />{m}</div>)}
@@ -1036,16 +1119,16 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
             <span className="text-[12px] text-maia-text-muted shrink-0">标签</span>
             <ToolTagsEditor toolId={tool.id} tags={tool.tags || []} />
           </div>
-          {showSpec && (<Card className="border-maia-border"><CardBody>
-            <div className="flex items-center justify-between mb-2"><span className="text-[13px] font-medium text-maia-text-secondary">MD 规范文档</span><button onClick={() => setShowSpec(false)}><X className="h-3 w-3 text-maia-text-muted" /></button></div>
+          {activeTab === 'spec' && (<Card className="border-maia-border"><CardBody>
+            <div className="flex items-center justify-between mb-2"><span className="text-[13px] font-medium text-maia-text-secondary">MD 规范文档</span><button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button></div>
             <pre className="text-[13px] font-mono leading-[22px] text-maia-text whitespace-pre-wrap bg-maia-bg rounded p-3">{specMd || '加载中...'}</pre>
           </CardBody></Card>)}
-          {showDemand && demandText && (<Card className="border-maia-border"><CardBody>
-            <div className="flex items-center justify-between mb-2"><span className="text-[13px] font-medium text-maia-text-secondary">用户需求描述</span><button onClick={() => setShowDemand(false)}><X className="h-3 w-3 text-maia-text-muted" /></button></div>
+          {activeTab === 'demand' && demandText && (<Card className="border-maia-border"><CardBody>
+            <div className="flex items-center justify-between mb-2"><span className="text-[13px] font-medium text-maia-text-secondary">用户需求描述</span><button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button></div>
             <pre className="text-[13px] font-mono leading-[22px] text-maia-text whitespace-pre-wrap bg-maia-bg rounded p-3">{demandText}</pre>
           </CardBody></Card>)}
-          {showReference && referenceCode && (<Card className="border-purple-200 bg-purple-50/30"><CardBody>
-            <div className="flex items-center justify-between mb-2"><span className="text-[13px] font-medium text-maia-accent">参考代码</span><button onClick={() => setShowReference(false)}><X className="h-3 w-3 text-maia-text-muted" /></button></div>
+          {activeTab === 'reference' && referenceCode && (<Card className="border-purple-200 bg-purple-50/30"><CardBody>
+            <div className="flex items-center justify-between mb-2"><span className="text-[13px] font-medium text-maia-accent">参考代码</span><button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button></div>
             <pre className="text-[13px] font-mono leading-[22px] text-maia-text whitespace-pre-wrap bg-maia-bg rounded p-3 border border-maia-border">{referenceCode}</pre>
           </CardBody></Card>)}
           <div>

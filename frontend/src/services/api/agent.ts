@@ -154,10 +154,13 @@ export const agentApi = {
   /** fork 状态（覆盖层）：是否内置、是否已有我的副本、上游是否有更新 */
   async getForkStatus(agentId: string): Promise<{
     is_builtin: boolean
+    owner?: string
+    is_owner: boolean
     has_copy: boolean
     forked: boolean
     forked_from: { forked_at: string; builtin_hash: string } | null
     upstream_changed: boolean
+    base_available?: boolean
   }> {
     const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/fork-status`)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -225,6 +228,20 @@ export const agentApi = {
       const err = await res.json().catch(() => ({ detail: res.statusText }))
       throw new Error(err.detail || `HTTP ${res.status}`)
     }
+    return res.json()
+  },
+
+  /** 业务流程图（Agent _step + 规范补充，V6） */
+  async businessFlow(agentId: string): Promise<import('@/types/business-flow').BusinessFlowGraph> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/business-flow`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
+  /** 代码流程图（AST 调用图，保留未展示） */
+  async flowchart(agentId: string): Promise<import('@/types/flowchart').FlowchartGraph> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/flowchart`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
     return res.json()
   },
 
