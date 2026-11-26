@@ -8,15 +8,37 @@ import { authedUrl } from '@/services/api/auth'
  */
 const BASE_URL = ''
 
+/** 通用 SSE 解析的可选差异项：各端点的事件名 / 载荷字段并不统一 */
+interface SseOptions {
+  /** 增量正文的事件名，默认 'delta' */
+  tokenEvent?: string
+  /** 增量正文在 data 中的字段名，默认 'token' */
+  tokenField?: string
+  /** 错误事件的文案字段名，默认 'detail' */
+  errorField?: string
+  /** 必须收到 done 才算成功：禁用「流中断返回部分正文」兜底，默认 false */
+  requireDone?: boolean
+}
+
 /** 通用 SSE 解析：逐 event 分发，返回 done 事件的 data。
- *  若流意外结束（网络中断等）但已收到正文，返回已累积的内容而非直接报错。 */
+ *  若流意外结束（网络中断等）但已收到正文，返回已累积的内容而非直接报错。
+ *
+ *  必须按行解析，不能按 '\n\n' 切帧：sse-starlette 默认用 CRLF 分隔帧
+ *  （event: x\r\ndata: y\r\n\r\n），按 '\n\n' 切会一帧都切不出来。 */
 async function _consumeSse(
   res: Response,
   onDelta?: (token: string) => void,
   onReasoning?: (token: string) => void,
   contentKey: string = 'spec_md',
   onStatus?: (message: string) => void,
+  opts: SseOptions = {},
 ): Promise<Record<string, unknown>> {
+  const {
+    tokenEvent = 'delta',
+    tokenField = 'token',
+    errorField = 'detail',
+    requireDone = false,
+  } = opts
   const reader = res.body?.getReader()
   if (!reader) throw new Error('No response body')
   const decoder = new TextDecoder()
@@ -32,25 +54,26 @@ async function _consumeSse(
       else if (line.startsWith('data: ')) {
         let data: Record<string, unknown>
         try { data = JSON.parse(line.slice(6)) } catch { continue }
-        if (currentEvent === 'delta' && onDelta && typeof data.token === 'string') {
-          content += data.token
-          onDelta(data.token)
+        const tok = data[tokenField]
+        if (currentEvent === tokenEvent && onDelta && typeof tok === 'string') {
+          content += tok
+          onDelta(tok)
         } else if (currentEvent === 'reasoning' && onReasoning && typeof data.token === 'string') {
           onReasoning(data.token)
         } else if (currentEvent === 'status' && onStatus) {
           // 后端非流式收尾阶段（如标签生成）的进度提示
           onStatus(String(data.message || ''))
         } else if (currentEvent === 'error') {
-          throw new Error(String(data.detail || '生成失败'))
+          throw new Error(String(data[errorField] || '生成失败'))
         } else if (currentEvent === 'done') {
           return data
         }
         currentEvent = ''
-      } else if (line === '') { currentEvent = '' }
+      } else if (line.trim() === '') { currentEvent = '' }
     }
   }
   // 流意外结束：若已收到正文，返回已累积内容（网络中断时尽量保住成果）
-  if (content.trim()) {
+  if (!requireDone && content.trim()) {
     return { [contentKey]: content, _partial: true }
   }
   throw new Error('流意外结束，未收到 done 事件')
@@ -345,41 +368,15 @@ export const toolApi = {
       throw new Error(err.detail || `HTTP ${res.status}`)
     }
 
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let done: RefineResult | null = null
-    let errorMsg = ''
-
-    // SSE 帧以空行分隔，需自行按 \n\n 切分并解析 event:/data:
-    while (true) {
-      const { value, done: finished } = await reader.read()
-      if (finished) break
-      buffer += decoder.decode(value, { stream: true })
-
-      let idx: number
-      while ((idx = buffer.indexOf('\n\n')) !== -1) {
-        const frame = buffer.slice(0, idx)
-        buffer = buffer.slice(idx + 2)
-        let event = 'message'
-        let data = ''
-        for (const line of frame.split('\n')) {
-          if (line.startsWith('event:')) event = line.slice(6).trim()
-          else if (line.startsWith('data:')) data += line.slice(5).trim()
-        }
-        if (!data) continue
-        try {
-          const payload = JSON.parse(data)
-          if (event === 'token') onToken?.(payload.t ?? '')
-          else if (event === 'done') done = payload as RefineResult
-          else if (event === 'error') errorMsg = payload.message || '精化失败'
-        } catch { /* 忽略非法帧 */ }
-      }
-    }
-
-    if (errorMsg) throw new Error(errorMsg)
-    if (!done) throw new Error('流式返回未收到完成事件')
-    return done
+    // 复用通用解析：服务端事件为 begin/token/retry/done/error，
+    // token 载荷是 {"t": ...}；精化结果缺 outline/diff 即不可用，必须收到 done。
+    const data = await _consumeSse(res, onToken, undefined, 'node_md', undefined, {
+      tokenEvent: 'token',
+      tokenField: 't',
+      errorField: 'message',
+      requireDone: true,
+    })
+    return data as unknown as RefineResult
   },
 
   /** 保存手工编辑后的 MD 规范文档
