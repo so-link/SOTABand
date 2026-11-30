@@ -18,6 +18,14 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
+# Windows 控制台默认 GBK，输出被重定向时同样如此；下面有 🔍 等字符，
+# print 抛 UnicodeEncodeError 会让整个检查在第一步就退出。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+
 # ── 标准库列表（Python 3.12）──
 STD_LIBS = {
     "abc", "aifc", "argparse", "array", "ast", "asynchat", "asyncio",

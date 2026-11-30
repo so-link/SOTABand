@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VENV = ROOT / "logs" / "tmp-e2e" / "venv"
+VENV = ROOT / "venv"
 RUN_DIR = ROOT / ".run"
 IS_WIN = os.name == "nt"
 
