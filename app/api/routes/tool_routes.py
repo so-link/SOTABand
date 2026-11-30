@@ -678,6 +678,15 @@ async def register_tool(req: RegisterToolRequest):
         "param_meta": param_meta,
         "modes": modes,
     }
+    # 覆盖已有工具前先快照旧代码（新建时 find_impl_dir 为空，直接跳过）
+    _existing_impl = registry.find_impl_dir(req.tool_id)
+    if _existing_impl is not None:
+        from core.resource.versioning import VersionStore
+        from core.user_context import get_current_user_id
+        VersionStore(
+            _existing_impl, "tool.py",
+            based_on=str(((_prev or {}).get("forked_from") or {}).get("builtin_hash") or ""),
+        ).snapshot("register", get_current_user_id())
     tool_id = await registry.register(resource)
 
     # 需求描述/参考代码：编辑已有工具时（含内置工具）就地更新原文件，
@@ -2083,8 +2092,128 @@ async def save_code(tool_id: str, req: dict):
             f"- {v.message}（第 {v.line} 行）" for v in _blocks))
     impl_dir = _impl_write_dir(tool_id)
     impl_dir.mkdir(parents=True, exist_ok=True)
+    # 写前快照：把磁盘上的旧代码存成历史版本（内容未变时自动跳过）
+    from core.resource.versioning import VersionStore
+    from core.user_context import get_current_user_id
+    VersionStore(
+        impl_dir, "tool.py",
+        based_on=str((entry.get("forked_from") or {}).get("builtin_hash") or ""),
+    ).snapshot("save-code", get_current_user_id())
     (impl_dir / "tool.py").write_text(code, encoding="utf-8")
     return {"saved": tool_id}
+
+
+# ── 代码历史版本（V4）────────────────────────────────────────────
+
+def _version_store(tool_id: str):
+    """定位工具实现目录对应的版本仓库；实现不存在时 404。"""
+    from core.resource.versioning import VersionStore
+
+    impl_dir = registry.find_impl_dir(tool_id)
+    if impl_dir is None:
+        raise HTTPException(404, f"工具实现不存在: {tool_id}")
+    return VersionStore(impl_dir, "tool.py")
+
+
+def _version_diff(store, code: str, seq: int) -> str:
+    """历史版本与当前代码的 unified diff（仅供前端展示）。"""
+    import difflib
+
+    current = ""
+    try:
+        current = store.code_path.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    return "".join(difflib.unified_diff(
+        current.splitlines(keepends=True),
+        code.splitlines(keepends=True),
+        fromfile="current", tofile=f"v{int(seq):06d}",
+    ))
+
+
+@router.get("/{tool_id}/business-flow")
+async def tool_business_flow(tool_id: str):
+    """业务流程图：规范执行流程 + 错误处理 + 代码里的工具/API 调用。"""
+    if not await registry.get(tool_id):
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    from core.resource.business_flow import business_flow_cached
+
+    spec_md, _ = registry.read_def_text(tool_id)
+    return business_flow_cached("tool", spec_md or "", registry.read_code_text(tool_id))
+
+
+@router.get("/{tool_id}/flowchart")
+async def tool_flowchart(tool_id: str):
+    """代码预览旁的流程图（AST 调用图）；失败时返回 available=False。"""
+    if not await registry.get(tool_id):
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    from core.resource.flowchart import flowchart_for
+
+    return flowchart_for(registry.read_code_text(tool_id))
+
+
+@router.get("/{tool_id}/versions")
+async def list_tool_versions(tool_id: str):
+    """列出工具代码的历史版本（按 seq 升序）。"""
+    if not await registry.get(tool_id):
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    return {"versions": _version_store(tool_id).list_versions()}
+
+
+@router.get("/{tool_id}/versions/{seq}")
+async def get_tool_version(tool_id: str, seq: int):
+    """读取某个历史版本的代码，并返回与当前代码的 unified diff。"""
+    if not await registry.get(tool_id):
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    store = _version_store(tool_id)
+    try:
+        code = store.read(seq)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    return {"seq": seq, "code": code, "diff": _version_diff(store, code, seq)}
+
+
+@router.post("/{tool_id}/versions/{seq}/rollback")
+async def rollback_tool_version(tool_id: str, seq: int):
+    """回滚到指定版本：先快照当前代码，再写回目标版本。"""
+    entry = await registry.get(tool_id)
+    if not entry:
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    from app.api.deps import ensure_can_touch_builtin
+    ensure_can_touch_builtin(entry.get("source"), action="回滚")
+
+    store = _version_store(tool_id)
+    try:
+        code = store.read(seq)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+    # 历史代码可能早于当前安全规则：回滚同样过两道闸门（enforce 下拒绝）
+    from core.security.code_scan import scan_code
+    scan = scan_code(code)
+    if not scan.ok:
+        raise HTTPException(400, "历史版本未通过静态安全审查：\n" + "\n".join(scan.errors))
+    from core.security.review import gate as _review_gate
+    _blocks, _ = _review_gate(code, tool_id)
+    if _blocks:
+        raise HTTPException(400, "历史版本未通过代码安全审查：\n" + "\n".join(
+            f"- {v.message}（第 {v.line} 行）" for v in _blocks))
+
+    from core.user_context import get_current_user_id
+    store.snapshot("pre-rollback", get_current_user_id())
+    store.code_path.write_text(code, encoding="utf-8")
+    return {"saved": tool_id, "rolled_back_to": seq}
+
+
+@router.post("/{tool_id}/versions/{seq}/pin")
+async def pin_tool_version(tool_id: str, seq: int, req: dict):
+    """标记/取消标记版本；pinned 版本不会被保留策略淘汰。"""
+    if not await registry.get(tool_id):
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    pinned = bool((req or {}).get("pinned", True))
+    if not _version_store(tool_id).pin(seq, pinned):
+        raise HTTPException(404, f"版本不存在: {seq}")
+    return {"seq": seq, "pinned": pinned}
 
 
 class SaveSpecRequest(BaseModel):
@@ -2187,21 +2316,37 @@ async def get_fork_status(tool_id: str):
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
     in_builtin = _fork.exists_in_upstream("tools", tool_id)
-    in_private = _fork.exists_in_private("tools", tool_id)
+    owner = _fork.owner_of(entry, "tools", tool_id)
+    is_owner = _fork.is_owner(entry, "tools", tool_id)
+    # 只有「私有实现目录与上游目录不是同一个物理路径」才算副本。
+    # 系统用户（uid=100）两层重合，has_copy 必须为 False。
+    has_copy = _fork.has_private_copy("tools", tool_id)
     forked_from = entry.get("forked_from") or {}
     upstream_changed = False
-    up_root = _fork.upstream_root("tools", tool_id)
-    if in_builtin and in_private and forked_from.get("builtin_hash") and up_root is not None:
-        upstream_changed = (
-            _fork.content_hash(up_root, "tools", tool_id)
-            != forked_from["builtin_hash"]
-        )
+    base_available = False
+    if in_builtin and has_copy:
+        # 有 fork-base：按文件级三方对比，能区分“上游改了”与“本地改了”；
+        # 旧副本没有基准：退回聚合哈希（只知道上游变了，不知道变在哪）。
+        try:
+            diff = _fork.compare_line("tools", tool_id)
+            base_available = bool(diff.get("base_available"))
+            upstream_changed = any(f.get("upstream_changed") for f in diff["files"])
+        except Exception:
+            up_root = _fork.upstream_root("tools", tool_id)
+            if forked_from.get("builtin_hash") and up_root is not None:
+                upstream_changed = (
+                    _fork.content_hash(up_root, "tools", tool_id)
+                    != forked_from["builtin_hash"]
+                )
     return {
         "is_builtin": in_builtin,
-        "has_copy": in_private,
-        "forked": bool(forked_from) and in_private,
+        "owner": owner,
+        "is_owner": is_owner,
+        "has_copy": has_copy,
+        "forked": bool(forked_from) and has_copy,
         "forked_from": forked_from or None,
         "upstream_changed": upstream_changed,
+        "base_available": base_available,
     }
 
 
@@ -2215,8 +2360,13 @@ async def fork_tool(tool_id: str):
         raise HTTPException(404, f"Tool '{tool_id}' not found")
     if not _fork.exists_in_upstream("tools", tool_id):
         raise HTTPException(400, "该工具不是公共资源（本就是用户资源，直接编辑即可）")
+    if _fork.is_owner(entry, "tools", tool_id):
+        raise HTTPException(400, "当前身份已是该工具的所有者，直接编辑即可，无需复制副本")
 
     n = _fork.fork_copy("tools", tool_id)
+    # fork 基准快照：三方对比（base/upstream/local）的依据。必须放在
+    # fork_copy 之后——fork_copy 会清掉旧副本与旧基准。
+    _fork.snapshot_fork_base("tools", tool_id)
     # registry 条目落私有并记 fork 血缘；param_meta 等字段原样带走。
     # 用 fork_copy 后「当前上游内容」的哈希做基准——上游比对以此为锚。
     from datetime import datetime as _dt
@@ -2230,6 +2380,56 @@ async def fork_tool(tool_id: str):
     return {"forked": tool_id, "files": n}
 
 
+class ForkSyncRequest(BaseModel):
+    """把上游选中的文件同步到私有副本。"""
+    files: list[str] = []
+    force: bool = False
+
+
+@router.get("/{tool_id}/fork-diff")
+async def tool_fork_diff(tool_id: str):
+    """上游 vs 本地副本的三方差异（按文件，含 unified diff）。"""
+    from core.resource import fork as _fork
+
+    entry = await registry.get(tool_id)
+    if not entry:
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    if not _fork.has_private_copy("tools", tool_id):
+        raise HTTPException(400, "该工具没有私有副本，无法对比")
+    try:
+        return _fork.compare_line("tools", tool_id)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/{tool_id}/fork-sync")
+async def tool_fork_sync(tool_id: str, req: ForkSyncRequest):
+    """把上游选中的文件同步到私有副本；本地改动默认受保护。"""
+    from app.api.deps import ensure_can_touch_builtin
+    from core.resource import fork as _fork
+
+    entry = await registry.get(tool_id)
+    if not entry:
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    if not _fork.has_private_copy("tools", tool_id):
+        raise HTTPException(400, "该工具没有私有副本，无法同步")
+    ensure_can_touch_builtin(entry.get("source"), action="同步上游")
+    if not req.files:
+        raise HTTPException(400, "files 不能为空")
+
+    # 同步前先把当前代码存一份，误覆盖也能从历史回滚
+    impl_dir = registry.find_impl_dir(tool_id)
+    if impl_dir is not None and (impl_dir / "tool.py").is_file():
+        from core.resource.versioning import VersionStore
+        from core.user_context import get_current_user_id
+        VersionStore(impl_dir, "tool.py").snapshot(
+            "pre-sync", get_current_user_id())
+    try:
+        return _fork.sync_files("tools", tool_id, req.files, force=req.force)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
 @router.delete("/{tool_id}/fork")
 async def discard_tool_fork(tool_id: str):
     """丢弃私有副本：删除私有文件与私有条目，恢复为直接使用内置版本。"""
@@ -2238,10 +2438,9 @@ async def discard_tool_fork(tool_id: str):
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
-    if not _fork.exists_in_private("tools", tool_id):
-        raise HTTPException(400, "该工具没有私有副本")
-    if not _fork.exists_in_upstream("tools", tool_id):
-        raise HTTPException(400, "该工具无公共版本可恢复（删除请走删除工具）")
+    if not _fork.has_private_copy("tools", tool_id):
+        raise HTTPException(
+            400, "当前没有私有副本，不能丢弃；系统/公共资源请走删除工具")
 
     _fork.drop_copy("tools", tool_id)
     # 私有条目必须一并移除，否则 _read 合并仍会以私有优先命中它

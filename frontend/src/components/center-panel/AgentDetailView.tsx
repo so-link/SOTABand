@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import {
-  Bot, Send, Play, Square, RefreshCw, Loader2, FileText, FileCode, X, Pencil, Save, Eraser, Database, Download,
+  Bot, Send, Play, Square, RefreshCw, Loader2, FileText, FileCode, X, Pencil, Save, Eraser, Database, Download, History, GitBranch,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -10,6 +10,9 @@ import { useUIStore } from '@/stores/ui-store'
 import { useAuthStore } from '@/stores/auth-store'
 import { useAgentEditorStore } from '@/stores/agent-editor-store'
 import { agentApi } from '@/services/api/agent'
+import { BusinessFlowPanel } from './BusinessFlowPanel'
+import { VersionHistoryView } from './VersionHistoryView'
+import type { BusinessFlowGraph } from '@/types/business-flow'
 import { authedUrl } from '@/services/api/auth'
 import { cn } from '@/lib/utils'
 import { useTabIndent } from '@/hooks/use-tab-indent'
@@ -33,6 +36,9 @@ type Step = {
 
 // 一条对话消息；steps 为该轮执行的工作流程步骤（跟在该轮用户输入后面）
 type ChatMessage = { role: string; content: string; cards?: InlineCardType[]; steps?: Step[] }
+
+/** 详情页页签：同一时刻只有一个激活，再次点击收起为 null。 */
+type AgentTab = 'spec' | 'code' | 'demand' | 'versions' | 'flowchart' | null
 
 export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
   const selectedResource = useResourceStore((s) => s.selectedResource)
@@ -121,19 +127,34 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
   const [code, setCode] = useState('')
   const [demandMd, setDemandMd] = useState('')
   const [hasDemand, setHasDemand] = useState(false)
-  const [showSpec, setShowSpec] = useState(false)
-  const [showCode, setShowCode] = useState(false)
-  const [showDemand, setShowDemand] = useState(false)
+  const [activeTab, setActiveTab] = useState<AgentTab>(null)
 
   // 代码手工微调
   const [isEditingCode, setIsEditingCode] = useState(false)
   const [draftCode, setDraftCode] = useState('')
   const [isSaving, setIsSaving] = useState(false)
   const [saveMsg, setSaveMsg] = useState('')
+  const hasCode = !!(code.trim() || draftCode.trim())
+  // 代码历史版本（V4）
+  const [versions, setVersions] = useState<Array<Record<string, unknown>>>([])
+  const [versionPreview, setVersionPreview] = useState<{ seq: number; code: string; diff?: string } | null>(null)
+  const [versionBusy, setVersionBusy] = useState(false)
+  // V5 上游差异（fork 基准 → 上游 / 本地）
+  const [forkDiff, setForkDiff] = useState<{ base_available: boolean; files: Array<Record<string, unknown>> } | null>(null)
+  const [forkDiffBusy, setForkDiffBusy] = useState(false)
+  const [forkSyncMsg, setForkSyncMsg] = useState('')
+  // V6 业务流程图
+  const [flowchart, setFlowchart] = useState<BusinessFlowGraph | null>(null)
+  const [flowchartBusy, setFlowchartBusy] = useState(false)
 
   // 覆盖层（fork）状态：内置 Agent 要修改先复制为私有副本；null=非内置/未知
   const [forkStatus, setForkStatus] = useState<{
-    is_builtin: boolean; has_copy: boolean; forked: boolean; upstream_changed: boolean
+    is_builtin: boolean
+    owner?: string
+    is_owner: boolean
+    has_copy: boolean
+    forked: boolean
+    upstream_changed: boolean
   } | null>(null)
   const [detailSource, setDetailSource] = useState<string | null>(null)
   const [forkBusy, setForkBusy] = useState(false)
@@ -169,7 +190,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
         }
         // fork 状态决定徽章与编辑入口行为：非内置直接返回 null 不打扰
         agentApi.getForkStatus(agent.id)
-          .then((fs) => setForkStatus(fs.is_builtin ? fs : null))
+          .then(setForkStatus)
           .catch(() => setForkStatus(null))
       })
       .catch(() => {})
@@ -210,6 +231,37 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
       .catch(() => {})
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agent?.id])
+
+  // 切换 Agent 时回到默认页签，避免把上一个 Agent 的版本/流程图状态带过来
+  useEffect(() => {
+    setActiveTab(null)
+    setVersionPreview(null)
+    setVersions([])
+    setFlowchart(null)
+  }, [agent?.id])
+
+  // 代码被清空/尚未加载时，若正停在这两个依赖代码的页签上，自动回到默认页
+  useEffect(() => {
+    if (!hasCode && (activeTab === 'versions' || activeTab === 'flowchart')) {
+      setActiveTab(null)
+    }
+  }, [hasCode, activeTab])
+
+  // Esc 收起当前页签；输入框/文本域聚焦时不拦截，避免影响编辑与发送
+  useEffect(() => {
+    if (!activeTab) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      const target = e.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return
+      }
+      setActiveTab(null)
+      setVersionPreview(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [activeTab])
 
   if (!agent) {
     return (
@@ -279,21 +331,21 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     // 切换前记录当前滚动位置：展开后滚到面板，收起后恢复到此位置
     if (container) panelScrollRef.current = container.scrollTop
 
-    const isOpening = panel === 'spec' ? !showSpec : panel === 'code' ? !showCode : !showDemand
+    const next: AgentTab = activeTab === panel ? null : panel
 
-    if (panel === 'spec') { setShowSpec(!showSpec); setShowCode(false); setShowDemand(false) }
-    else if (panel === 'code') {
-      setShowCode(!showCode); setShowSpec(false); setShowDemand(false)
-      // 打开代码面板时重置草稿，避免沿用上一个 Agent 的内容
-      if (!showCode) { setDraftCode(code); setIsEditingCode(false); setSaveMsg('') }
+    // 打开代码面板时重置草稿，避免沿用上一个 Agent 的内容
+    if (next === 'code') {
+      setDraftCode(code)
+      setIsEditingCode(false)
+      setSaveMsg('')
     }
-    else { setShowDemand(!showDemand); setShowSpec(false); setShowCode(false) }
+    setActiveTab(next)
 
     // 等待 DOM 更新后再滚动（两层 rAF 确保面板已挂载/卸载）
     requestAnimationFrame(() => requestAnimationFrame(() => {
       const el = scrollContainerRef.current
       if (!el) return
-      if (isOpening) {
+      if (next !== null) {
         const panelEl = panel === 'spec' ? specPanelRef.current
           : panel === 'demand' ? demandPanelRef.current : codePanelRef.current
         if (panelEl) {
@@ -350,11 +402,18 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
   /** 内置资源不可直接写：保存前先确保有我的副本（就地复制到私有），返回可否继续 */
   const ensurePrivateCopy = async (): Promise<boolean> => {
     if (!agent) return false
+    // 现取服务端状态：避免组件状态过期把「所有者」误判成需要 fork
+    const st = await agentApi.getForkStatus(agent.id).catch(() => null)
+    if (st) setForkStatus(st)
+    const isOwner = st?.is_owner ?? forkStatus?.is_owner ?? false
+    const isBuiltin = st?.is_builtin ?? forkStatus?.is_builtin ?? false
+    const hasCopy = st?.has_copy ?? forkStatus?.has_copy ?? false
+    if (isOwner) return true
     if (isPublicAgent && !isAdmin) {
       await alertDialog('不可直接修改', `「${agent.name}」是公共/系统 Agent，请先复制为我的副本。`)
       return false
     }
-    if (!(forkStatus?.is_builtin && !forkStatus.has_copy)) return true
+    if (!isBuiltin || hasCopy) return true
     const ok = await confirmDialog({
       title: '保存前先复制为我的副本？',
       description: `「${agent.name}」是内置 Agent（随系统分发，不可直接修改）。确认后会先复制为你的副本，再保存本次修改。`,
@@ -363,7 +422,9 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     if (!ok) return false
     try {
       await agentApi.fork(agent.id)
-      setForkStatus({ ...(forkStatus ?? { is_builtin: true, forked: false, upstream_changed: false }), has_copy: true, forked: true })
+      setForkStatus((prev) => prev
+        ? { ...prev, has_copy: true, forked: true }
+        : { is_builtin: true, is_owner: false, has_copy: true, forked: true, upstream_changed: false })
       return true
     } catch (e) {
       await alertDialog('复制副本失败', String(e))
@@ -390,15 +451,82 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     }
   }
 
+  const openFlowchart = async () => {
+    if (!agent || !hasCode) return
+    if (activeTab === 'flowchart') {
+      setActiveTab(null)
+      return
+    }
+    setActiveTab('flowchart')
+    setVersionPreview(null)
+    setFlowchartBusy(true)
+    try {
+      setFlowchart(await agentApi.businessFlow(agent.id))
+    } catch (e) {
+      setFlowchart({ available: false, reason: `加载失败: ${String(e)}` })
+    } finally { setFlowchartBusy(false) }
+  }
+
+  const openVersions = async () => {
+    if (!agent || !hasCode) return
+    if (activeTab === 'versions') {
+      setActiveTab(null)
+      setVersionPreview(null)
+      return
+    }
+    setActiveTab('versions')
+    setVersionBusy(true)
+    try {
+      const data = await agentApi.listVersions(agent.id)
+      setVersions(data.versions || [])
+    } catch (e) { setSaveMsg(`加载历史失败: ${String(e)}`) } finally { setVersionBusy(false) }
+  }
+
+  const previewVersion = async (seq: number) => {
+    if (!agent) return
+    setVersionBusy(true)
+    try {
+      const data = await agentApi.getVersion(agent.id, seq)
+      setVersionPreview(data)
+    } catch (e) { setSaveMsg(`读取版本失败: ${String(e)}`) } finally { setVersionBusy(false) }
+  }
+
+  const rollbackTo = async (seq: number) => {
+    if (!agent) return
+    if (!(await ensurePrivateCopy())) return
+    const ok = await confirmDialog({
+      title: '回滚代码',
+      description: `确定回滚到版本 v${String(seq).padStart(6, '0')}？当前代码会先保存为历史版本，回滚可再撤销。`,
+    })
+    if (!ok) return
+    setVersionBusy(true)
+    try {
+      await agentApi.rollbackVersion(agent.id, seq)
+      const data = await agentApi.listVersions(agent.id)
+      setVersions(data.versions || [])
+      const restored = await agentApi.getVersion(agent.id, seq)
+      setCode(restored.code)
+      setDraftCode(restored.code)
+      setVersionPreview(null)
+      setSaveMsg(running ? '已回滚，重启后生效' : '已回滚')
+    } catch (e) { setSaveMsg(`回滚失败: ${String(e)}`) } finally { setVersionBusy(false) }
+  }
+
   const handleEditInEditor = async () => {
     if (!agent) return
-    if (isPublicAgent && !isAdmin) {
+    // 现取服务端状态：所有者（含系统身份）直接编辑，不提示复制
+    const st = await agentApi.getForkStatus(agent.id).catch(() => null)
+    if (st) setForkStatus(st)
+    const isOwner = st?.is_owner ?? forkStatus?.is_owner ?? false
+    const isBuiltin = st?.is_builtin ?? forkStatus?.is_builtin ?? false
+    const hasCopy = st?.has_copy ?? forkStatus?.has_copy ?? false
+    if (!isOwner && isPublicAgent && !isAdmin) {
       await alertDialog('不可直接修改', `「${agent.name}」是超级用户发布的公共 Agent，请先复制为我的副本。`)
       return
     }
     // 内置 Agent 不可直接修改（改了就是改 git 里的系统文件）：
     // 先复制为我的副本，编辑落私有，内置不受影响（方案 C）
-    if (forkStatus?.is_builtin && !forkStatus.has_copy) {
+    if (isBuiltin && !isOwner && !hasCopy) {
       const ok = await confirmDialog({
         title: '编辑前先复制为我的副本？',
         description: `「${agent.name}」是内置 Agent（随系统分发，不可直接修改）。确认后会复制为你的副本并进入编辑，内置版本不受影响。`,
@@ -408,7 +536,9 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
       setForkBusy(true)
       try {
         await agentApi.fork(agent.id)
-        setForkStatus({ ...forkStatus, has_copy: true, forked: true })
+        setForkStatus((prev) => prev
+          ? { ...prev, has_copy: true, forked: true }
+          : { is_builtin: true, is_owner: false, has_copy: true, forked: true, upstream_changed: false })
       } catch (e) {
         await alertDialog('复制副本失败', String(e))
         setForkBusy(false)
@@ -429,7 +559,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
 
   /** 丢弃副本：删除私有文件与条目，回到内置版本 */
   const handleDiscardFork = async () => {
-    if (!agent) return
+    if (!agent || forkStatus?.is_owner) return
     const ok = await confirmDialog({
       title: `丢弃「${agent.name}」的我的副本？`,
       description: '副本上的所有修改将丢失，之后直接使用内置版本。',
@@ -440,7 +570,9 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     setForkBusy(true)
     try {
       await agentApi.discardFork(agent.id)
-      setForkStatus({ is_builtin: true, has_copy: false, forked: false, upstream_changed: false })
+      setForkStatus((prev) => prev
+        ? { ...prev, has_copy: false, forked: false, upstream_changed: false }
+        : prev)
       const data = await (await fetch(`${BASE_URL}/api/agent/${agent.id}`)).json()
       setSpecMd(data.spec_md || '')
       setCode(data.code || '')
@@ -453,7 +585,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
 
   /** 上游有更新：按当前内置重新复制（副本改动丢弃） */
   const handleRefork = async () => {
-    if (!agent) return
+    if (!agent || forkStatus?.is_owner) return
     const ok = await confirmDialog({
       title: '用最新内置版本重新复制？',
       description: '内置版本已有更新。重新复制将以最新内置内容覆盖我的副本，副本上的修改会丢失。',
@@ -464,15 +596,47 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     setForkBusy(true)
     try {
       await agentApi.fork(agent.id)
-      setForkStatus({ is_builtin: true, has_copy: true, forked: true, upstream_changed: false })
+      setForkStatus((prev) => prev
+        ? { ...prev, has_copy: true, forked: true, upstream_changed: false }
+        : prev)
     } catch (e) {
       await alertDialog('复制失败', String(e))
     }
     setForkBusy(false)
   }
 
+  const openForkDiff = async () => {
+    if (!agent) return
+    setForkDiffBusy(true)
+    try {
+      setForkDiff(await agentApi.forkDiff(agent.id))
+      setForkSyncMsg('')
+    } catch (e) { await alertDialog('读取上游差异失败', String(e)) } finally { setForkDiffBusy(false) }
+  }
+
+  const syncForkFile = async (path: string, force = false) => {
+    if (!agent) return
+    setForkDiffBusy(true)
+    try {
+      const r = await agentApi.forkSync(agent.id, [path], force)
+      if (r.conflicts?.length) {
+        setForkSyncMsg(`冲突：${path} 本地也改过，确认后用「强制覆盖」`)
+      } else if (r.synced?.length) {
+        setForkSyncMsg(`已同步 ${path}`)
+        setForkDiff(await agentApi.forkDiff(agent.id))
+      } else {
+        setForkSyncMsg(`未同步 ${path}（上游无变化）`)
+      }
+    } catch (e) { setForkSyncMsg(`同步失败: ${String(e)}`) } finally { setForkDiffBusy(false) }
+  }
+
   // 来源徽章（公共/系统、我的副本、我的 Agent）——span 而非 Badge：需要 title 悬浮解释
   const forkBadge = (() => {
+    if (forkStatus?.is_owner) {
+      return forkStatus.is_builtin
+        ? { label: '公共/系统（所有者）', cls: 'bg-maia-accent-light text-maia-accent border-maia-accent-border', title: '当前身份是该公共 Agent 的作者：直接编辑公共层，不存在副本与上游' }
+        : { label: '我的 Agent', cls: 'bg-maia-success-bg text-maia-success border-maia-success/20', title: '我创建的 Agent（私有目录）' }
+    }
     if (forkStatus?.is_builtin) {
       return forkStatus.has_copy
         ? { label: '我的副本', cls: 'bg-maia-warning-bg text-maia-warning border-maia-warning/20', title: '已复制为私有副本：编辑与运行都用副本，公共/系统版本不受影响' }
@@ -728,7 +892,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
           )}
 
           <div className="ml-auto flex items-center gap-2 shrink-0">
-            {forkStatus?.is_builtin && forkStatus.has_copy && (
+            {forkStatus?.is_builtin && !forkStatus.is_owner && forkStatus.has_copy && (
               <button
                 onClick={handleDiscardFork}
                 disabled={forkBusy}
@@ -738,7 +902,18 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
                 丢弃副本
               </button>
             )}
-            {forkStatus?.upstream_changed && (
+            {forkStatus?.has_copy && !forkStatus.is_owner && forkStatus.upstream_changed && (
+              <button
+                onClick={() => void openForkDiff()}
+                disabled={forkDiffBusy}
+                title="查看上游改了什么、本地改了什么；可按文件选择性同步"
+                className="inline-flex items-center h-7 px-2.5 rounded text-[12px] whitespace-nowrap border border-maia-border text-maia-text-muted hover:bg-maia-sidebar-hover hover:text-maia-text transition-colors shrink-0 disabled:opacity-40"
+              >
+                {forkDiffBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                上游差异
+              </button>
+            )}
+            {forkStatus?.has_copy && !forkStatus.is_owner && forkStatus.upstream_changed && (
               <button
                 onClick={handleRefork}
                 disabled={forkBusy}
@@ -775,20 +950,69 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
             </a>
           </div>
         </div>
+        {forkDiff && (
+          <div className="px-3 py-2 border-t border-maia-border/60 max-h-64 overflow-auto">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-[12px] font-medium text-maia-text-secondary">
+                上游差异（fork 基准 → 当前上游 / 当前本地）
+              </span>
+              <button onClick={() => setForkDiff(null)}>
+                <X className="h-3 w-3 text-maia-text-muted" />
+              </button>
+            </div>
+            {!forkDiff.base_available && (
+              <p className="text-[12px] text-maia-warning mb-1">
+                该副本创建于 V5 之前，缺少基准快照，只能展示当前差异；可重新复制副本后再对比。
+              </p>
+            )}
+            {forkDiff.files.filter((f) => String(f.status) !== 'unchanged').map((f) => {
+              const status = String(f.status)
+              const label: Record<string, string> = {
+                upstream: '上游已改', local: '本地已改', both: '双方都改',
+                same: '内容一致', unknown: '无法判断',
+                local_added: '本地新增', upstream_added: '上游新增',
+              }
+              return (
+                <div key={String(f.path)} className="py-1 border-t border-maia-border-light">
+                  <div className="flex items-center gap-2 text-[12px]">
+                    <span className="font-mono text-maia-text-muted truncate">{String(f.path)}</span>
+                    <span className={status === 'both' ? 'text-maia-danger' : status === 'upstream' ? 'text-maia-warning' : 'text-maia-text-muted'}>
+                      {label[status] || status}
+                    </span>
+                    {(status === 'upstream' || status === 'both' || status === 'unknown') && (
+                      <button className="ml-auto text-maia-accent hover:underline"
+                        onClick={() => void syncForkFile(String(f.path))}>同步上游</button>
+                    )}
+                    {status === 'both' && (
+                      <button className="text-maia-warning hover:underline"
+                        onClick={() => void syncForkFile(String(f.path), true)}>强制覆盖</button>
+                    )}
+                  </div>
+                  {typeof f.upstream_diff === 'string' && f.upstream_diff && (
+                    <pre className="mt-1 max-h-32 overflow-auto rounded bg-maia-code-bg p-2 text-[12px] font-mono text-maia-code-text whitespace-pre">
+                      {f.upstream_diff}
+                    </pre>
+                  )}
+                </div>
+              )
+            })}
+            {forkSyncMsg && <p className="mt-1 text-[12px] text-maia-text-muted">{forkSyncMsg}</p>}
+          </div>
+        )}
         <div className="flex items-center gap-1 px-3 h-9 border-t border-maia-border/60 overflow-x-auto">
           {hasDemand && (
             <button
               onClick={() => togglePanel('demand')}
               className={cn(
                 'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
-                showDemand
+                activeTab === 'demand'
                   ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
                   : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
               )}
-              title="需求描述"
+              title="需求描述（再次点击收起）"
             >
               <FileText className="h-3.5 w-3.5" />
-              {showDemand ? '收起需求' : '需求描述'}
+              {activeTab === 'demand' ? '收起需求' : '需求描述'}
             </button>
           )}
           <button
@@ -796,27 +1020,59 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
             onClick={() => togglePanel('spec')}
             className={cn(
               'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
-              showSpec
+              activeTab === 'spec'
                 ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
                 : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
             )}
+            title="MD 文档（再次点击收起）"
           >
             <FileText className="h-3.5 w-3.5" />
-            {showSpec ? '收起 MD 文档' : 'MD 文档'}
+            {activeTab === 'spec' ? '收起 MD 文档' : 'MD 文档'}
           </button>
           <button
             data-testid="agent-code-toggle"
             onClick={() => togglePanel('code')}
+            title="代码（再次点击收起）"
             className={cn(
               'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
-              showCode
+              activeTab === 'code'
                 ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
                 : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
             )}
           >
             <FileCode className="h-3.5 w-3.5" />
-            {showCode ? '收起代码' : '代码'}
+            {activeTab === 'code' ? '收起代码' : '代码'}
           </button>
+          {hasCode && (
+            <>
+              <button
+                data-testid="agent-versions-toggle"
+                onClick={() => void openVersions()}
+                className={cn(
+                  'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
+                  activeTab === 'versions'
+                    ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
+                    : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
+                )}
+              >
+                <History className="h-3.5 w-3.5" />
+                历史版本
+              </button>
+              <button
+                data-testid="agent-flowchart-toggle"
+                onClick={() => void openFlowchart()}
+                className={cn(
+                  'inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border transition-colors shrink-0',
+                  activeTab === 'flowchart'
+                    ? 'bg-maia-accent-light text-maia-accent border-maia-accent-border'
+                    : 'text-maia-text-muted border-transparent hover:bg-maia-sidebar-hover hover:text-maia-text',
+                )}
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                业务流程图
+              </button>
+            </>
+          )}
           <button
             onClick={async () => {
               if (messages.length === 0) return
@@ -841,7 +1097,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
             onClick={() => void handleEditInEditor()}
             disabled={forkBusy}
             className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border border-transparent text-maia-text-muted hover:bg-maia-sidebar-hover hover:text-maia-text transition-colors shrink-0 disabled:opacity-40"
-            title={forkStatus?.is_builtin && !forkStatus.has_copy
+            title={forkStatus?.is_builtin && !forkStatus.is_owner && !forkStatus.has_copy
               ? '内置 Agent：先复制为我的副本再编辑'
               : '带齐现有文档与代码，从审阅步进入编辑'}
           >
@@ -852,17 +1108,35 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
       </div>
 
       {/* Content area */}
-      <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-auto p-4">
+      <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-auto p-4 relative">
+        {activeTab === 'versions' && hasCode ? (
+          <div className="max-w-6xl mx-auto h-full">
+            <VersionHistoryView
+              testIdPrefix="agent"
+              versions={versions}
+              preview={versionPreview}
+              busy={versionBusy}
+              onPreview={(seq) => void previewVersion(seq)}
+              onRollback={(seq) => void rollbackTo(seq)}
+              onClose={() => { setActiveTab(null); setVersionPreview(null) }}
+            />
+          </div>
+        ) : activeTab === 'flowchart' && hasCode ? (
+          <div className="max-w-6xl mx-auto h-full">
+            <BusinessFlowPanel full graph={flowchart} busy={flowchartBusy}
+              onClose={() => setActiveTab(null)} />
+          </div>
+        ) : (
         <div className="max-w-2xl mx-auto space-y-4">
 
           {/* MD Spec panel */}
-          {showSpec && (
+          {activeTab === 'spec' && (
             <div ref={specPanelRef}>
               <Card className="border-maia-border">
               <CardBody>
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-[13px] font-medium text-maia-text-secondary">MD 规范文档</span>
-                  <button onClick={() => setShowSpec(false)}><X className="h-3 w-3 text-maia-text-muted" /></button>
+                  <button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button>
                 </div>
                 <pre className="text-[13px] font-mono leading-[22px] text-maia-text whitespace-pre-wrap bg-maia-bg rounded p-3 border border-maia-border">
                   {specMd || '加载中...'}
@@ -873,13 +1147,13 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
           )}
 
           {/* Demand description panel */}
-          {showDemand && demandMd && (
+          {activeTab === 'demand' && demandMd && (
             <div ref={demandPanelRef}>
               <Card className="border-maia-border">
               <CardBody>
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-[13px] font-medium text-maia-text-secondary">用户需求描述</span>
-                  <button onClick={() => setShowDemand(false)}><X className="h-3 w-3 text-maia-text-muted" /></button>
+                  <button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button>
                 </div>
                 <pre className="text-[13px] font-mono leading-[22px] text-maia-text whitespace-pre-wrap bg-maia-bg rounded p-3 border border-maia-border">
                   {demandMd}
@@ -890,7 +1164,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
           )}
 
           {/* Code panel */}
-          {showCode && (
+          {activeTab === 'code' && (
             <div ref={codePanelRef}>
               <Card className="border-maia-border">
               <CardBody>
@@ -919,7 +1193,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
                       {isSaving ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Save className="h-2.5 w-2.5" />}
                       保存代码
                     </button>
-                    <button onClick={() => setShowCode(false)}><X className="h-3 w-3 text-maia-text-muted" /></button>
+                    <button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button>
                   </div>
                 </div>
                 {isEditingCode ? (
@@ -1181,6 +1455,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
             <div ref={bottomRef} />
           </div>
         </div>
+        )}
       </div>
 
       {/* Input — 仅交互式 Agent 显示对话输入框 */}

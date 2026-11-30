@@ -721,6 +721,11 @@ Modified code:"""
 
     impl_dir = tool_reg._get_impl_dir() / args.tool_id
     impl_dir.mkdir(parents=True, exist_ok=True)
+    # 写前快照：对话内改工具同样要有历史版本
+    from core.resource.versioning import VersionStore
+    from core.user_context import get_current_user_id
+    VersionStore(impl_dir, "tool.py").snapshot(
+        "modify-tool", get_current_user_id())
     (impl_dir / "tool.py").write_text(modified, encoding="utf-8")
     return {
         "tool_id": args.tool_id, "saved": True,

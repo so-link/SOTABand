@@ -48,9 +48,12 @@ MAX_MEMBERS = 2000          # 成员数上限
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # 实现目录里不打进包的噪声
+# versions/ 是本地历史版本（V4），随包导出会把体积放大数倍，且版本线属于
+# 本机运行时数据，不应跨环境搬运。
 _SKIP_DIRS = {
     "__pycache__", ".venv", "venv", ".git", ".idea", ".vscode",
     "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    "versions",
 }
 _SKIP_SUFFIX = {".pyc", ".pyo", ".pyd", ".log", ".tmp", ".orig", ".rej"}
 
