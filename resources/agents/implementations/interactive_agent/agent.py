@@ -321,7 +321,12 @@ class InteractiveAgent(BaseAgent):
             )
             if pending["missing"]:
                 p = pending["missing"][0]
-                yield {"event": "content", "data": {"text": f"请提供 **{p['name']}** ({p.get('desc', '')}) 的值。"}}
+                _hint = ""
+                if (p.get("name") or "").lower() in ("dataset_id", "dataset", "data_id", "dir_id"):
+                    # 数据集参数追问时给出真实候选（复用统一 hint），
+                    # 避免用户凭空猜名字又被判不存在。
+                    _hint = "\n" + self._dataset_hint("", "not_found", [])
+                yield {"event": "content", "data": {"text": f"请提供 **{p['name']}** ({p.get('desc', '')}) 的值。{_hint}"}}
                 return
             self._pending_calls.pop(session_key, None)
             matched_tool = {"id": pending["tool_id"], "name": pending["tool_name"]}
@@ -584,32 +589,48 @@ class InteractiveAgent(BaseAgent):
                 if not registered_dataset_id:
                     registered_dataset_id = tool_result.get("dataset_id") or tool_result.get("registered_dataset_id")
 
+                # 工具返回 task_request → 转成长任务（平台现成机制）。
+                # 只有成功结果才提交；提交失败时 submit_task_result 会降级为 failed 文本，
+                # 不阻断后续回复。
+                _td = tool_result.get("data", {}) if isinstance(tool_result, dict) else {}
+                if _ok and isinstance(_td, dict) and isinstance(_td.get("task_request"), dict):
+                    tool_result = self.submit_task_result(tool_result, matched_tool)
+
                 # title 与 summary 按成功/失败区分，避免失败时仍显示"工具执行"
                 _result_title = f"工具执行: {matched_tool['name']}" if _ok else f"工具执行失败: {matched_tool['name']}"
                 _result_summary = tool_result.get("message") or (
                     "工具未返回有效结果" if not tool_result
                     else json.dumps(tool_result, ensure_ascii=False, default=str)[:200]
                 )
+                _card_type = str(tool_result.get("card_type") or "result-summary")
+                if _card_type == "task-progress":
+                    # 长任务：把 task/task_id 放到卡片 data 顶层，供 TaskProgressCard 轮询。
+                    _card_data = {**tool_result.get("data", {}),
+                                  "tool_id": matched_tool["id"],
+                                  "target_card_id": exec_op_id}
+                else:
+                    _card_data = {
+                        "tool_id": matched_tool["id"],
+                        "result": tool_result,
+                        "registered_dataset_id": registered_dataset_id,
+                        # 回灌目标：确认门执行卡（card_id=op_id）。前端把本卡
+                        # 合并进执行卡展示，不再单独渲染一张结果卡。
+                        "target_card_id": exec_op_id,
+                    }
                 yield {
                     "event": "card",
                     "data": {
-                        "type": "result-summary",
+                        "type": _card_type,
                         "title": _result_title,
                         "summary": _result_summary,
-                        "data": {
-                            "tool_id": matched_tool["id"],
-                            "result": tool_result,
-                            "registered_dataset_id": registered_dataset_id,
-                            # 回灌目标：确认门执行卡（card_id=op_id）。前端把本卡
-                            # 合并进执行卡展示，不再单独渲染一张结果卡。
-                            "target_card_id": exec_op_id,
-                        },
+                        "data": _card_data,
                     },
                 }
-                # 图片/表格/文件 → 直接结束，不调 LLM（前端已有渲染器）。
+                # 图片/表格/文件/long-task → 直接结束，不调 LLM（前端已有渲染器）。
                 # 失败不能静默：卡片上的报错是给机器看的，用户还需要一句
                 # 「哪里不对、下一步怎么办」，否则对话停在一张红灯卡片上。
-                if _ok and tool_result.get("output_format") in ("image", "table", "file"):
+                if _ok and (tool_result.get("output_format") in ("image", "table", "file", "task")
+                            or _card_type == "task-progress"):
                     return
                 if not _ok:
                     yield {"event": "content", "data": {
@@ -1025,11 +1046,15 @@ class InteractiveAgent(BaseAgent):
             for t in active:
                 properties = {}
                 required = []
+                required_seen = set()
                 for p in t.get("param_meta") or []:
                     jtype = type_map.get((p.get("type") or "string").lower(), "string")
                     properties[p["name"]] = {"type": jtype, "description": p.get("desc", "")}
-                    if p.get("required"):
+                    # 多模式工具同一参数名在每个 mode 下各有一条 param_meta，
+                    # required 数组必须唯一，否则 function calling schema 被拒（400）。
+                    if p.get("required") and p["name"] not in required_seen:
                         required.append(p["name"])
+                        required_seen.add(p["name"])
                 desc = t.get("description") or t.get("name", "")
                 if t.get("tags"):
                     desc = f"{desc}（标签: {', '.join(t['tags'][:3])}）"
@@ -2190,9 +2215,20 @@ class InteractiveAgent(BaseAgent):
     @staticmethod
     def _dataset_hint(val: str, status: str, candidates: list[dict]) -> str:
         """生成数据集未命中/重名的用户提示（候选只作提示，绝不自动选中）。"""
+        # val 为空（初次追问场景）→ 列出真实数据集供用户选择，避免凭空猜名
+        if not val and not candidates:
+            try:
+                from core.resource.registry.data_registry import DataRegistry
+                entries = DataRegistry()._read()[:8]
+                candidates = [{"name": str(e.get("name") or ""), "id": str(e.get("id") or "")}
+                              for e in entries if e.get("id")]
+            except Exception:
+                candidates = []
         lines = []
         if status == "ambiguous":
             lines.append(f"找到多个名为「{val}」的数据集，请回复其中一个 **id** 指定：")
+        elif not val:
+            lines.append("当前数据空间中可用的数据集（名称 : id）：")
         else:
             lines.append(f"没有找到名为「{val}」的数据集（请检查名称是否完全一致）。")
             if candidates:
@@ -2232,6 +2268,11 @@ class InteractiveAgent(BaseAgent):
         # 「CSV/目录」等字样，按关键词会被误判成路径，随后解析不到真实文件
         # 被丢掉，工具反而报「参数不足」。这类参数原样透传给工具。
         if name in ("dataset_id", "dataset", "data_id", "dir_id"):
+            return False
+        # 模型 name/id 是模型空间里的逻辑标识，不是文件路径。
+        # 提示语常含「权重文件」「路径」等词（如"不传新权重路径"），
+        # 若按关键词判定会把 model 当路径参数，导致用户传 id 时被要求找真实文件。
+        if name in ("model", "base_model", "model_id", "vision_model"):
             return False
         return (
             any(kw in desc for kw in ("文件", "路径", "目录", "pdf", "图片", "图像", "csv", "文档"))
@@ -2373,12 +2414,18 @@ class InteractiveAgent(BaseAgent):
         a = answer.strip()
         a_lower = a.lower()
 
-        # 1. 按编号选择：1 / 第1个 / 模式1
-        num_matches = re.findall(r"\d+", a)
-        if num_matches:
-            idx = int(num_matches[0])
-            if 1 <= idx <= len(modes):
-                return modes[idx - 1]
+        # 1. 按编号选择：仅接受明确的选模式语境，避免把消息里的无关数字
+        #    （如 "Test04 YOLO训练" 里的 04）误判成模式编号。
+        #    可接受："3" / "第3个" / "模式3" / "选3"
+        idx = None
+        if re.fullmatch(r"\d{1,2}", a):
+            idx = int(a)
+        else:
+            m_num = re.search(r"(?:第|模式\s*|选\s*)(\d{1,2})\s*(?:个|项)?", a)
+            if m_num:
+                idx = int(m_num.group(1))
+        if idx is not None and 1 <= idx <= len(modes):
+            return modes[idx - 1]
 
         # 2. 按模式 id 精确匹配
         for m in modes:
@@ -2469,6 +2516,15 @@ class InteractiveAgent(BaseAgent):
                     if resolved:
                         params[name] = resolved
                     # 路径解析不到就不填，交给引导流程要用户提供真实文件
+                elif (name or "").lower() in ("dataset_id", "dataset", "data_id", "dir_id"):
+                    # 数据集类参数必须过真实注册表校验（复用 _pick_dataset_id）：
+                    # LLM 初次抽取常把任务描述里的词当数据集名（如"香菇蘑菇测试，数据清洗"
+                    # → dataset=香菇蘑菇测试），直接采纳会让工具报"数据集不存在"。
+                    # 精确命中才填 id；重名/未命中一律不填 → 交给 _check_missing_params
+                    # 用 _dataset_hint 追问用户，绝不猜。
+                    cand, _status, _candidates = self._pick_dataset_id(str(val))
+                    if cand:
+                        params[name] = cand
                 else:
                     params[name] = val
         except Exception:
