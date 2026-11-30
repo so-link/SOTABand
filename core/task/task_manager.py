@@ -22,6 +22,28 @@ from core.user_context import get_current_user_id
 from core.workflow.paths import task_registry_file, task_runs_dir
 
 
+# 进度文案由任务自己在 metadata 里声明（progress_label / progress_unit）。
+# core 不认识任何具体业务类型——新增任务只要在创建时写这两个字段，
+# 不必回来改这里（原先的 kind→措辞字典会被迫随每个新业务扩张）。
+def _progress_label(task: dict[str, Any]) -> str:
+    meta = task.get("metadata") or {}
+    return str(meta.get("progress_label") or "处理中")
+
+
+def _progress_message(task: dict[str, Any], epoch: int, total: int,
+                      raw_message: Any = None) -> str:
+    """进度文案：CLI 自带 message 时优先；否则按 metadata 的 label/unit 拼。
+
+    单位（如 "epoch"）同样由任务自定义，缺省不带单位，避免按张计数的
+    任务被显示成 "epoch X/Y"。
+    """
+    if raw_message:
+        return str(raw_message)
+    label = _progress_label(task)
+    unit = str((task.get("metadata") or {}).get("progress_unit") or "").strip()
+    return f"{label}: {unit} {epoch}/{total}" if unit else f"{label}: {epoch}/{total}"
+
+
 def _owned_by(task: dict[str, Any], owner: str | None) -> bool:
     """归属过滤：``owner=None`` 表示内部调用（worker / workflow，不过滤）。
 
@@ -198,18 +220,76 @@ class TaskManager:
         if not log_path.exists():
             return task
         try:
-            tail = log_path.read_text(encoding="utf-8", errors="replace")[-8000:]
+            # 日志要给用户看完整前后文（不是截断的尾巴）。
+            # 上限 1MB 防止超大日志把 API 响应撑爆；正常训练日志远小于此。
+            raw = log_path.read_bytes()[-1024 * 1024:]
+            tail = raw.decode("utf-8", errors="replace")
+            # ultralytics 的日志带 ANSI 颜色码（colorstr 不认 NO_COLOR），
+            # 写进文件后前端会显示成 [34m[1m 这类乱码，展示前统一剥掉。
+            tail = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", tail)
         except OSError:
             return task
         task = dict(task)
-        task["log_tail"] = tail[-3000:]
+        task["log_tail"] = tail
+
         if task.get("status") == "running":
+            # 首选：CLI 写的独立 progress.json（不受日志刷屏影响，指标/batch 都在这）。
+            # 路径从 command 的 --out 推断：best.pt 同目录的 progress.json。
+            cmd = [str(x) for x in (task.get("command") or [])]
+            meta = task.get("metadata") or {}
+            progress_p = Path(meta["progress_path"]) if meta.get("progress_path") else None
+            if progress_p is None and "--out" in cmd:
+                try:
+                    out = Path(cmd[cmd.index("--out") + 1])
+                    progress_p = out.parent / "progress.json"
+                except (IndexError, OSError):
+                    progress_p = None
+            loaded = False
+            if progress_p and progress_p.exists():
+                try:
+                    p = json.loads(progress_p.read_text(encoding="utf-8"))
+                    epoch, total = int(p["epoch"]), int(p["total"])
+                    if total > 0:
+                        # CLI 可以给小数点级的总进度（含当前 epoch 已跑完的 batch）
+                        try:
+                            computed = min(99, max(0, int(float(p.get("progress_pct")))))
+                        except (TypeError, ValueError):
+                            computed = min(99, int(epoch * 100 / total))
+                        task["progress"] = max(int(task.get("progress") or 0), computed)
+                        # CLI 可以自带 message（如"标注中 3/12 张"），没有才按类型兜底
+                        task["message"] = _progress_message(task, epoch, total, p.get("message"))
+                        # 进度明细完全由 progress.json 决定：有 detail 就用 detail，
+                        # 否则把 metrics 的键值原样转成行。后端不认识任何业务字段，
+                        # 所以标注、训练、清洗、审核共用同一套渲染。
+                        detail = p.get("detail")
+                        if not (isinstance(detail, list) and detail):
+                            detail = [{"label": "进度", "value": f"{epoch}/{total}"}]
+                            for k, v in (p.get("metrics") or {}).items():
+                                detail.append({"label": str(k), "value": v})
+                            if p.get("eta_sec"):
+                                detail.append({"label": "eta", "value": f"{int(p['eta_sec'])}s"})
+                        task["progress_detail"] = detail
+                        if int(p.get("batch_total") or 0) > 0:
+                            task["progress_batch"] = {
+                                "done": int(p.get("batch") or 0),
+                                "total": int(p["batch_total"]),
+                                "label": str(p.get("batch_label") or "本批"),
+                            }
+                        loaded = True
+                except (ValueError, KeyError, TypeError, OSError):
+                    pass
+            if loaded:
+                return task
+            # 兼容旧日志（无 progress.json 的老任务）：读最后一条 epoch=N，单调递增
             epoch_matches = re.findall(r"epoch=(\d+)", tail)
             epochs = int(task.get("metadata", {}).get("epochs") or 0)
-            if epoch_matches and epochs > 0:
+            # 老日志兜底只对声明了 epoch 单位的任务生效，别的任务日志里
+            # 出现 epoch= 不该被当进度
+            if (str(meta.get("progress_unit") or "") == "epoch"
+                    and epoch_matches and epochs > 0):
                 epoch = int(epoch_matches[-1])
-                task["progress"] = min(99, max(int(task.get("progress", 1)), int(epoch * 100 / epochs)))
-                task["message"] = f"训练中: epoch {epoch}/{epochs}"
+                task["progress"] = min(99, max(int(task.get("progress") or 0), int(epoch * 100 / epochs)))
+                task["message"] = _progress_message(task, epoch, epochs)
         return task
 
 

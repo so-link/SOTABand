@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -40,6 +41,10 @@ def main(task_id: str) -> int:
             handler.on_cancel(task, task_id)
         return 0
     command_env = handler.process_environment() if handler and hasattr(handler, "process_environment") else None
+    # 子进程 stdout 直接写进 UTF-8 日志文件，必须让它也按 UTF-8 输出；
+    # Windows 默认 GBK，中文会变成乱码
+    command_env = dict(command_env or os.environ)
+    command_env.setdefault("PYTHONIOENCODING", "utf-8")
     try:
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
             process = subprocess.Popen(
