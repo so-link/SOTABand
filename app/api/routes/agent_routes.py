@@ -700,6 +700,15 @@ async def register_agent(req: RegisterAgentRequest):
     # 保存生成的代码到 implementations 目录（已在注册前通过静态安全审查）。
     # 与 registry 条目同根：public 落系统用户目录（全员可用），private 落私有根。
     if req.code.strip():
+        # 覆盖已有 Agent 前先快照旧代码（新建时 _locate 返回 None，直接跳过）
+        _existing_impl = _locate_agent_impl_dir(registered_id)
+        if _existing_impl is not None:
+            from core.resource.versioning import VersionStore
+            from core.user_context import get_current_user_id
+            VersionStore(
+                _existing_impl, "agent.py",
+                based_on=str(((_prev or {}).get("forked_from") or {}).get("builtin_hash") or ""),
+            ).snapshot("register", get_current_user_id())
         impl_dir = registry._get_impl_dir(visibility) / registered_id
         impl_dir.mkdir(parents=True, exist_ok=True)
         (impl_dir / "agent.py").write_text(req.code, encoding="utf-8")
@@ -878,8 +887,148 @@ async def save_agent_code(agent_id: str, req: SaveCodeRequest):
     # 优先写回原位置（内置资源就地更新）；不存在则写私有目录
     impl_dir = _locate_agent_impl_dir(agent_id) or (registry._get_impl_dir() / agent_id)
     impl_dir.mkdir(parents=True, exist_ok=True)
+    # 写前快照：把磁盘上的旧代码存成历史版本（内容未变时自动跳过）
+    from core.resource.versioning import VersionStore
+    from core.user_context import get_current_user_id
+    VersionStore(
+        impl_dir, "agent.py",
+        based_on=str((entry.get("forked_from") or {}).get("builtin_hash") or ""),
+    ).snapshot("save-code", get_current_user_id())
     (impl_dir / "agent.py").write_text(req.code, encoding="utf-8")
     return {"saved": agent_id}
+
+
+# ── 代码历史版本（V4）────────────────────────────────────────────
+
+def _agent_version_store(agent_id: str):
+    """定位 Agent 实现目录对应的版本仓库；实现不存在时 404。"""
+    from core.resource.versioning import VersionStore
+
+    impl_dir = _locate_agent_impl_dir(agent_id)
+    if impl_dir is None:
+        raise HTTPException(404, f"Agent 实现不存在: {agent_id}")
+    return VersionStore(impl_dir, "agent.py")
+
+
+def _agent_version_diff(store, code: str, seq: int) -> str:
+    """历史版本与当前代码的 unified diff（仅供前端展示）。"""
+    import difflib
+
+    current = ""
+    try:
+        current = store.code_path.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    return "".join(difflib.unified_diff(
+        current.splitlines(keepends=True),
+        code.splitlines(keepends=True),
+        fromfile="current", tofile=f"v{int(seq):06d}",
+    ))
+
+
+@router.get("/{agent_id}/business-flow")
+async def agent_business_flow(agent_id: str):
+    """业务流程图：Agent 代码 _step 为主，规范补充工具调用与异常处理。"""
+    if not await registry.get(agent_id):
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    from core.resource.business_flow import business_flow_cached
+
+    spec_md = ""
+    spec_path = _locate_agent_spec_path(agent_id)
+    if spec_path is not None:
+        try:
+            spec_md = spec_path.read_text(encoding="utf-8")
+        except OSError:
+            pass
+    code = ""
+    impl_dir = _locate_agent_impl_dir(agent_id)
+    if impl_dir is not None:
+        try:
+            code = (impl_dir / "agent.py").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    return business_flow_cached("agent", spec_md, code)
+
+
+@router.get("/{agent_id}/flowchart")
+async def agent_flowchart(agent_id: str):
+    """代码预览旁的流程图（AST 调用图）；失败时返回 available=False。"""
+    if not await registry.get(agent_id):
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    from core.resource.flowchart import flowchart_for
+
+    impl_dir = _locate_agent_impl_dir(agent_id)
+    if impl_dir is None:
+        return {"available": False, "reason": "实现目录不存在"}
+    try:
+        code = (impl_dir / "agent.py").read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return {"available": False, "reason": f"读取代码失败: {e}"}
+    return flowchart_for(code)
+
+
+@router.get("/{agent_id}/versions")
+async def list_agent_versions(agent_id: str):
+    """列出 Agent 代码的历史版本（按 seq 升序）。"""
+    if not await registry.get(agent_id):
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    return {"versions": _agent_version_store(agent_id).list_versions()}
+
+
+@router.get("/{agent_id}/versions/{seq}")
+async def get_agent_version(agent_id: str, seq: int):
+    """读取某个历史版本的代码，并返回与当前代码的 unified diff。"""
+    if not await registry.get(agent_id):
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    store = _agent_version_store(agent_id)
+    try:
+        code = store.read(seq)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    return {"seq": seq, "code": code, "diff": _agent_version_diff(store, code, seq)}
+
+
+@router.post("/{agent_id}/versions/{seq}/rollback")
+async def rollback_agent_version(agent_id: str, seq: int):
+    """回滚到指定版本：先快照当前代码，再写回目标版本。"""
+    entry = await registry.get(agent_id)
+    if not entry:
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    from app.api.deps import ensure_can_touch_builtin
+    ensure_can_touch_builtin(entry.get("source"), action="回滚")
+
+    store = _agent_version_store(agent_id)
+    try:
+        code = store.read(seq)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+    # 历史代码可能早于当前安全规则：回滚同样过两道闸门（enforce 下拒绝）
+    from core.security.code_scan import scan_code
+    scan = scan_code(code)
+    if not scan.ok:
+        raise HTTPException(400, "历史版本未通过静态安全审查：\n" + "\n".join(scan.errors))
+    from core.security.review import gate as _review_gate
+    _blocks, _ = _review_gate(code, agent_id)
+    if _blocks:
+        raise HTTPException(400, "历史版本未通过代码安全审查：\n" + "\n".join(
+            f"- {v.message}（第 {v.line} 行）" for v in _blocks))
+
+    from core.user_context import get_current_user_id
+    store.snapshot("pre-rollback", get_current_user_id())
+    store.code_path.write_text(code, encoding="utf-8")
+    return {"saved": agent_id, "rolled_back_to": seq}
+
+
+@router.post("/{agent_id}/versions/{seq}/pin")
+async def pin_agent_version(agent_id: str, seq: int, req: dict):
+    """标记/取消标记版本；pinned 版本不会被保留策略淘汰。"""
+    if not await registry.get(agent_id):
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    pinned = bool((req or {}).get("pinned", True))
+    if not _agent_version_store(agent_id).pin(seq, pinned):
+        raise HTTPException(404, f"版本不存在: {seq}")
+    return {"seq": seq, "pinned": pinned}
 
 
 class SaveStep1Request(BaseModel):
@@ -913,21 +1062,36 @@ async def get_agent_fork_status(agent_id: str):
 
     entry = await _visible_agent(agent_id)
     in_builtin = _fork.exists_in_upstream("agents", agent_id)
-    in_private = _fork.exists_in_private("agents", agent_id)
+    owner = _fork.owner_of(entry, "agents", agent_id)
+    is_owner = _fork.is_owner(entry, "agents", agent_id)
+    # 只有「私有实现目录与上游目录不是同一个物理路径」才算副本。
+    # 系统用户（uid=100）两层重合，has_copy 必须为 False。
+    has_copy = _fork.has_private_copy("agents", agent_id)
     forked_from = entry.get("forked_from") or {}
     upstream_changed = False
-    up_root = _fork.upstream_root("agents", agent_id)
-    if in_builtin and in_private and forked_from.get("builtin_hash") and up_root is not None:
-        upstream_changed = (
-            _fork.content_hash(up_root, "agents", agent_id)
-            != forked_from["builtin_hash"]
-        )
+    base_available = False
+    if in_builtin and has_copy:
+        # 有 fork-base：文件级三方对比；旧副本退回聚合哈希
+        try:
+            diff = _fork.compare_line("agents", agent_id)
+            base_available = bool(diff.get("base_available"))
+            upstream_changed = any(f.get("upstream_changed") for f in diff["files"])
+        except Exception:
+            up_root = _fork.upstream_root("agents", agent_id)
+            if forked_from.get("builtin_hash") and up_root is not None:
+                upstream_changed = (
+                    _fork.content_hash(up_root, "agents", agent_id)
+                    != forked_from["builtin_hash"]
+                )
     return {
         "is_builtin": in_builtin,
-        "has_copy": in_private,
-        "forked": bool(forked_from) and in_private,
+        "owner": owner,
+        "is_owner": is_owner,
+        "has_copy": has_copy,
+        "forked": bool(forked_from) and has_copy,
         "forked_from": forked_from or None,
         "upstream_changed": upstream_changed,
+        "base_available": base_available,
     }
 
 
@@ -939,8 +1103,12 @@ async def fork_agent(agent_id: str):
     entry = await _visible_agent(agent_id)
     if not _fork.exists_in_upstream("agents", agent_id):
         raise HTTPException(400, "该 Agent 不是公共 Agent（本就是用户资源，直接编辑即可）")
+    if _fork.is_owner(entry, "agents", agent_id):
+        raise HTTPException(400, "当前身份已是该 Agent 的所有者，直接编辑即可，无需复制副本")
 
     n = _fork.fork_copy("agents", agent_id)
+    # fork 基准快照：三方对比（base/upstream/local）的依据
+    _fork.snapshot_fork_base("agents", agent_id)
     from datetime import datetime as _dt
     await registry.update(agent_id, {
         "forked_from": {
@@ -952,16 +1120,66 @@ async def fork_agent(agent_id: str):
     return {"forked": agent_id, "files": n}
 
 
+class AgentForkSyncRequest(BaseModel):
+    """把上游选中的文件同步到私有副本。"""
+    files: list[str] = []
+    force: bool = False
+
+
+@router.get("/{agent_id}/fork-diff")
+async def agent_fork_diff(agent_id: str):
+    """上游 vs 本地副本的三方差异（按文件，含 unified diff）。"""
+    from core.resource import fork as _fork
+
+    entry = await _visible_agent(agent_id)
+    if not entry:
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    if not _fork.has_private_copy("agents", agent_id):
+        raise HTTPException(400, "该 Agent 没有私有副本，无法对比")
+    try:
+        return _fork.compare_line("agents", agent_id)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/{agent_id}/fork-sync")
+async def agent_fork_sync(agent_id: str, req: AgentForkSyncRequest):
+    """把上游选中的文件同步到私有副本；本地改动默认受保护。"""
+    from app.api.deps import ensure_can_touch_builtin
+    from core.resource import fork as _fork
+
+    entry = await _visible_agent(agent_id)
+    if not entry:
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    if not _fork.has_private_copy("agents", agent_id):
+        raise HTTPException(400, "该 Agent 没有私有副本，无法同步")
+    ensure_can_touch_builtin(entry.get("source"), action="同步上游")
+    if not req.files:
+        raise HTTPException(400, "files 不能为空")
+
+    impl_dir = _locate_agent_impl_dir(agent_id)
+    if impl_dir is not None and (impl_dir / "agent.py").is_file():
+        from core.resource.versioning import VersionStore
+        from core.user_context import get_current_user_id
+        VersionStore(impl_dir, "agent.py").snapshot(
+            "pre-sync", get_current_user_id())
+    try:
+        return _fork.sync_files("agents", agent_id, req.files, force=req.force)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
 @router.delete("/{agent_id}/fork")
 async def discard_agent_fork(agent_id: str):
     """丢弃私有副本：删除私有文件与私有条目，恢复为直接使用内置版本。"""
     from core.resource import fork as _fork
 
     entry = await _visible_agent(agent_id)
-    if not _fork.exists_in_private("agents", agent_id):
-        raise HTTPException(400, "该 Agent 没有私有副本")
-    if not _fork.exists_in_upstream("agents", agent_id):
-        raise HTTPException(400, "该 Agent 无公共版本可恢复（删除请走删除 Agent）")
+    if not entry:
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    if not _fork.has_private_copy("agents", agent_id):
+        raise HTTPException(
+            400, "当前没有私有副本，不能丢弃；系统/公共资源请走删除 Agent")
 
     _fork.drop_copy("agents", agent_id)
     from core.resource.registry.agent_registry import _WRITE_LOCK

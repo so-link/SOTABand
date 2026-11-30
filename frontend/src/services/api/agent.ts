@@ -154,13 +154,47 @@ export const agentApi = {
   /** fork 状态（覆盖层）：是否内置、是否已有我的副本、上游是否有更新 */
   async getForkStatus(agentId: string): Promise<{
     is_builtin: boolean
+    owner?: string
+    is_owner: boolean
     has_copy: boolean
     forked: boolean
     forked_from: { forked_at: string; builtin_hash: string } | null
     upstream_changed: boolean
+    base_available?: boolean
   }> {
     const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/fork-status`)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
+  /** 上游 vs 本地副本的三方差异（fork 基准 → 上游 / 本地） */
+  async forkDiff(agentId: string): Promise<{
+    base_available: boolean
+    files: Array<Record<string, unknown>>
+  }> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/fork-diff`)
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
+  /** 把上游选中的文件同步到私有副本；本地改动默认受保护 */
+  async forkSync(agentId: string, files: string[], force = false): Promise<{
+    synced: string[]
+    skipped: Array<Record<string, unknown>>
+    conflicts: Array<Record<string, unknown>>
+  }> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/fork-sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files, force }),
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
     return res.json()
   },
 
@@ -190,6 +224,50 @@ export const agentApi = {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code }),
     })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
+  /** 业务流程图（Agent _step + 规范补充，V6） */
+  async businessFlow(agentId: string): Promise<import('@/types/business-flow').BusinessFlowGraph> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/business-flow`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
+  /** 代码流程图（AST 调用图，保留未展示） */
+  async flowchart(agentId: string): Promise<import('@/types/flowchart').FlowchartGraph> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/flowchart`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
+  /** 代码历史版本列表（V4） */
+  async listVersions(agentId: string): Promise<{ versions: Array<Record<string, unknown>> }> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/versions`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  },
+
+  /** 读取某个历史版本的代码（含与当前代码的 unified diff） */
+  async getVersion(agentId: string, seq: number): Promise<{ seq: number; code: string; diff: string }> {
+    const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/versions/${seq}`)
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
+  /** 回滚到指定历史版本（写前会先快照当前代码） */
+  async rollbackVersion(agentId: string, seq: number): Promise<{ saved: string; rolled_back_to: number }> {
+    const res = await fetch(
+      `${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/versions/${seq}/rollback`,
+      { method: 'POST' },
+    )
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }))
       throw new Error(err.detail || `HTTP ${res.status}`)
