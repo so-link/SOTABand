@@ -1,0 +1,35 @@
+# YOLO11 GPU 环境依赖（可选，当前测试期用 yolo_requirements.txt 的 CPU 版）
+#
+# 与 CPU 版唯一区别：torch / torchvision 的 +cpu 换成 +cu118
+# 其他所有依赖（numpy 1.24.3、ultralytics 8.3.110 等）完全不变
+#
+# 本机已验证：torch 2.4.1+cu118 + torchvision 0.19.1+cu118 +
+#             numpy 1.24.3 + ultralytics 8.3.110，cuda.is_available() = True
+#
+# 驱动要求：cu118 需要 NVIDIA 驱动 >= 520.xx（推荐 525+）
+# 若机器驱动 >= 535，可把 cu118 换成 cu121（wheel 已确认存在，其他依赖不变）
+
+# ── ML 引擎核心（GPU 版）──
+torch==2.4.1+cu118
+torchvision==0.19.1+cu118
+numpy==1.24.3
+ultralytics==8.3.110
+
+# ── 以下与 CPU 版完全一致 ──
+matplotlib==3.7.5
+opencv-python==4.11.0.86
+Pillow==10.4.0
+PyYAML==6.0.2
+requests==2.32.3
+scipy==1.10.1
+tqdm==4.67.1
+psutil==5.9.0
+py-cpuinfo==9.0.0
+pandas==2.0.3
+seaborn==0.13.2
+ultralytics-thop==2.0.14
+
+# ── 平台 API 依赖 ──
+openai>=1.50.0
+pydantic>=2.0
+python-dotenv>=1.0
