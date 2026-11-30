@@ -262,34 +262,30 @@ class AgentRegistry(BaseRegistry):
         return [e for e in data if self.is_visible(e, user_id)]
 
     async def update(self, resource_id: str, updates: dict) -> None:
-        """更新 Agent 条目——写回它当前所在的那一层。
+        """更新 Agent 条目——只写私有层（与工具/数据/模型注册表一致）。
 
-        - 公共层（系统用户的 public）→ 就地更新公共 registry。写权限由
-          路由层闸门把关（仅 act-as 系统身份放行）；
-        - 私有层 → 就地更新私有 registry；
-        - 命中的 id 不在任何一层的原始文件里（理论上不会发生）→ 从合并
-          视图取基底落入私有目录再打补丁（显式单条 fork）。
+        私有层已有该 id → 就地更新；否则从合并视图取基底（含全部字段），
+        剥掉派生字段 ``source`` 后落私有层再打补丁。这是「覆盖公共条目字段」
+        的显式个人副本，仅由调用方主动 update 触发，不批量写回。
+
+        **不能**按合并视图命中的层写回：fork 时 ``forked_from`` 是个人血缘，
+        写回公共层会让私有层永远没有条目，后续 save/sync 被
+        ``ensure_can_touch_builtin(source="system")`` 判 403，徽章也显示成
+        公共版本。工具侧一直是本方法的语义（见 tool_registry.update）。
+
+        系统身份（uid=100）的私有根就是系统根，``_read_scope(private)``
+        读的正是公共 registry，就地编辑公共 Agent 的结果不变。
         """
         with _WRITE_LOCK:
-            base = next((e for e in self._read() if e["id"] == resource_id), None)
-            if base is None:
-                return  # 资源不存在，不创建空条目
-
-            if base.get("source") == "system":
-                data = self._read_scope(VISIBILITY_PUBLIC)
-                for e in data:
-                    if e["id"] == resource_id:
-                        e.update(updates)
-                        self._write_scope(data, VISIBILITY_PUBLIC)
-                        return
-                return
-
             data = self._read_scope(VISIBILITY_PRIVATE)
             for e in data:
                 if e["id"] == resource_id:
                     e.update(updates)
                     self._write_scope(data, VISIBILITY_PRIVATE)
                     return
+            base = next((e for e in self._read() if e["id"] == resource_id), None)
+            if base is None:
+                return  # 资源不存在，不创建空条目
             forked = dict(base)
             forked.pop("source", None)  # 派生字段不落盘（命中的根是运行时算出的）
             forked.update(updates)

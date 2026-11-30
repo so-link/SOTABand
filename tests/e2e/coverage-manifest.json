@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-13T05:37:21+00:00",
+  "generated_at": "2026-11-30T09:00:42+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -191,6 +191,16 @@
         "agent"
       ]
     },
+    "GET /api/agent/{agent_id}/business-flow": {
+      "mode": "ui-consume",
+      "spec": "test_16_business_flow.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/business-flow",
+      "tags": [
+        "agent"
+      ]
+    },
     "GET /api/agent/{agent_id}/chat-history": {
       "mode": "ui-consume",
       "spec": "test_05_tool_agent_detail.py",
@@ -207,6 +217,26 @@
       "reason": "",
       "method": "GET",
       "path": "/api/agent/{agent_id}/export",
+      "tags": [
+        "agent"
+      ]
+    },
+    "GET /api/agent/{agent_id}/flowchart": {
+      "mode": "api",
+      "spec": "test_16_business_flow.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/flowchart",
+      "tags": [
+        "agent"
+      ]
+    },
+    "GET /api/agent/{agent_id}/fork-diff": {
+      "mode": "api",
+      "spec": "test_17_fork_sync.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/fork-diff",
       "tags": [
         "agent"
       ]
@@ -237,6 +267,26 @@
       "reason": "",
       "method": "GET",
       "path": "/api/agent/{agent_id}/status",
+      "tags": [
+        "agent"
+      ]
+    },
+    "GET /api/agent/{agent_id}/versions": {
+      "mode": "api",
+      "spec": "test_13_version_history.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/versions",
+      "tags": [
+        "agent"
+      ]
+    },
+    "GET /api/agent/{agent_id}/versions/{seq}": {
+      "mode": "api",
+      "spec": "test_13_version_history.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/versions/{seq}",
       "tags": [
         "agent"
       ]
@@ -662,6 +712,16 @@
         "tool"
       ]
     },
+    "GET /api/tool/{tool_id}/business-flow": {
+      "mode": "ui-consume",
+      "spec": "test_16_business_flow.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/business-flow",
+      "tags": [
+        "tool"
+      ]
+    },
     "GET /api/tool/{tool_id}/check-deps": {
       "mode": "ui-consume",
       "spec": "test_05_tool_agent_detail.py",
@@ -682,12 +742,52 @@
         "tool"
       ]
     },
+    "GET /api/tool/{tool_id}/flowchart": {
+      "mode": "api",
+      "spec": "test_16_business_flow.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/flowchart",
+      "tags": [
+        "tool"
+      ]
+    },
+    "GET /api/tool/{tool_id}/fork-diff": {
+      "mode": "ui-consume",
+      "spec": "test_17_fork_sync.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/fork-diff",
+      "tags": [
+        "tool"
+      ]
+    },
     "GET /api/tool/{tool_id}/fork-status": {
       "mode": "api",
       "spec": "test_09_routes_api_read.py",
       "reason": "",
       "method": "GET",
       "path": "/api/tool/{tool_id}/fork-status",
+      "tags": [
+        "tool"
+      ]
+    },
+    "GET /api/tool/{tool_id}/versions": {
+      "mode": "ui-consume",
+      "spec": "test_13_version_history.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/versions",
+      "tags": [
+        "tool"
+      ]
+    },
+    "GET /api/tool/{tool_id}/versions/{seq}": {
+      "mode": "ui-consume",
+      "spec": "test_13_version_history.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/versions/{seq}",
       "tags": [
         "tool"
       ]
@@ -792,6 +892,26 @@
         "agent"
       ]
     },
+    "POST /api/agent/{agent_id}/fork-base": {
+      "mode": "api",
+      "spec": "test_17_fork_sync.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/agent/{agent_id}/fork-base",
+      "tags": [
+        "agent"
+      ]
+    },
+    "POST /api/agent/{agent_id}/fork-sync": {
+      "mode": "api",
+      "spec": "test_17_fork_sync.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/agent/{agent_id}/fork-sync",
+      "tags": [
+        "agent"
+      ]
+    },
     "POST /api/agent/{agent_id}/restart": {
       "mode": "excluded",
       "spec": "",
@@ -868,6 +988,26 @@
       "reason": "",
       "method": "POST",
       "path": "/api/agent/{agent_id}/test-api",
+      "tags": [
+        "agent"
+      ]
+    },
+    "POST /api/agent/{agent_id}/versions/{seq}/pin": {
+      "mode": "api",
+      "spec": "test_13_version_history.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/agent/{agent_id}/versions/{seq}/pin",
+      "tags": [
+        "agent"
+      ]
+    },
+    "POST /api/agent/{agent_id}/versions/{seq}/rollback": {
+      "mode": "api",
+      "spec": "test_13_version_history.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/agent/{agent_id}/versions/{seq}/rollback",
       "tags": [
         "agent"
       ]
@@ -1245,6 +1385,26 @@
         "tool"
       ]
     },
+    "POST /api/tool/{tool_id}/fork-base": {
+      "mode": "ui-action",
+      "spec": "test_17_fork_sync.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/fork-base",
+      "tags": [
+        "tool"
+      ]
+    },
+    "POST /api/tool/{tool_id}/fork-sync": {
+      "mode": "ui-action",
+      "spec": "test_17_fork_sync.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/fork-sync",
+      "tags": [
+        "tool"
+      ]
+    },
     "POST /api/tool/{tool_id}/install-deps": {
       "mode": "excluded",
       "spec": "",
@@ -1371,6 +1531,26 @@
       "reason": "",
       "method": "POST",
       "path": "/api/tool/{tool_id}/update-table-cell",
+      "tags": [
+        "tool"
+      ]
+    },
+    "POST /api/tool/{tool_id}/versions/{seq}/pin": {
+      "mode": "ui-action",
+      "spec": "test_13_version_history.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/versions/{seq}/pin",
+      "tags": [
+        "tool"
+      ]
+    },
+    "POST /api/tool/{tool_id}/versions/{seq}/rollback": {
+      "mode": "api",
+      "spec": "test_13_version_history.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/versions/{seq}/rollback",
       "tags": [
         "tool"
       ]

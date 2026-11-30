@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-11-13T05:37:21+00:00",
+  "generated_at": "2026-11-30T09:00:42+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 144,
+  "count": 162,
   "routes": [
     {
       "key": "GET /",
@@ -142,6 +142,16 @@
       "operation_id": "download_agent_api_doc_api_agent__agent_id__api_doc_download_get"
     },
     {
+      "key": "GET /api/agent/{agent_id}/business-flow",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/business-flow",
+      "tags": [
+        "agent"
+      ],
+      "summary": "Agent Business Flow",
+      "operation_id": "agent_business_flow_api_agent__agent_id__business_flow_get"
+    },
+    {
       "key": "DELETE /api/agent/{agent_id}/chat-history",
       "method": "DELETE",
       "path": "/api/agent/{agent_id}/chat-history",
@@ -192,6 +202,16 @@
       "operation_id": "export_agent_api_agent__agent_id__export_get"
     },
     {
+      "key": "GET /api/agent/{agent_id}/flowchart",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/flowchart",
+      "tags": [
+        "agent"
+      ],
+      "summary": "Agent Flowchart",
+      "operation_id": "agent_flowchart_api_agent__agent_id__flowchart_get"
+    },
+    {
       "key": "DELETE /api/agent/{agent_id}/fork",
       "method": "DELETE",
       "path": "/api/agent/{agent_id}/fork",
@@ -212,6 +232,26 @@
       "operation_id": "fork_agent_api_agent__agent_id__fork_post"
     },
     {
+      "key": "POST /api/agent/{agent_id}/fork-base",
+      "method": "POST",
+      "path": "/api/agent/{agent_id}/fork-base",
+      "tags": [
+        "agent"
+      ],
+      "summary": "Rebuild Agent Fork Base",
+      "operation_id": "rebuild_agent_fork_base_api_agent__agent_id__fork_base_post"
+    },
+    {
+      "key": "GET /api/agent/{agent_id}/fork-diff",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/fork-diff",
+      "tags": [
+        "agent"
+      ],
+      "summary": "Agent Fork Diff",
+      "operation_id": "agent_fork_diff_api_agent__agent_id__fork_diff_get"
+    },
+    {
       "key": "GET /api/agent/{agent_id}/fork-status",
       "method": "GET",
       "path": "/api/agent/{agent_id}/fork-status",
@@ -220,6 +260,16 @@
       ],
       "summary": "Get Agent Fork Status",
       "operation_id": "get_agent_fork_status_api_agent__agent_id__fork_status_get"
+    },
+    {
+      "key": "POST /api/agent/{agent_id}/fork-sync",
+      "method": "POST",
+      "path": "/api/agent/{agent_id}/fork-sync",
+      "tags": [
+        "agent"
+      ],
+      "summary": "Agent Fork Sync",
+      "operation_id": "agent_fork_sync_api_agent__agent_id__fork_sync_post"
     },
     {
       "key": "POST /api/agent/{agent_id}/restart",
@@ -320,6 +370,46 @@
       ],
       "summary": "Test Agent Api",
       "operation_id": "test_agent_api_api_agent__agent_id__test_api_post"
+    },
+    {
+      "key": "GET /api/agent/{agent_id}/versions",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/versions",
+      "tags": [
+        "agent"
+      ],
+      "summary": "List Agent Versions",
+      "operation_id": "list_agent_versions_api_agent__agent_id__versions_get"
+    },
+    {
+      "key": "GET /api/agent/{agent_id}/versions/{seq}",
+      "method": "GET",
+      "path": "/api/agent/{agent_id}/versions/{seq}",
+      "tags": [
+        "agent"
+      ],
+      "summary": "Get Agent Version",
+      "operation_id": "get_agent_version_api_agent__agent_id__versions__seq__get"
+    },
+    {
+      "key": "POST /api/agent/{agent_id}/versions/{seq}/pin",
+      "method": "POST",
+      "path": "/api/agent/{agent_id}/versions/{seq}/pin",
+      "tags": [
+        "agent"
+      ],
+      "summary": "Pin Agent Version",
+      "operation_id": "pin_agent_version_api_agent__agent_id__versions__seq__pin_post"
+    },
+    {
+      "key": "POST /api/agent/{agent_id}/versions/{seq}/rollback",
+      "method": "POST",
+      "path": "/api/agent/{agent_id}/versions/{seq}/rollback",
+      "tags": [
+        "agent"
+      ],
+      "summary": "Rollback Agent Version",
+      "operation_id": "rollback_agent_version_api_agent__agent_id__versions__seq__rollback_post"
     },
     {
       "key": "GET /api/apis/list",
@@ -1257,6 +1347,16 @@
       "operation_id": "get_tool_api_tool__tool_id__get"
     },
     {
+      "key": "GET /api/tool/{tool_id}/business-flow",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/business-flow",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Tool Business Flow",
+      "operation_id": "tool_business_flow_api_tool__tool_id__business_flow_get"
+    },
+    {
       "key": "GET /api/tool/{tool_id}/check-deps",
       "method": "GET",
       "path": "/api/tool/{tool_id}/check-deps",
@@ -1287,6 +1387,16 @@
       "operation_id": "export_tool_api_tool__tool_id__export_get"
     },
     {
+      "key": "GET /api/tool/{tool_id}/flowchart",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/flowchart",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Tool Flowchart",
+      "operation_id": "tool_flowchart_api_tool__tool_id__flowchart_get"
+    },
+    {
       "key": "DELETE /api/tool/{tool_id}/fork",
       "method": "DELETE",
       "path": "/api/tool/{tool_id}/fork",
@@ -1307,6 +1417,26 @@
       "operation_id": "fork_tool_api_tool__tool_id__fork_post"
     },
     {
+      "key": "POST /api/tool/{tool_id}/fork-base",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/fork-base",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Rebuild Tool Fork Base",
+      "operation_id": "rebuild_tool_fork_base_api_tool__tool_id__fork_base_post"
+    },
+    {
+      "key": "GET /api/tool/{tool_id}/fork-diff",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/fork-diff",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Tool Fork Diff",
+      "operation_id": "tool_fork_diff_api_tool__tool_id__fork_diff_get"
+    },
+    {
       "key": "GET /api/tool/{tool_id}/fork-status",
       "method": "GET",
       "path": "/api/tool/{tool_id}/fork-status",
@@ -1315,6 +1445,16 @@
       ],
       "summary": "Get Fork Status",
       "operation_id": "get_fork_status_api_tool__tool_id__fork_status_get"
+    },
+    {
+      "key": "POST /api/tool/{tool_id}/fork-sync",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/fork-sync",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Tool Fork Sync",
+      "operation_id": "tool_fork_sync_api_tool__tool_id__fork_sync_post"
     },
     {
       "key": "POST /api/tool/{tool_id}/install-deps",
@@ -1445,6 +1585,46 @@
       ],
       "summary": "Update Table Cell Api",
       "operation_id": "update_table_cell_api_api_tool__tool_id__update_table_cell_post"
+    },
+    {
+      "key": "GET /api/tool/{tool_id}/versions",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/versions",
+      "tags": [
+        "tool"
+      ],
+      "summary": "List Tool Versions",
+      "operation_id": "list_tool_versions_api_tool__tool_id__versions_get"
+    },
+    {
+      "key": "GET /api/tool/{tool_id}/versions/{seq}",
+      "method": "GET",
+      "path": "/api/tool/{tool_id}/versions/{seq}",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Get Tool Version",
+      "operation_id": "get_tool_version_api_tool__tool_id__versions__seq__get"
+    },
+    {
+      "key": "POST /api/tool/{tool_id}/versions/{seq}/pin",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/versions/{seq}/pin",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Pin Tool Version",
+      "operation_id": "pin_tool_version_api_tool__tool_id__versions__seq__pin_post"
+    },
+    {
+      "key": "POST /api/tool/{tool_id}/versions/{seq}/rollback",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/versions/{seq}/rollback",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Rollback Tool Version",
+      "operation_id": "rollback_tool_version_api_tool__tool_id__versions__seq__rollback_post"
     }
   ]
 }

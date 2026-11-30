@@ -149,6 +149,34 @@ def test_compare_without_base_is_unknown(demo):
     assert all("current_diff" in f for f in diff["files"])
 
 
+def test_sync_without_base_adds_upstream_new_file(demo):
+    """没有基准时，上游新增而本地没有的文件可以直接同步（不会丢内容）。"""
+    fork.fork_copy("tools", "demo")  # 不调用 snapshot_fork_base
+    rel = "tools/implementations/demo/extra.py"
+    _write(demo / "100", rel, "upstream-only")
+
+    report = fork.sync_files("tools", "demo", [rel])
+
+    assert report["synced"] == [rel]
+    assert (demo / "1000" / rel).read_text(encoding="utf-8") == "upstream-only"
+
+
+def test_sync_without_base_blocks_diverged_file_unless_forced(demo):
+    """没有基准且两边内容不同：仍视为冲突，必须显式 force。"""
+    fork.fork_copy("tools", "demo")
+    rel = "tools/implementations/demo/tool.py"
+    _write(demo / "1000", rel, "local-v2")
+    _write(demo / "100", rel, "upstream-v2")
+
+    report = fork.sync_files("tools", "demo", [rel])
+    assert report["conflicts"] == [{"path": rel, "reason": "no_base"}]
+    assert (demo / "1000" / rel).read_text(encoding="utf-8") == "local-v2"
+
+    forced = fork.sync_files("tools", "demo", [rel], force=True)
+    assert forced["synced"] == [rel]
+    assert (demo / "1000" / rel).read_text(encoding="utf-8") == "upstream-v2"
+
+
 def test_discard_removes_private_copy_and_base(demo):
     fork.fork_copy("tools", "demo")
     fork.snapshot_fork_base("tools", "demo")

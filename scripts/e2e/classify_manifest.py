@@ -51,6 +51,27 @@ UI_ROUTES: dict[str, tuple[str, str]] = {
     "GET /api/agent/{agent_id}": ("ui-consume", "test_05_tool_agent_detail.py"),
     "GET /api/agent/{agent_id}/status": ("ui-consume", "test_05_tool_agent_detail.py"),
     "GET /api/agent/{agent_id}/chat-history": ("ui-consume", "test_05_tool_agent_detail.py"),
+    # V6 业务流程图（详情页页签）与代码流程图（仅 API，前端保留未展示）
+    "GET /api/tool/{tool_id}/business-flow": ("ui-consume", "test_16_business_flow.py"),
+    "GET /api/agent/{agent_id}/business-flow": ("ui-consume", "test_16_business_flow.py"),
+    "GET /api/tool/{tool_id}/flowchart": ("api", "test_16_business_flow.py"),
+    "GET /api/agent/{agent_id}/flowchart": ("api", "test_16_business_flow.py"),
+    # V5 fork 派生线：三方差异与选择性同步
+    "GET /api/tool/{tool_id}/fork-diff": ("ui-consume", "test_17_fork_sync.py"),
+    "GET /api/agent/{agent_id}/fork-diff": ("api", "test_17_fork_sync.py"),
+    "POST /api/tool/{tool_id}/fork-sync": ("ui-action", "test_17_fork_sync.py"),
+    "POST /api/agent/{agent_id}/fork-sync": ("api", "test_17_fork_sync.py"),
+    "POST /api/tool/{tool_id}/fork-base": ("ui-action", "test_17_fork_sync.py"),
+    "POST /api/agent/{agent_id}/fork-base": ("api", "test_17_fork_sync.py"),
+    # V4 版本历史：工具详情页驱动列表/预览/保留；回滚与 Agent 侧由 API 用例覆盖
+    "GET /api/tool/{tool_id}/versions": ("ui-consume", "test_13_version_history.py"),
+    "GET /api/tool/{tool_id}/versions/{seq}": ("ui-consume", "test_13_version_history.py"),
+    "POST /api/tool/{tool_id}/versions/{seq}/pin": ("ui-action", "test_13_version_history.py"),
+    "POST /api/tool/{tool_id}/versions/{seq}/rollback": ("api", "test_13_version_history.py"),
+    "GET /api/agent/{agent_id}/versions": ("api", "test_13_version_history.py"),
+    "GET /api/agent/{agent_id}/versions/{seq}": ("api", "test_13_version_history.py"),
+    "POST /api/agent/{agent_id}/versions/{seq}/pin": ("api", "test_13_version_history.py"),
+    "POST /api/agent/{agent_id}/versions/{seq}/rollback": ("api", "test_13_version_history.py"),
     # 设置 / 用户 / cron
     "GET /api/config/llm": ("ui-consume", "test_07_settings_users_cron.py"),
     "GET /api/llm/config": ("ui-consume", "test_07_settings_users_cron.py"),

@@ -236,7 +236,8 @@ def sync_files(space: str, resource_id: str, rels: list[str],
     只接受**上游确实存在的相对路径**（精确匹配，天然挡掉 ../ 穿越）。
     - 上游未改：跳过；
     - 本地也改过且与上游不同：冲突，除非 force；
-    - 没有 fork-base：视为冲突（无法判断是否覆盖了用户改动），除非 force。
+    - 没有 fork-base：本地没有该文件（上游新增）或内容已一致时直接放行，
+      两边内容不同才视为冲突（无法判断谁改了什么），除非 force。
     写回后同时更新 fork-base，下一次对比即以上游新内容为基准。
     """
     up_root = upstream_root(space, resource_id)
@@ -261,10 +262,19 @@ def sync_files(space: str, resource_id: str, rels: list[str],
         b_sha, u_sha, l_sha = _sha(b), _sha(u), _sha(l)
 
         if b is None:
-            if not force:
+            # 没有基准（V5 之前的旧副本，或 fork 之后上游才新增的文件）。
+            # 覆盖「本地没有」或「本地与上游一致」的文件不会丢失任何内容，
+            # 直接放行；只有两边内容不同才无法判断归因，按冲突处理。
+            if not l.is_file():
+                local_changed = False
+            elif l_sha == u_sha:
+                report["skipped"].append({"path": rel, "reason": "up_to_date"})
+                continue
+            elif not force:
                 report["conflicts"].append({"path": rel, "reason": "no_base"})
                 continue
-            local_changed = True
+            else:
+                local_changed = True
         else:
             local_changed = l_sha != b_sha
             if u_sha == b_sha:
