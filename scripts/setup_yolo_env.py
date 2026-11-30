@@ -10,7 +10,8 @@
   - 装包优先用 uv（快），uv 不在则自动退回 pip（慢但通用）
   - 索引策略可通过 --mirror 覆盖，适配国内网络
   - CPU/GPU wheel 索引随命令注入，不写死在 requirements 里（规避 uv 版本漂移）
-  - 版本 pin 固定为实测可用组合；Python 版本不匹配时 fail-fast
+  - 版本 pin 固定为实测可用组合；自动寻找 Python 3.11（与主项目 venv 隔离，
+    主项目用 3.12 不影响本脚本）
   - 幂等：环境已存在且依赖齐全则跳过
 
 用法：
@@ -72,23 +73,66 @@ def find_uv() -> str | None:
     return shutil.which("uv")
 
 
-def check_python_version() -> None:
-    v = sys.version_info[:2]
-    if v != PYTHON_VERSION:
-        raise SystemExit(
-            f"Python {v[0]}.{v[1]} 不受支持；本套依赖仅支持 Python "
-            f"{PYTHON_VERSION[0]}.{PYTHON_VERSION[1]}（numpy 1.24.3 / scipy 1.10.1 / "
-            "pandas 2.0.3 无 cp312 wheel，scipy 显式要求 <3.12）。"
-            f" 请用 Python {PYTHON_VERSION[0]}.{PYTHON_VERSION[1]} 重跑本脚本。")
+def _is_target_version(exe: str) -> bool:
+    want = f"{PYTHON_VERSION[0]}.{PYTHON_VERSION[1]}"
+    try:
+        r = subprocess.run([exe, "-c", "import sys;print('%d.%d' % sys.version_info[:2])"],
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode == 0 and r.stdout.strip() == want
+    except Exception:
+        return False
 
 
-def create_venv() -> None:
+def find_python() -> str:
+    """找一个满足 pin 的 Python：当前解释器优先，其次系统里的 3.11。
+
+    主项目 venv 允许 3.12，YOLO 环境却必须 3.11（numpy 1.24.3 / scipy 1.10.1
+    没有 cp312 wheel）。调用方不该被迫用 3.11 跑 serve.py，所以这里自己找。
+    """
+    want = f"{PYTHON_VERSION[0]}.{PYTHON_VERSION[1]}"
+    if sys.version_info[:2] == PYTHON_VERSION:
+        return sys.executable
+
+    candidates: list[str] = []
+    if os.name == "nt":
+        try:
+            r = subprocess.run(["py", f"-{want}", "-c", "import sys;print(sys.executable)"],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode == 0 and r.stdout.strip():
+                candidates.append(r.stdout.strip())
+        except Exception:
+            pass
+        for name in (f"python{want}.exe", "python311.exe"):
+            p = shutil.which(name)
+            if p:
+                candidates.append(p)
+    else:
+        for name in (f"python{want}", f"/usr/bin/python{want}",
+                     f"/usr/local/bin/python{want}"):
+            p = name if os.path.exists(name) else shutil.which(name)
+            if p:
+                candidates.append(p)
+
+    for c in candidates:
+        if _is_target_version(c):
+            return c
+
+    raise SystemExit(
+        f"找不到 Python {want}。本套依赖仅支持 {want}"
+        "（numpy 1.24.3 / scipy 1.10.1 无 cp312 wheel）。\n"
+        f"  当前解释器: {sys.version.split()[0]}\n"
+        "  装一个 3.11 后重跑即可：Windows 用 `py -3.11 -m venv` 或从 python.org 安装 3.11；"
+        "macOS `brew install python@3.11`；Linux `apt install python3.11`。"
+    )
+
+
+def create_venv(exe: str) -> None:
     if venv_python().exists():
         print(f"[OK] YOLO 环境已存在: {YOLO_ENV}")
         return
-    print(f"[..] 创建 YOLO 专用环境: {YOLO_ENV}")
+    print(f"[..] 创建 YOLO 专用环境: {YOLO_ENV}（解释器 {exe}）")
     YOLO_ENV.parent.mkdir(parents=True, exist_ok=True)
-    run([sys.executable, "-m", "venv", str(YOLO_ENV)])
+    run([exe, "-m", "venv", str(YOLO_ENV)])
 
 
 def install_deps(mirror: str, gpu: bool = False) -> None:
@@ -153,7 +197,9 @@ def main() -> None:
     ap.add_argument("--check", action="store_true", help="只检查，不安装")
     args = ap.parse_args()
 
-    check_python_version()
+    exe = find_python()
+    if exe != sys.executable:
+        print(f"[i] 当前解释器 {sys.version.split()[0]} 不匹配，改用 {exe}")
     if args.recreate and YOLO_ENV.exists():
         shutil.rmtree(YOLO_ENV)
         print("[OK] 已删除旧环境")
@@ -164,7 +210,7 @@ def main() -> None:
         print(f"[check] 权重预置目录: {YOLO_ASSETS}, 权重数: "
               f"{len(list(YOLO_ASSETS.glob('*.pt'))) if YOLO_ASSETS.exists() else 0}")
         return
-    create_venv()
+    create_venv(exe)
     install_deps(args.mirror, gpu=args.gpu)
     preset_weights()
     verify()
