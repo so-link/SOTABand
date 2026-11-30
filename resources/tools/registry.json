@@ -5394,7 +5394,7 @@
         "required": true,
         "default": "默认",
         "mode": "standard",
-        "desc": "训练参数，必填，先问用户。回「默认」= epochs=20, imgsz=416, batch=8, workers=4, device=auto, optimizer=auto, lr0=0.01, patience=100。也可只写要改的项。常用项说明：epochs 轮数（数据少可 50~100）；imgsz 输入边长，越大越准也越慢；batch 批大小，显存不足降到 4；workers 数据加载线程，Windows 建议 2~4，0=主进程加载；device auto/cpu/0；lr0 初始学习率，微调可 0.001；patience 早停耐心轮数；close_mosaic 最后 N 轮关闭 mosaic 增强。"
+        "desc": "训练参数，必填，先问用户。回「默认」= epochs=20, imgsz=640, batch=8, workers=4, device=auto, optimizer=auto, lr0=0.01, patience=100。也可只写要改的项。常用项说明：epochs 轮数（数据少可 50~100）；imgsz 输入边长，越大越准也越慢；batch 批大小，显存不足降到 4；workers 数据加载线程，Windows 建议 2~4，0=主进程加载；device auto/cpu/0；lr0 初始学习率，微调可 0.001；patience 早停耐心轮数；close_mosaic 最后 N 轮关闭 mosaic 增强。"
       },
       {
         "name": "force",
@@ -5434,7 +5434,7 @@
         "required": true,
         "default": "默认",
         "mode": "warm_start",
-        "desc": "训练参数，必填，先问用户。回「默认」= epochs=20, imgsz=416, batch=8, workers=4, device=auto, optimizer=auto, lr0=0.01, patience=100。也可只写要改的项。常用项说明：epochs 轮数（数据少可 50~100）；imgsz 输入边长，越大越准也越慢；batch 批大小，显存不足降到 4；workers 数据加载线程，Windows 建议 2~4，0=主进程加载；device auto/cpu/0；lr0 初始学习率，微调可 0.001；patience 早停耐心轮数；close_mosaic 最后 N 轮关闭 mosaic 增强。"
+        "desc": "训练参数，必填，先问用户。回「默认」= epochs=20, imgsz=640, batch=8, workers=4, device=auto, optimizer=auto, lr0=0.01, patience=100。也可只写要改的项。常用项说明：epochs 轮数（数据少可 50~100）；imgsz 输入边长，越大越准也越慢；batch 批大小，显存不足降到 4；workers 数据加载线程，Windows 建议 2~4，0=主进程加载；device auto/cpu/0；lr0 初始学习率，微调可 0.001；patience 早停耐心轮数；close_mosaic 最后 N 轮关闭 mosaic 增强。"
       },
       {
         "name": "force",

@@ -287,8 +287,53 @@ def _cli_path() -> str:
     return str(Path(_tool_dir) / "train_cli.py")
 
 
+# ultralytics 官方权重发布地址（与 ultralytics 内部下载源一致）
+_YOLO11_WEIGHTS_URL = "https://github.com/ultralytics/assets/releases/download/v8.3.0/{name}"
+
+
 def _pretrained(weight_name: str = "yolo11n.pt") -> str:
-    return str(Path(_PROJECT_ROOT) / "resources" / "models" / "pretrained" / weight_name)
+    """定位预训练权重；本地缺失时就地下载，仍失败则给出可操作报错。
+
+    查找顺序：项目根的出厂种子目录 → 用户目录下的自备副本。
+    下载只写用户目录（项目根按只读处理），避免在只读部署里写源码树。
+
+    为什么在工具里下载而不是交给训练子进程：训练前就要确定起始权重，
+    缺权重时应当在这一步给出「怎么补」的提示，而不是让任务跑到子进程里
+    才报一句 YOLO() 找不到文件。
+    """
+    candidates = [
+        Path(_PROJECT_ROOT) / "resources" / "models" / "pretrained" / weight_name,
+        Path(_USER_HOME) / "models" / "pretrained" / weight_name,
+    ]
+    for p in candidates:
+        if p.is_file() and p.stat().st_size > 0:
+            return str(p)
+
+    target = candidates[-1]
+    url = _YOLO11_WEIGHTS_URL.format(name=weight_name)
+    try:
+        print(f"WEIGHTS: 本地缺少 {weight_name}，尝试下载 {url}", flush=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".part")
+        with requests.get(url, timeout=180, stream=True) as resp:
+            resp.raise_for_status()
+            with open(tmp, "wb") as fh:
+                for chunk in resp.iter_content(1 << 16):
+                    if chunk:
+                        fh.write(chunk)
+        if tmp.stat().st_size <= 0:
+            raise RuntimeError("下载内容为空")
+        tmp.replace(target)
+    except Exception as exc:  # noqa: BLE001 - 统一转成可操作提示
+        raise RuntimeError(
+            f"预训练权重缺失，自动下载也失败：{weight_name}（{str(exc)[:200]}）。\n"
+            "可任选一种方式补齐后重试：\n"
+            "  1) 有网络时重试本工具，会自动再拉一次；\n"
+            "  2) 用 YOLO 环境手动下载：envs/yolo/bin/python scripts/fetch_yolo11_weights.py；\n"
+            f"  3) 把权重放到 {target.parent}，文件名保持 {weight_name}；\n"
+            "  4) 改用模型空间里已有的权重做热启动（mode=warm_start）。"
+        ) from exc
+    return str(target)
 
 
 def _parse_classes_arg(raw) -> list:
@@ -595,7 +640,7 @@ def _submit_train(kwargs, warm: bool) -> dict:
     # 解析 train_options：用户回复「默认」用全部默认值，或写 key=value 覆盖项
     cfg = _parse_train_options(kwargs.get("train_options"))
     epochs = int(cfg.get("epochs", 20) or 20)
-    imgsz = int(str(cfg.get("imgsz", 416) or 416))
+    imgsz = int(str(cfg.get("imgsz", 640) or 640))
     batch = int(cfg.get("batch", 8) or 8)
     device = str(cfg.get("device", "auto") or "auto").strip()
 

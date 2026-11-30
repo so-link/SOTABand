@@ -136,7 +136,7 @@ def main() -> int:
     ap.add_argument("--data", required=True, help="data.yaml 绝对路径")
     ap.add_argument("--weights", required=True, help="起始权重绝对路径")
     ap.add_argument("--epochs", type=int, default=20)
-    ap.add_argument("--imgsz", type=int, default=416)
+    ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--workers", type=int, default=4, help="数据加载线程，Windows 建议 2~4，0=主进程加载")
     ap.add_argument("--device", default="cpu")
