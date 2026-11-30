@@ -9,14 +9,26 @@ python scripts/serve.py setup
 依次执行：
 
 1. 创建 `venv/`，装后端依赖（`uv pip install -e '.[dev]'`）
-2. 检查各工具独立 `.venv`（`scripts/check_tool_env.py --auto`）
-3. **播种出厂资源**（`scripts/seed_system_resources.py`）
-4. **创建 YOLO 训练环境**（`scripts/setup_yolo_env.py`，默认 CPU 版 torch）
+2. **播种出厂资源**（`scripts/seed_system_resources.py`）
+3. 给各工具建独立 `.venv`（`scripts/check_tool_env.py --auto`）
+4. **创建 YOLO 训练环境**（`scripts/setup_yolo_env.py`，默认 CPU 版 torch）并拉预训练权重
 5. 安装并构建前端
+
+第 2 步必须排在第 3 步之前：`check_tool_env` 扫的是运行期资源根（`SB-USER/100/`），
+首次部署时那里还没有工具，先装等于空跑。
 
 全部步骤幂等，重复执行只会补缺。
 
 `dev` / `start` 也走同一套安装步骤，所以第一次 `dev` 也能装完。
+
+实测规模（全新机器，53 个工具、GPU 版 YOLO）：
+
+| 项 | 数值 |
+|---|---|
+| 总耗时 | 约 80 分钟，绝大部分耗在给 53 个工具逐个建 `.venv` |
+| `venv/` | 0.13 GB |
+| `SB-USER/`（种子资源 + 工具 venv） | 6.9 GB |
+| `envs/yolo/`（GPU 版） | 5.4 GB |
 
 ## 资源是怎么从仓库走到用户面前的
 
