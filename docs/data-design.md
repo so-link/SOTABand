@@ -468,7 +468,7 @@ POST /api/data/match-tools {dataset_id, request}
 |------|------|------|
 | `/api/data/scan-directory` | POST | 扫描目录（限当前用户目录内，空串/根路径只扫 uploads/plots），返回文件列表、总数、格式与逐个文件大小 |
 | `/api/data/generate-spec` | POST (SSE) | NL + 文件信息（含描述）→ MD 数据集描述 + 3-5 个标签（流式） |
-| `/api/data/register` | POST | 注册数据集（文件保持原位置不复制；后台匹配预览工具） |
+| `/api/data/register` | POST | 注册数据集（文件保持原位置不复制；上传文件夹时数据集根取上传批次目录 `uploads/dataset_<数字>`，而不是文件所在子目录；后台匹配预览工具） |
 | `/api/data/repository` | GET | 数据集仓库列表，含标签统计与缩略图/首句预览 |
 | `/api/data/list` | GET | 按归属隔离列出数据集（`available_only` / `include_others` 可选） |
 | `/api/data/claim-local` | POST | 把本机有数据、缺归属标记的历史条目认领给当前用户 |
@@ -479,9 +479,19 @@ POST /api/data/match-tools {dataset_id, request}
 | `/api/data/match-tools` | POST | 根据数据集与需求，LLM 语义匹配可用工具 |
 | `/api/data/{id}/preview` | GET | 预览：解析文件列表 + 读缓存的 `preview_tool`（不自动执行） |
 | `/api/data/search/find` | GET | 按关键词/标签搜索数据集（`?q=&tags=`） |
-| `/api/data/{id}` | DELETE | 删除数据集（移除注册表条目与 MD 文档；仅托管目录内的数据副本会被删除） |
+| `/api/data/{id}` | DELETE | 删除数据集（移除注册表条目、MD 文档，以及平台自己创建的数据目录） |
 
-> `DELETE` 只删除位于托管目录（私有根 `data/datasets/`）之内的数据副本；`data_path` 指向托管目录之外的源文件（如上传时的原位置）时仅注销条目、不动源文件。响应以 `files_removed` 标记文件是否真的被删除，并兜底拒绝删除数据根目录本身。
+> `DELETE` 的删除范围限于**平台自己创建的数据目录**：
+> `<USER_HOME>/data/datasets/<x>`（工具产物与工作副本）和
+> `<USER_HOME>/uploads/dataset_<纯数字>`（数据集编辑器建立的上传批次目录）。
+>
+> `data_path` 指向其他位置时（例如对话式注册的 `<USER_HOME>/我的数据/标注集`，
+> 或项目目录内已有的资源目录）只注销条目、不动文件——那是用户自己的源目录。
+>
+> 目录仍被其他数据集条目引用（`data_path` 等于该目录或位于其下）时不删整目录，
+> 避免共用同一目录的多个条目被连坐。响应以 `files_removed` 标记文件是否真的被删除，
+> `files_kept_reason` 说明未删原因；文件删除失败时如实返回 `files_removed: false`，
+> 不再静默当成成功。兜底拒绝删除数据根目录本身。
 
 ---
 
