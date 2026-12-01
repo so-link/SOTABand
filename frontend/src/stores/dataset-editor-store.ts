@@ -12,6 +12,8 @@ interface UploadedFile {
   fileSize: number
   format: string
   description: string  // 用户为该文件写的描述
+  /** 上传批次内的相对路径（上传文件夹时才有），用于展示目录结构 */
+  relPath?: string
 }
 
 interface DatasetEditorState {
@@ -30,7 +32,8 @@ interface DatasetEditorState {
   setGeneratedMd: (md: string) => void
   setStep: (s: EditorStep) => void
   setFileDescription: (fileId: string, desc: string) => void
-  uploadFile: (file: File) => Promise<void>
+  /** relPath：上传文件夹时传 file.webkitRelativePath，用于保留目录结构 */
+  uploadFile: (file: File, relPath?: string) => Promise<void>
   removeFile: (fileId: string) => void
   generateSpec: () => Promise<void>
   stopGeneration: () => void
@@ -51,7 +54,7 @@ export const useDatasetEditorStore = create<DatasetEditorState>((set, get) => ({
     files: state.files.map(f => f.id === fileId ? { ...f, description: desc } : f),
   })),
 
-  uploadFile: async (file: File) => {
+  uploadFile: async (file: File, relPath?: string) => {
     const BASE_URL = ''
     const formData = new FormData()
     formData.append('file', file)
@@ -63,6 +66,8 @@ export const useDatasetEditorStore = create<DatasetEditorState>((set, get) => ({
       set({ uploadSubdir })
     }
     formData.append('subdir', uploadSubdir)
+    // 非空才带：普通多选上传保持原行为（后端按 basename 平铺）
+    if (relPath) formData.append('rel_path', relPath)
 
     try {
       const res = await fetch(`${BASE_URL}/api/file/upload`, {
@@ -74,6 +79,7 @@ export const useDatasetEditorStore = create<DatasetEditorState>((set, get) => ({
         files: [...state.files, {
           id: uploaded.fileId, fileName: uploaded.fileName,
           fileSize: uploaded.fileSize, format: uploaded.format, description: '',
+          relPath: uploaded.relPath || relPath || '',
         }],
       }))
     } catch { /* ignore */ }
