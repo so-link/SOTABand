@@ -21,7 +21,7 @@ python scripts/serve.py setup
 
 `dev` / `start` 也走同一套安装步骤，所以第一次 `dev` 也能装完。
 
-实测规模（全新机器，53 个工具、GPU 版 YOLO）：
+实测规模（53 个工具、GPU 版 YOLO）：
 
 | 项 | 数值 |
 |---|---|
@@ -90,22 +90,31 @@ python scripts/serve.py setup --skip-yolo
 - **YOLO 环境自身必须 Python 3.11**（numpy 1.24.3 / scipy 1.10.1 没有 cp312 wheel）。
   这不影响主项目 venv——两者是隔离的独立环境，主项目用 3.12 也可以。脚本会自己寻找
   系统里的 3.11 来建这个环境，找不到才报错并给出安装指引。
-- 固定组合：torch 2.4.1 / torchvision 0.19.1 / ultralytics 8.3.110 / numpy 1.24.3。
+- 固定组合（CPU 版）：torch 2.4.1 / torchvision 0.19.1 / ultralytics 8.3.110 / numpy 1.24.3
+- 固定组合（GPU 版）：torch 2.7.1+cu128 / torchvision 0.22.1+cu128 / 其余同上
 
-### 50 系显卡（sm_120）
+### GPU 版本与显卡兼容
 
-`--gpu` 装的是 `torch 2.4.1+cu118`，对应算力最高到 sm_90。RTX 50 系是 sm_120，没有原生镜像，为后续可能遇到的GPU架构代差情况做了兼容处理,运行时会退到 PTX JIT：
+`--gpu` 装的是 `torch 2.7.1+cu128`，实测编译目标：
 
 ```
-模拟遇到代差情况:
-NVIDIA GeForce RTX 5060 Laptop GPU with CUDA capability sm_120 is not compatible
-DEVICE: GPU 0 sm_120 无原生镜像，启用 PTX JIT + 编译缓存
+sm_50  sm_60  sm_61  sm_70  sm_75  sm_80  sm_86  sm_90  sm_100  sm_120
 ```
 
-兼容到能 GPU 训练，但要走 PTX JIT 现场编译 kernel，首次启动明显变慢。要发挥满速需换支持 sm_xxx 对应版本torch，同时修改：
+覆盖 Maxwell（GTX 9xx、2014）到 Blackwell（RTX 50 系、2025），RTX 50 系走原生 kernel，不再退到 PTX JIT。
 
-- `scripts/yolo_requirements_gpu.txt` 里的 `+cu118` 版本标记
-- `scripts/setup_yolo_env.py` 里的 `wheel_index`（`install_deps` 中的 GPU 分支）
+**为什么锁在 2.7.1 而不跟着升**：PyTorch 2.8 起 cu128 移除 Maxwell/Pascal（sm_50/60），2.11 起再移除 Volta（sm_70）。只有 2.7.x 的 cu128 同时含 sm_50 到 sm_120。要维持「老卡也能跑」，就不能升 torch 大版本。
+
+**安装源**：官方 `download.pytorch.org` 在国内实测约 0.1 MB/s（torch 轮子 3.1 GB），不可用。脚本默认走阿里云 `mirrors.aliyun.com/pytorch-wheels/cu128/`（实测约 16 MB/s）。该目录是扁平结构、不符合 PEP 503，只能 `--find-links`，用 `--extra-index-url` 会解析不到；官方源仍作为兜底参与解析。
+
+镜像缺版本或机器在海外时切回官方源：
+
+```bash
+python scripts/setup_yolo_env.py --gpu --gpu-source official
+python scripts/serve.py setup --yolo-gpu --yolo-source official
+```
+
+如果确定不需要 Turing 之前的卡，可改用 `2.11.0+cu128`，轮子明显更小。
 
 ### 预训练权重
 

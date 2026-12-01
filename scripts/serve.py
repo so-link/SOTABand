@@ -225,7 +225,7 @@ def step_seed(py: Path):
         ok("出厂资源就绪")
 
 
-def step_yolo(gpu: bool, mirror: str, skip: bool):
+def step_yolo(gpu: bool, mirror: str, skip: bool, gpu_source: str = "mirror"):
     """创建 YOLO 训练专用环境 envs/yolo（默认 CPU 版 torch）。
 
     GPU 版含 CUDA 运行时，装完约 5 GB；CPU 版不装这些库，小一个量级。
@@ -236,11 +236,21 @@ def step_yolo(gpu: bool, mirror: str, skip: bool):
     if skip:
         info("已跳过 YOLO 环境（--skip-yolo）：训练/推理工具不可用")
         return
+    # 环境已存在就一律不动：这里按默认参数重装会把已有的 GPU 版静默换成
+    # CPU 版（曾实际发生）。切换变体是显式操作，不经一键安装。
+    yolo_py = ROOT / "envs" / "yolo" / ("Scripts/python.exe" if IS_WIN else "bin/python")
+    if yolo_py.exists():
+        info("YOLO 环境已存在，跳过安装（切换 CPU/GPU 版请手动 --recreate 重建）")
+        step_yolo_weights()
+        return
     hint = "含 CUDA 运行时，约 5 GB" if gpu else "不含 CUDA 库，1 GB 以内"
-    info(f"准备 YOLO 训练环境（{'GPU/cu118' if gpu else 'CPU'} 版 torch，{hint}）...")
+    info(f"准备 YOLO 训练环境（{'GPU/cu128' if gpu else 'CPU'} 版 torch，{hint}）...")
     cmd = [sys.executable, "scripts/setup_yolo_env.py"]
     if gpu:
         cmd.append("--gpu")
+        if gpu_source != "mirror":
+            # 默认走镜像（实测 16 MB/s），只有显式要求时才切官方源
+            cmd += ["--gpu-source", gpu_source]
     if mirror:
         cmd += ["--mirror", mirror]
     code = run(cmd, cwd=ROOT, check=False)
@@ -334,7 +344,7 @@ def stop_managed():
 
 
 def serve(mode: str, skip_tools: bool, rebuild_frontend: bool, mirror: str | None,
-          yolo_gpu: bool = False, skip_yolo: bool = False):
+          yolo_gpu: bool = False, skip_yolo: bool = False, yolo_source: str = "mirror"):
     env_cfg = load_dotenv()
     if not (ROOT / ".env").exists():
         if (ROOT / ".env.example").exists():
@@ -353,7 +363,7 @@ def serve(mode: str, skip_tools: bool, rebuild_frontend: bool, mirror: str | Non
     # 首次部署时根里还没有工具，先装等于空跑一场。
     step_seed(py)
     step_python_deps(py, skip_tools, mirror)
-    step_yolo(yolo_gpu, mirror or "", skip_yolo)
+    step_yolo(yolo_gpu, mirror or "", skip_yolo, yolo_source)
     if mode == "start":
         step_frontend_build(rebuild_frontend)
     else:
@@ -429,6 +439,9 @@ def main():
     ap.add_argument("--mirror", help="pip/uv 统一镜像源 URL（写入 venv pip.conf，并经 UV_DEFAULT_INDEX 传导到 uv）")
     ap.add_argument("--yolo-gpu", action="store_true",
                     help="YOLO 环境装 GPU 版 torch（默认 CPU 版）")
+    ap.add_argument("--yolo-source", choices=["mirror", "official"], default="mirror",
+                    help="YOLO GPU 轮子下载源：mirror=阿里云镜像（默认，约 16 MB/s）；"
+                         "official=download.pytorch.org（海外网络或镜像缺版本时用）")
     ap.add_argument("--skip-yolo", action="store_true",
                     help="跳过 YOLO 环境（训练/推理工具将不可用）")
     a = ap.parse_args()
@@ -445,12 +458,13 @@ def main():
         step_pip_config(py, a.mirror)
         step_seed(py)
         step_python_deps(py, a.skip_tools, a.mirror)
-        step_yolo(a.yolo_gpu, a.mirror or "", a.skip_yolo)
+        step_yolo(a.yolo_gpu, a.mirror or "", a.skip_yolo, a.yolo_source)
         step_frontend_build(False)
         ok("环境安装完成。下一步: python scripts/serve.py dev（开发）或 start（部署）")
     else:
         serve(a.command, a.skip_tools, a.rebuild_frontend, a.mirror,
-              yolo_gpu=a.yolo_gpu, skip_yolo=a.skip_yolo)
+              yolo_gpu=a.yolo_gpu, skip_yolo=a.skip_yolo,
+              yolo_source=a.yolo_source)
 
 
 if __name__ == "__main__":
