@@ -126,6 +126,12 @@ python scripts/serve.py dev --mirror https://pypi.tuna.tsinghua.edu.cn/simple
 
 前端 `/api` 请求自动代理到 `127.0.0.1:<SOTABAND_API_PORT>`，改端口后重启即生效。端口被占用时 `serve.py` 会启动前预检并给出明确提示。
 
+### 在线工具库
+
+在仓库根目录的 `.env` 中设置 `SOTABAND_HUB_URL` 为要访问的 SOTABand Hub 地址，重启后端后生效。本机联调可填 `http://localhost:3000`，团队部署可填公开站点或组织内网站点的地址。后端和使用工作台的浏览器都需要能访问该站点。
+
+在「资源空间 → 工具空间 → 工具仓库 → 在线工具库」搜索工具，打开详情后可按版本下载原始 ZIP 包。要在本机使用，回到工具仓库选择「导入工具包」。要分享工具，选择「到共享站上传」，在当前配置的站点完成登录和提交审核。
+
 ### 通过反向代理对外提供服务
 
 后端只监听 `127.0.0.1` 时，用 nginx 等反代 + 域名访问前端。若前端使用 `serve.py dev`（Vite dev server），需确保 Vite 允许该域名：当前 `vite.config.ts` 已设 `allowedHosts: true`；生产建议改为白名单数组（如 `['sotaband.example.com']`）或改用 `serve.py start`。nginx 需为 `/api` 和 WebSocket 透传 `Upgrade`/`Connection` 头。

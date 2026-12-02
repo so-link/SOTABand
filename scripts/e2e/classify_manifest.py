@@ -31,6 +31,9 @@ UI_ROUTES: dict[str, tuple[str, str]] = {
     "GET /api/tool/list": ("ui-consume", "test_02_resource_browser.py"),
     "GET /api/tool/workspace": ("ui-consume", "test_02_resource_browser.py"),
     "GET /api/tool/repository": ("ui-consume", "test_06_repository.py"),
+    "GET /api/market/tools": ("ui-consume", "test_online_market.py"),
+    "GET /api/market/tools/{tool_id}": ("ui-consume", "test_online_market.py"),
+    "GET /api/market/releases/{release_id}/download": ("ui-action", "test_online_market.py"),
     "GET /api/agent/list": ("ui-consume", "test_02_resource_browser.py"),
     "GET /api/model/list": ("ui-consume", "test_02_resource_browser.py"),
     # 数据预览（核心回归）
