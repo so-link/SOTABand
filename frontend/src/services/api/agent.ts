@@ -275,6 +275,36 @@ export const agentApi = {
     return res.json()
   },
 
+  /** 保留 / 取消保留某个历史版本：pinned 版本不会被保留策略清理 */
+  async pinVersion(agentId: string, seq: number, pinned: boolean): Promise<{ seq: number; pinned: boolean }> {
+    const res = await fetch(
+      `${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/versions/${seq}/pin`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pinned }),
+      },
+    )
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
+  /** 按当前上游重建 fork 基准（只写私有根，不覆盖本地文件） */
+  async rebuildForkBase(agentId: string): Promise<{ files: number; base_available: boolean }> {
+    const res = await fetch(
+      `${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/fork-base`,
+      { method: 'POST' },
+    )
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
   /**
    * 自动调试（SSE 流）：试运行 → LLM 分析 → 改代码 → 再试运行。
    * 事件回调与工具自动调试同构（debug_start/round_start/exec_result/

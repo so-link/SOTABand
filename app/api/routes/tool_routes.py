@@ -2208,8 +2208,12 @@ async def rollback_tool_version(tool_id: str, seq: int):
 @router.post("/{tool_id}/versions/{seq}/pin")
 async def pin_tool_version(tool_id: str, seq: int, req: dict):
     """标记/取消标记版本；pinned 版本不会被保留策略淘汰。"""
-    if not await registry.get(tool_id):
+    entry = await registry.get(tool_id)
+    if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
+    # pin 写的是版本 meta.json，与 rollback 一样属于对命中层的写入
+    from app.api.deps import ensure_can_touch_builtin
+    ensure_can_touch_builtin(entry.get("source"), action="保留版本")
     pinned = bool((req or {}).get("pinned", True))
     if not _version_store(tool_id).pin(seq, pinned):
         raise HTTPException(404, f"版本不存在: {seq}")
@@ -2400,6 +2404,20 @@ async def tool_fork_diff(tool_id: str):
         return _fork.compare_line("tools", tool_id)
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
+
+
+@router.post("/{tool_id}/fork-base")
+async def rebuild_tool_fork_base(tool_id: str):
+    """按当前上游重建 fork 基准快照（只写私有根，不覆盖本地文件）。"""
+    from core.resource import fork as _fork
+
+    entry = await registry.get(tool_id)
+    if not entry:
+        raise HTTPException(404, f"Tool '{tool_id}' not found")
+    if not _fork.has_private_copy("tools", tool_id):
+        raise HTTPException(400, "该工具没有私有副本，无法重建基准")
+    n = _fork.snapshot_fork_base("tools", tool_id)
+    return {"files": n, "base_available": n > 0}
 
 
 @router.post("/{tool_id}/fork-sync")

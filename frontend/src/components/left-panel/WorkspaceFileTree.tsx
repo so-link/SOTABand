@@ -25,7 +25,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
 import { DatasetImportDialog } from './DatasetImportDialog'
-import { type FileTreeNode, type FileCategory } from '@/types/workspace'
+import { type FileTreeNode, type FileCategory, refTokenOf } from '@/types/workspace'
 import { useUIStore } from '@/stores/ui-store'
 import { useAuthStore } from '@/stores/auth-store'
 import { alertDialog } from '@/components/ui/confirm-dialog'
@@ -72,18 +72,20 @@ export function WorkspaceFileTree() {
   }
 
   const handleDragStart = (e: React.DragEvent, node: FileTreeNode) => {
-    // 数据集节点可以拖，但语义是「数据集引用」而非文件（见 ChatView）：
-    // fileId 为 dataset:<id>，发送时只带 id，不带内容。
-    const isDataset = node.fileId?.startsWith('dataset:')
-    if (isDataset && node.fileId) {
-      e.dataTransfer.setData('application/x-sotaband-dataset', node.fileId)
+    // 数据集「目录」→ 数据集引用（只带 id）；数据集内的「子文件」→ 附件，但
+    // 凭证必须带上 datasetRelPath（dataset:<id>/<rel>），否则文件身份在
+    // 发送时会被父目录的 dataset:<id> 覆盖（本文件子节点复用父级 fileId）。
+    const isDatasetDir = isDatasetNode(node)
+    const token = refTokenOf(node)
+    if (isDatasetDir && token) {
+      e.dataTransfer.setData('application/x-sotaband-dataset', token)
     }
     e.dataTransfer.setData('application/json', JSON.stringify(node))
-    // 同时设置 text/plain 类型（file_id / dataset:<id>），提升跨组件拖拽兼容性
-    e.dataTransfer.setData('text/plain', node.fileId || '')
+    // 同时设置 text/plain 类型（引用凭证），提升跨组件拖拽兼容性
+    e.dataTransfer.setData('text/plain', token || '')
     e.dataTransfer.effectAllowed = 'copy'
     // 一拖就提示（不等拖入对话区）
-    useUIStore.getState().setDragKind(isDataset ? 'dataset' : 'file')
+    useUIStore.getState().setDragKind(isDatasetDir ? 'dataset' : 'file')
   }
 
   const [showImport, setShowImport] = useState(false)
@@ -146,7 +148,8 @@ export function WorkspaceFileTree() {
         const chat = useChatStore.getState()
         const valid = new Set<string>()
         const collect = (n: FileTreeNode) => {
-          if (n.fileId) valid.add(n.fileId)
+          const token = refTokenOf(n)
+          if (token) valid.add(token)
           n.children?.forEach(collect)
         }
         useFileTreeStore.getState().root?.children?.forEach(collect)

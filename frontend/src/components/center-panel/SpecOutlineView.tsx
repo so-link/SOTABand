@@ -318,6 +318,7 @@ export function SpecOutlineView({ outline, toolId, onApply }: Props) {
                     （⌘/Ctrl + Enter 提交）
                   </div>
                   <textarea
+                    data-testid="spec-refine-input"
                     ref={(el) => {
                       // 展开后自动聚焦，省去一次点击
                       if (el && isRefining) {
@@ -340,6 +341,7 @@ export function SpecOutlineView({ outline, toolId, onApply }: Props) {
                   />
                   <div className="flex items-center gap-1.5">
                     <button
+                      data-testid="spec-refine-submit"
                       onClick={() => submitRefine(n)}
                       disabled={busy || !feedback.trim()}
                       className="flex items-center gap-1 text-[12px] px-2 py-0.5 rounded border border-maia-border text-amber-500 hover:bg-amber-500/10 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -383,7 +385,7 @@ export function SpecOutlineView({ outline, toolId, onApply }: Props) {
 
                   {/* 改前/改后对比 */}
                   {result && result.node_id === n.id && (
-                    <div className="space-y-1.5 rounded border border-maia-border p-2 bg-maia-bg/30">
+                    <div data-testid="spec-refine-result" className="space-y-1.5 rounded border border-maia-border p-2 bg-maia-bg/30">
                       {result.impact_hint && (
                         <div className="flex items-start gap-1 text-[12px] text-amber-500">
                           <Lightbulb className="h-3 w-3 shrink-0 mt-0.5" />

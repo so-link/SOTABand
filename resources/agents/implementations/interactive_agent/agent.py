@@ -2196,6 +2196,17 @@ class InteractiveAgent(BaseAgent):
         s = (text or "").strip().strip("「」“”\"'")
         if not s:
             return None, "not_found", []
+        # 前端把数据集引用写作 dataset:<id>（拖拽/附件凭证）：这不是用户猜的
+        # 名字，剥掉平台前缀再按精确规则匹配。带 <rel> 的文件凭证不映射到
+        # 父数据集——避免把"某个文件"静默升级成"整个数据集"。
+        try:
+            from core.resource.registry.data_registry import parse_dataset_ref
+
+            ref = parse_dataset_ref(s)
+        except Exception:
+            ref = None
+        if ref is not None and not ref[1]:
+            s = ref[0]
         try:
             from core.resource.registry.data_registry import DataRegistry
             entries = DataRegistry()._read()
@@ -2328,6 +2339,17 @@ class InteractiveAgent(BaseAgent):
         s = val.strip().strip('"\'“”')
         if not s:
             return None
+        # 数据集凭证（前端拖拽/附件用的 dataset:<id>[/<rel>]）不是文件系统
+        # 路径：先按注册表解析，也支持 token 出现在整句回答里的情况。
+        for token in [s, *re.findall(r"dataset:[^\s，。；;\"'「」]+", val or "")]:
+            try:
+                from core.resource.registry.data_registry import resolve_dataset_ref
+
+                hit = resolve_dataset_ref(token)
+            except Exception:
+                hit = None
+            if hit is not None:
+                return str(hit)
         project_root = Path(__file__).resolve().parent.parent.parent.parent.parent
         # 数据根（扁平布局）：私有数据目录优先，系统公共层次之，
         # 均按 factory 注入的 env 还原，不硬编码层级。
@@ -2581,98 +2603,109 @@ class InteractiveAgent(BaseAgent):
         return params
 
     def _get_path_params(self, tool_id: str, mode: str = None) -> list[str]:
-        """通过 param_meta 的 desc 字段识别文件/路径类型参数（支持按 mode 过滤）"""
+        """识别工具的文件/路径类参数名（工作流宿主也走这里，保持同步签名）。
+
+        读 ToolRegistry 合并视图（私有用户工具 + 系统工具），参数判定统一用
+        _is_path_param；不再维护第二份关键词表，也不再只读项目内置 seed
+        注册表——私有用户工具曾因此永远命中不到，附件无法自动填路径参数。
+        """
         try:
-            import json
-            from pathlib import Path
-            project_root = Path(__file__).resolve().parent.parent.parent.parent.parent
-            reg_path = project_root / "resources" / "tools" / "registry.json"
-            if not reg_path.exists():
-                return []
-            tools = json.loads(reg_path.read_text())
-            entry = next((t for t in tools if t.get("id") == tool_id), None)
+            from core.resource.registry.tool_registry import ToolRegistry
+            entry = next(
+                (t for t in ToolRegistry()._read() if t.get("id") == tool_id), None)
             if not entry:
                 return []
-            param_meta = entry.get("param_meta", [])
-            if not param_meta:
-                return []
-
-            # 路径/文件 关键词
-            PATH_KEYWORDS = [
-                "文件", "路径", "目录", "文件夹",
-                "pdf", "图片", "图像", "音频", "视频", "文档",
-                "csv", "edf", "json", "xml", "txt",
-                "png", "jpg", "jpeg", "tiff", "wav", "mp3",
-            ]
-            path_params = []
-            for p in param_meta:
-                # 多模式过滤：只处理属于当前 mode（或无 mode）的参数
+            names = []
+            for p in entry.get("param_meta", []) or []:
+                name = p.get("name")
                 p_mode = p.get("mode")
+                if not name or name == "mode":
+                    continue
                 if mode and p_mode and p_mode != mode:
                     continue
-                desc = (p.get("desc", "") or "").lower()
-                ptype = (p.get("type", "") or "").lower()
-                name = (p.get("name", "") or "").lower()
-                # 数据集 id 是逻辑标识，不能被附件路径覆盖（见 _is_path_param）
-                if name in ("dataset_id", "dataset", "data_id", "dir_id"):
-                    continue
-                # 主要通过 desc 判断
-                is_path = any(kw in desc for kw in PATH_KEYWORDS)
-                # 辅助：type 包含 path/file
-                if not is_path and ("path" in ptype or "file" in ptype):
-                    is_path = True
-                # 辅助：name 包含 file（如 pdf_file, ref_file）
-                if not is_path and "file" in name:
-                    is_path = True
-                if is_path:
-                    path_params.append(p.get("name"))
-            return path_params
+                if self._is_path_param(p):
+                    names.append(name)
+            return names
         except Exception:
             return []
+
+    @staticmethod
+    def _attachment_path(file_id: str):
+        """附件凭证 → 磁盘路径：平台文件（f_<id>）优先，数据集凭证兜底。
+
+        数据集内的文件原地存放、不进用户文件登记表，所以 user_files 解析
+        失败后再按 dataset:<id>[/<rel>] 交给 DataRegistry 解析。两种凭证
+        在这里收口，预览/元信息/回答追问复用同一入口。
+        """
+        if not file_id:
+            return None
+        try:
+            from core import user_files
+
+            return user_files.resolve(file_id)
+        except Exception:
+            pass
+        try:
+            from core.resource.registry.data_registry import (
+                parse_dataset_ref,
+                resolve_dataset_ref,
+            )
+
+            if parse_dataset_ref(str(file_id)) is None:
+                return None
+            return resolve_dataset_ref(str(file_id))
+        except Exception:
+            return None
 
     def _attachment_local_path(self, attachments: list) -> str:
         """取第一个附件的本地绝对路径，取不到返回空串。
 
-        用户在「请提供 source / 图片路径」之后直接贴一张图时，附件本身就是
-        答案：工具参数收的是本地路径，这里把 file_id 解析成磁盘路径即可，
-        不需要再让用户手打一遍。
+        用户在「请提供 source / 图片路径」之后直接贴一张图/一个数据集文件时，
+        附件本身就是答案：工具参数收的是本地路径，这里把凭证解析成磁盘路径
+        即可，不需要再让用户手打一遍。
 
-        安全：``user_files.resolve()`` 内部会把结果限制在当前用户 home 之内，
-        越界记录会被删除并抛 FileNotFoundError —— 这里吞掉异常返回空串，
-        由调用方回落到「请重新输入」的提示。
+        安全：``user_files.resolve()`` 内部会把结果限制在当前用户 home 之内；
+        数据集凭证由 DataRegistry 限定在数据集目录内（同 /api/data/{id}/raw）。
+        解析不到返回空串，由调用方回落到「请重新输入」的提示。
         """
         for att in attachments or []:
-            try:
-                if isinstance(att, dict):
-                    file_id = str(att.get("fileId") or att.get("file_id") or "")
-                else:
-                    file_id = str(getattr(att, "fileId", "") or getattr(att, "file_id", ""))
-                if not file_id:
-                    continue
-                from core import user_files
-
-                return str(user_files.resolve(file_id))
-            except Exception:
-                continue
+            if isinstance(att, dict):
+                file_id = str(att.get("fileId") or att.get("file_id") or "")
+            else:
+                file_id = str(getattr(att, "fileId", "") or getattr(att, "file_id", ""))
+            path = self._attachment_path(file_id)
+            if path is not None:
+                return str(path)
         return ""
 
     def _resolve_dataset_paths(self, attachments: list) -> list[str]:
-        """从附件中解析文件路径"""
+        """从附件中解析真实文件路径（`_extract_params` 用它自动填路径类参数）。
+
+        现行前端只发 fileId（平台文件 f_<id> 或数据集凭证 dataset:<id>[/rel]），
+        不再发路径；`filePath` / `id` 只保留给历史客户端。
+        """
         paths = []
         try:
             from pathlib import Path
             from core.resource.registry.data_registry import DataRegistry
-            reg = DataRegistry()
             project_root = Path(__file__).resolve().parent.parent.parent.parent.parent
 
             for att in attachments:
                 if hasattr(att, 'filePath'):
                     file_path = att.filePath
                     ds_id = att.id if hasattr(att, 'id') else ""
+                    file_id = getattr(att, 'fileId', "") or getattr(att, 'file_id', "")
                 elif isinstance(att, dict):
                     file_path = att.get("filePath", att.get("file_path", ""))
                     ds_id = att.get("id", "")
+                    file_id = att.get("fileId", att.get("file_id", ""))
                 else:
+                    continue
+
+                # 方式0: 附件凭证（现行前端唯一通道）→ 当前用户文件/数据集内文件
+                resolved = self._attachment_path(str(file_id)) if file_id else None
+                if resolved is not None:
+                    paths.append(str(resolved))
                     continue
 
                 # 方式1: 工作区间文件 → 拼接绝对路径（无论存在与否都传递）
@@ -2689,9 +2722,9 @@ class InteractiveAgent(BaseAgent):
                         paths.append(str(full))
                     continue
 
-                # 方式2: 已注册数据集 ID
+                # 方式2: 已注册数据集 ID（历史客户端通道）
                 if ds_id:
-                    for e in reg._read():
+                    for e in DataRegistry()._read():
                         if e["id"] == ds_id and e.get("status") == "active":
                             data_path = e.get("data_path", "")
                             if data_path:
@@ -2762,7 +2795,7 @@ class InteractiveAgent(BaseAgent):
                         parts.append(f"  （图片较大，内容不直接发送，请用视觉工具分析）")
                 else:
                     parts.append(f"  （二进制/大文件，内容无法直接展示，请用工具分析）")
-                parts.append(f"  file_id: {file_id}（工具参数请用这个 id）")
+                parts.append(f"  file_id: {file_id}（工具参数请用这个 id，平台会解析成真实文件路径）")
 
         if dataset_paths:
             parts.append(f"\n数据集文件路径: {', '.join(dataset_paths)}")
@@ -2774,11 +2807,21 @@ class InteractiveAgent(BaseAgent):
 
         前端只带 file_id，大小/格式一律以服务器登记为准——前端传的值
         不可信（拖拽构造的 attachment 里恒为 0，曾让 LLM 误判文件为空）。
+        数据集内文件不在登记表，改从磁盘取（名字/大小）。
         """
         try:
             from core import user_files
-            return user_files.get(file_id)
+            rec = user_files.get(file_id)
         except Exception:
+            rec = None
+        if rec:
+            return rec
+        path = self._attachment_path(file_id)
+        if path is None:
+            return None
+        try:
+            return {"name": path.name, "size": path.stat().st_size}
+        except OSError:
             return None
 
     # 小图片随消息发送的上限：2MB（base64 约 2.7MB，仍可控）
@@ -2787,8 +2830,9 @@ class InteractiveAgent(BaseAgent):
     def _inline_image_url(self, file_id: str) -> str | None:
         """小图片转 data URL 随消息发送；超过上限或非图片返回 None。"""
         try:
-            from core import user_files
-            path = user_files.resolve(file_id)
+            path = self._attachment_path(file_id)
+            if path is None:
+                return None
             if path.stat().st_size > self._INLINE_IMAGE_MAX:
                 return None
             import base64
@@ -2805,11 +2849,13 @@ class InteractiveAgent(BaseAgent):
         - 小文件（≤1MB）：读全文，超 limit 截断；
         - 大文件（>1MB）：只读头部 head 字节，让 LLM 看到表头/结构，
           完整内容交给工具处理（避免撑爆上下文）。
-        只读用户登记表里的文件（file_id → 当前用户目录），不碰任意路径。
+        只读用户登记表里的文件或数据集内文件（file_id / dataset:<id>），
+        不碰任意路径。
         """
         try:
-            from core import user_files
-            path = user_files.resolve(file_id)
+            path = self._attachment_path(file_id)
+            if path is None:
+                return None
             text_exts = {
                 ".md", ".txt", ".csv", ".json", ".jsonl", ".log", ".py",
                 ".js", ".ts", ".yaml", ".yml", ".html", ".xml", ".sql",

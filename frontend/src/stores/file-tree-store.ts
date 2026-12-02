@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { FileTreeNode } from '@/types/workspace'
+import { type FileTreeNode, refTokenOf } from '@/types/workspace'
 import { getStoredToken } from '@/services/api/auth'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -270,12 +270,21 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
     set({ root: fresh, selectedFile: null })
     persistEverywhere(fresh)
 
-    // 3) 文件已全部移除，对话里残留的附件引用一并清掉。
+    // 3) 平台文件已全部移除，对话里残留的附件引用一并清掉；数据集类凭证
+    //    （dataset: 目录/子文件）不属于文件登记表、数据仍在磁盘，保留它们，
+    //    与单个文件删除的处理口径一致。
+    const datasetRefs = new Set<string>()
+    const collectDatasetRefs = (n: FileTreeNode) => {
+      const token = refTokenOf(n)
+      if (token?.startsWith('dataset:')) datasetRefs.add(token)
+      n.children?.forEach(collectDatasetRefs)
+    }
+    root?.children?.forEach(collectDatasetRefs)
     // 动态 import 与 chat-store 解耦其它 store 的写法保持一致，
     // 同时避免任何模块初始化顺序上的耦合。
     try {
       const { useChatStore } = await import('@/stores/chat-store')
-      useChatStore.getState().pruneAttachmentsToValidIds(new Set())
+      useChatStore.getState().pruneAttachmentsToValidIds(datasetRefs)
     } catch {
       // 清理失败不影响清空这一主操作
     }

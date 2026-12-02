@@ -41,13 +41,14 @@ export function ChatView() {
       setDragKind(null)
       return
     }
-    const { node, datasetOnly } = extractDraggedPayload(e)
-    if (node?.fileId) {
-      // 数据集节点 → 引用（只带 id）；文件节点 → 附件（带内容）
+    const { node, kind, token } = extractDraggedPayload(e)
+    if (node && kind && token) {
+      // 数据集目录 → 引用（只带 id）；数据集内文件与平台文件 → 附件（带内容）。
+      // 数据集内文件的凭证是 dataset:<id>/<rel>，由后端解析成数据集目录内路径。
       addPathRef({
         name: node.name,
-        fileId: node.fileId,
-        kind: datasetOnly ? 'dataset' : 'file',
+        fileId: token,
+        kind: kind === 'dataset' ? 'dataset' : 'file',
       })
       setDragKind(null)
       return
