@@ -370,6 +370,8 @@ def main() -> int:
             "LLM_BASE_URL": f"{llm_url}/v1",
             "LLM_MODEL": "e2e-model",
             "LLM_TIMEOUT": "120",
+            # 只对专用负向夹具工具开启 enforce，避免影响 54 个内置工具的默认 audit 行为。
+            "REVIEW_ENFORCE_TOOLS": "e2e-security-static,e2e-security-runtime",
             "E2E_RUN_ID": run_id,
             "E2E_FIXTURES": str(fixtures_path),
             "E2E_COVERAGE_FILE": str(coverage_hits),

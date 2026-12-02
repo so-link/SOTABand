@@ -8,7 +8,11 @@
     {
       "match": "SLOWSTREAM_9f3c",
       "response": "E2E_SLOW_CHUNK ",
-      "repeat": 600
+      "repeat": 300
+    },
+    {
+      "match": "E2E_REFINE_PROBE",
+      "response": "## 功能概述\n\n返回固定值。"
     },
     {
       "match": "__default__",

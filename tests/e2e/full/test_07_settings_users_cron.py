@@ -29,6 +29,7 @@ def test_admin_settings_and_users_pages(page_factory, admin_token, fixtures):
 
 def test_cron_view_opens_and_lists(page):
     page.get_by_test_id(S.left_tab_resources).click()
+    page.get_by_test_id(S.resource_root).wait_for(state="visible", timeout=15_000)
     entry = page.get_by_test_id("cron-jobs-entry")
     entry.wait_for(state="visible", timeout=15_000)
     entry.click()

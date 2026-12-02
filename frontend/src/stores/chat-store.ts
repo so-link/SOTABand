@@ -7,13 +7,15 @@ import { ApiChatService, confirmPlatformCall, cancelPlatformCall } from '@/servi
 const useMock = import.meta.env.VITE_USE_MOCK === 'true'
 const chatService = useMock ? new MockChatService() : new ApiChatService()
 
-/** 引用：文件（file_id）或数据集（dataset_id）。
- *  文件引用发送时带内容预览；数据集引用只带 id，由 LLM 用
- *  list_datasets/get_dataset_info 查到并传给工具。 */
+/** 引用：平台文件（f_<id>）或数据集（dataset:<id>[/<rel>]）。
+ *  文件引用（含数据集内文件 dataset:<id>/<rel>）发送时带内容预览；
+ *  数据集目录引用只带 id，由 LLM 用 list_datasets/get_dataset_info 查到
+ *  并传给工具。 */
 export interface PathRef {
   name: string
+  /** 引用凭证：f_<12hex>、dataset:<id>（目录）或 dataset:<id>/<rel>（数据集内文件） */
   fileId: string
-  /** dataset:<id> 时为数据集引用；否则为文件引用 */
+  /** 'dataset' 仅表示数据集目录引用；数据集内文件按文件附件发送 */
   kind: 'file' | 'dataset'
 }
 
@@ -74,9 +76,10 @@ function genId(): string {
   return `msg-${Date.now()}-${nextId++}`
 }
 
-/** 从消息文本里恢复数据集引用（dataset:<id> 拼在文本里，历史回放时补成 chip） */
+/** 从消息文本里恢复数据集引用（dataset:<id> 拼在文本里，历史回放时补成 chip）。
+ *  字符类不能只写 ASCII：数据集 id 可以是中文（如「奶昔预测模型测试数据_…」）。 */
 function restoreDatasetRefs(content: string): Message['attachments'] {
-  const ids = (content || '').match(/dataset:[A-Za-z0-9_.-]+/g) || []
+  const ids = (content || '').match(/dataset:[^\s，。；;、)）】」》"']+/g) || []
   return ids.map((fid) => ({
     id: fid,
     fileName: fid.replace('dataset:', ''),

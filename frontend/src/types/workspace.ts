@@ -60,6 +60,28 @@ export function datasetIdOf(n: FileTreeNode): string | null {
   return n.fileId?.startsWith('dataset:') ? n.fileId.slice('dataset:'.length) : null
 }
 
+/**
+ * 数据集引用凭证（拖拽/附件唯一凭据，浏览器不持有磁盘路径）：
+ * - `dataset:<id>`        数据集目录
+ * - `dataset:<id>/<rel>`  数据集内文件（rel 为数据集内相对路径，可含子目录）
+ */
+export function datasetRefToken(datasetId: string, relPath?: string): string {
+  return relPath ? `dataset:${datasetId}/${relPath}` : `dataset:${datasetId}`
+}
+
+/**
+ * 节点对应的引用凭证；无法定位的数据集子文件（缺 datasetRelPath）返回 null。
+ * 拖拽、附件保活、历史 chip 都用这一个出口，避免各处自行拼接。
+ */
+export function refTokenOf(n: FileTreeNode): string | null {
+  const dsId = datasetIdOf(n)
+  if (dsId) {
+    if (n.type !== 'file') return datasetRefToken(dsId)
+    return n.datasetRelPath ? datasetRefToken(dsId, n.datasetRelPath) : null
+  }
+  return n.fileId || null
+}
+
 /** 工作区间状态 */
 export interface WorkspaceState {
   rootPath: string

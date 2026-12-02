@@ -1,28 +1,43 @@
 import type { DragEvent } from 'react'
 import type { FileTreeNode } from '@/types/workspace'
+import { refTokenOf } from '@/types/workspace'
 import type { PathRef } from '@/stores/chat-store'
 
 /** 平台文件凭证形态（f_+12hex）；数据集节点是 dataset:<id>，不能当文件参数用 */
 const FILE_ID_RE = /^f_[0-9a-f]{12}$/
 
+/** 拖拽源类型：数据集目录 / 数据集内文件 / 平台文件；非树内拖拽为 null */
+export type DragRefKind = 'file' | 'dataset' | 'dataset-file'
+
 export interface DraggedPayload {
-  /** 拖拽源节点（文件或数据集节点） */
+  /** 拖拽源节点（文件或数据集节点）；text 兜底时是只带凭证的合成节点 */
   node: FileTreeNode | null
-  /** 是否数据集节点（dataset:<id>） */
-  datasetOnly: boolean
+  /** 引用类型：决定发送时走「数据集引用」还是「附件」 */
+  kind: DragRefKind | null
+  /** 最终引用凭证（dataset:<id>[/<rel>] 或 f_<id>） */
+  token: string | null
+}
+
+/** 按节点自身身份分类：数据集子文件的 fileId 与父目录相同，必须看 type/relPath */
+function classifyNode(node: FileTreeNode): DragRefKind | null {
+  const token = refTokenOf(node)
+  if (!token) return null
+  if (node.type === 'directory' && token.startsWith('dataset:')) return 'dataset'
+  if (node.type === 'file' && token.startsWith('dataset:')) return 'dataset-file'
+  return 'file'
 }
 
 /** 从拖拽事件中解析节点（文件或数据集）。
  *  拖拽源是「我的文件」树：写入 application/json（完整节点）与
- *  text/plain（file_id），任一命中即可；数据集节点用 dataset:<id> 形态。 */
+ *  text/plain（引用凭证），任一命中即可；数据集用 dataset:<id>[/<rel>] 形态。 */
 export function extractDraggedPayload(e: DragEvent): DraggedPayload {
   const jsonData = e.dataTransfer.getData('application/json')
   if (jsonData) {
     try {
       const node = JSON.parse(jsonData) as FileTreeNode
-      if (node?.fileId) {
-        const isDataset = node.fileId.startsWith('dataset:')
-        return { node, datasetOnly: isDataset }
+      const kind = node ? classifyNode(node) : null
+      if (node && kind) {
+        return { node, kind, token: refTokenOf(node) }
       }
     } catch {
       /* JSON 损坏时继续走文本兜底，不要直接放弃 */
@@ -30,13 +45,22 @@ export function extractDraggedPayload(e: DragEvent): DraggedPayload {
   }
   const textData = e.dataTransfer.getData('text/plain')?.trim()
   if (textData) {
+    // text 兜底只带凭证，名称只能从凭证里推；完整元数据以 JSON 为准。
     const isDataset = textData.startsWith('dataset:')
+    const isDatasetFile = isDataset && textData.includes('/')
     return {
-      node: { id: textData, name: textData, type: 'file', category: 'unknown', fileId: textData },
-      datasetOnly: isDataset,
+      node: {
+        id: textData,
+        name: isDatasetFile ? textData.slice(textData.lastIndexOf('/') + 1) : textData,
+        type: isDataset && !isDatasetFile ? 'directory' : 'file',
+        category: 'unknown',
+        fileId: textData,
+      },
+      kind: isDataset ? (isDatasetFile ? 'dataset-file' : 'dataset') : 'file',
+      token: textData,
     }
   }
-  return { node: null, datasetOnly: false }
+  return { node: null, kind: null, token: null }
 }
 
 function collectFileNodes(node: FileTreeNode | null, out: FileTreeNode[] = []): FileTreeNode[] {
