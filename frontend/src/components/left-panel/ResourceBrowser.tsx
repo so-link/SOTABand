@@ -544,14 +544,16 @@ export function ResourceBrowser() {
             {/* Section items — indented to align under parent label */}
             {isExpanded && (
               <div>
-                {section.type === 'tool' && toolResources.length > resources.length && (
+                {section.type === 'tool' && (
                   <button
                     onClick={() => useUIStore.getState().setActiveView('repository')}
                     className="flex items-center gap-1.5 w-full h-7 pl-7 pr-1.5 rounded text-[12px] text-maia-text-muted hover:text-maia-accent hover:bg-maia-sidebar-hover transition-colors text-left"
                     title="查看全部可用工具"
                   >
                     <Package className="h-3 w-3 shrink-0" />
-                    工具仓库另有 {toolResources.length} 个可用工具
+                    {toolResources.length > resources.length
+                      ? `工具仓库另有 ${toolResources.length} 个可用工具`
+                      : '打开工具仓库'}
                   </button>
                 )}
                 {resources.map((resource) => (

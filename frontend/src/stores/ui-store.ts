@@ -16,6 +16,7 @@ export type ActiveView =
   | 'tool-detail'
   | 'dataset-editor'
   | 'repository'
+  | 'online-market'
   | 'dataset-repository'
   | 'cron-jobs'
   | 'settings'
