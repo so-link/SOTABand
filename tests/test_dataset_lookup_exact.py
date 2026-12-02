@@ -112,6 +112,22 @@ def test_pick_by_id(agent_cls):
     assert mid == "ds_001" and status == "ok"
 
 
+def test_pick_dataset_ref_token(agent_cls):
+    """前端数据集引用凭证 dataset:<id> 等价于数据集 id（只剥平台前缀）。"""
+    cls, state = agent_cls
+    state["entries"] = [_ds("ds_001", "rawgouqi")]
+    mid, status, _ = cls._pick_dataset_id("dataset:ds_001")
+    assert mid == "ds_001" and status == "ok"
+
+
+def test_pick_dataset_file_token_not_widened(agent_cls):
+    """数据集内文件凭证不映射到父数据集（避免静默把某个文件升级成整个数据集）。"""
+    cls, state = agent_cls
+    state["entries"] = [_ds("ds_001", "rawgouqi")]
+    mid, status, _ = cls._pick_dataset_id("dataset:ds_001/exp.csv")
+    assert mid is None and status == "not_found"
+
+
 def test_pick_by_name_unique(agent_cls):
     cls, state = agent_cls
     state["entries"] = [_ds("rawgouqi_1795340961", "rawgouqi")]

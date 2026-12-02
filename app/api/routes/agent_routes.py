@@ -41,6 +41,23 @@ async def _visible_agent(agent_id: str) -> dict:
     return entry
 
 
+async def _heal_legacy_fork(entry: dict, agent_id: str) -> dict:
+    """补回 V5 早期丢失的私有 registry 条目。
+
+    旧实现把 ``forked_from`` 写进公共层 registry，私有层始终没有条目，
+    导致「有副本文件、但合并视图命中公共层」：save/sync 被判 403，徽章也不
+    显示「我的副本」。以「物理上确有私有副本 + 命中的不是私有层」为信号
+    补一条私有条目（``AgentRegistry.update`` 只写私有层，系统身份的私有根
+    就是系统根，不会误写公共层）。写一次即收敛，重复调用不再产生写入。
+    """
+    from core.resource import fork as _fork
+
+    if entry.get("source") == "private" or not _fork.has_private_copy("agents", agent_id):
+        return entry
+    await registry.update(agent_id, {})
+    return await registry.get(agent_id) or entry
+
+
 # 规格/代码生成走「生成模型」（LLM_GEN_*，未配置时回退全局对话模型）
 llm = create_gen_llm_client()
 
@@ -1023,8 +1040,12 @@ async def rollback_agent_version(agent_id: str, seq: int):
 @router.post("/{agent_id}/versions/{seq}/pin")
 async def pin_agent_version(agent_id: str, seq: int, req: dict):
     """标记/取消标记版本；pinned 版本不会被保留策略淘汰。"""
-    if not await registry.get(agent_id):
+    entry = await registry.get(agent_id)
+    if not entry:
         raise HTTPException(404, f"Agent '{agent_id}' not found")
+    # pin 写的是版本 meta.json，与 rollback 一样属于对命中层的写入
+    from app.api.deps import ensure_can_touch_builtin
+    ensure_can_touch_builtin(entry.get("source"), action="保留版本")
     pinned = bool((req or {}).get("pinned", True))
     if not _agent_version_store(agent_id).pin(seq, pinned):
         raise HTTPException(404, f"版本不存在: {seq}")
@@ -1061,6 +1082,9 @@ async def get_agent_fork_status(agent_id: str):
     from core.resource import fork as _fork
 
     entry = await _visible_agent(agent_id)
+    # 旧副本没有私有条目时先补回：否则下面按公共层算出的 has_copy/forked
+    # 与后续写入口径不一致（详情页 mount 即完成一次收敛）。
+    entry = await _heal_legacy_fork(entry, agent_id)
     in_builtin = _fork.exists_in_upstream("agents", agent_id)
     owner = _fork.owner_of(entry, "agents", agent_id)
     is_owner = _fork.is_owner(entry, "agents", agent_id)
@@ -1142,6 +1166,24 @@ async def agent_fork_diff(agent_id: str):
         raise HTTPException(404, str(e))
 
 
+@router.post("/{agent_id}/fork-base")
+async def rebuild_agent_fork_base(agent_id: str):
+    """按当前上游重建 fork 基准快照（只写私有根，不覆盖本地文件）。
+
+    用于 V5 之前创建、没有基准的旧副本：重建后 ``unknown`` 会收敛为
+    「本地已改 / 内容一致」，可继续做按文件对比与同步。
+    """
+    from core.resource import fork as _fork
+
+    entry = await _visible_agent(agent_id)
+    if not entry:
+        raise HTTPException(404, f"Agent '{agent_id}' not found")
+    if not _fork.has_private_copy("agents", agent_id):
+        raise HTTPException(400, "该 Agent 没有私有副本，无法重建基准")
+    n = _fork.snapshot_fork_base("agents", agent_id)
+    return {"files": n, "base_available": n > 0}
+
+
 @router.post("/{agent_id}/fork-sync")
 async def agent_fork_sync(agent_id: str, req: AgentForkSyncRequest):
     """把上游选中的文件同步到私有副本；本地改动默认受保护。"""
@@ -1153,6 +1195,7 @@ async def agent_fork_sync(agent_id: str, req: AgentForkSyncRequest):
         raise HTTPException(404, f"Agent '{agent_id}' not found")
     if not _fork.has_private_copy("agents", agent_id):
         raise HTTPException(400, "该 Agent 没有私有副本，无法同步")
+    entry = await _heal_legacy_fork(entry, agent_id)
     ensure_can_touch_builtin(entry.get("source"), action="同步上游")
     if not req.files:
         raise HTTPException(400, "files 不能为空")

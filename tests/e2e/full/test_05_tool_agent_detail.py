@@ -13,9 +13,13 @@ pytestmark = pytest.mark.e2e
 
 def _open_tool_repository(page):
     page.get_by_test_id(S.left_tab_resources).click()
+    page.get_by_test_id(S.resource_root).wait_for(state="visible", timeout=15_000)
     entry = page.get_by_text(re.compile("工具仓库另有"))
-    entry.wait_for(state="visible", timeout=15_000)
-    entry.click()
+    if entry.count() == 0:
+        # 分区被折叠时先展开工具分区。
+        page.get_by_test_id(S.resource_section("tool")).click()
+    entry.first.wait_for(state="visible", timeout=15_000)
+    entry.first.click()
     page.get_by_test_id(S.repository_root).wait_for(state="visible", timeout=15_000)
 
 

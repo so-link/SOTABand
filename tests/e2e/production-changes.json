@@ -82,14 +82,20 @@
     },
     {
       "file": "frontend/src/components/center-panel/ToolDetailView.tsx",
-      "change": "新增 tool-detail / tool-detail-name / tool-md-toggle / tool-code-toggle",
-      "intent": "断言工具详情名称、规范与代码渲染",
-      "impact": "仅新增 DOM 属性；无行为变化"
+      "change": "新增 tool-detail / tool-detail-name / tool-md-toggle / tool-code-toggle；V4 增补 tool-versions-toggle / tool-versions-panel / tool-version-preview；V6 增补 tool-flowchart-toggle / tool-flowchart-panel / tool-fork-diff",
+      "intent": "断言工具详情名称、规范、代码、版本历史、业务流程图页签与上游差异面板",
+      "impact": "新增 data-testid；业务流程页签外层增加无语义 h-full 包裹 div（与版本页签结构对齐），不改变面板布局与行为"
     },
     {
       "file": "frontend/src/components/center-panel/AgentDetailView.tsx",
-      "change": "新增 agent-detail / agent-detail-name / agent-md-toggle / agent-code-toggle",
-      "intent": "断言 Agent 详情名称、规范与代码渲染",
+      "change": "新增 agent-detail / agent-detail-name / agent-md-toggle / agent-code-toggle；V4 增补 agent-versions-toggle / agent-versions-panel / agent-version-preview；V6 增补 agent-flowchart-toggle / agent-flowchart-panel / agent-fork-diff；复用远端已有 agent-service-badge",
+      "intent": "断言 Agent 详情名称、规范、代码、版本历史、业务流程图页签、上游差异与服务三态",
+      "impact": "仅新增 DOM 属性；无行为变化"
+    },
+    {
+      "file": "frontend/src/components/center-panel/SpecOutlineView.tsx",
+      "change": "V6 增补 spec-refine-input / spec-refine-submit / spec-refine-result",
+      "intent": "驱动文档节点精化 SSE，断言收到 done 并渲染改前/改后结果",
       "impact": "仅新增 DOM 属性；无行为变化"
     },
     {
@@ -133,6 +139,18 @@
       "change": "根容器新增 file-preview",
       "intent": "文件预览内容定位",
       "impact": "仅新增 DOM 属性；无行为变化"
+    },
+    {
+      "file": "frontend/src/components/center-panel/VersionHistoryView.tsx",
+      "change": "每行新增 {testIdPrefix}-version-pin-{seq}；加载/错误态由 loading/error props 驱动",
+      "intent": "断言版本保留/取消保留，并区分「加载中」与「暂无历史版本」",
+      "impact": "新增 data-testid 与保留按钮；空列表文案只在真正无版本时出现"
+    },
+    {
+      "file": "frontend/src/components/center-panel/ForkDiffPanel.tsx",
+      "change": "抽取工具/Agent 共用差异面板，新增 {testId}-rebuild-base",
+      "intent": "断言上游差异归因、强制覆盖二次确认与重建对比基准",
+      "impact": "新增 data-testid；unknown 展示当前差异并提供强制覆盖/重建基准，upstream_added 提供同步入口"
     }
   ],
   "test_infrastructure": [

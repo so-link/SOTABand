@@ -137,6 +137,47 @@ def test_update_strips_derived_source(roots):
     assert raw[0]["tags"] == ["x"]
 
 
+def test_agent_update_writes_private_entry_not_public(roots):
+    """AgentRegistry.update 必须落私有层：fork 血缘写公共层会让副本永远不可用。"""
+    from core.resource.registry.agent_registry import AgentRegistry
+
+    system, private = roots
+    (system / "agents" / "definitions").mkdir(parents=True)
+    (system / "agents" / "implementations" / "demo-agent").mkdir(parents=True)
+    (system / "agents" / "definitions" / "demo-agent.md").write_text(
+        "# demo agent\n", encoding="utf-8")
+    (system / "agents" / "implementations" / "demo-agent" / "agent.py").write_text(
+        "def execute(**kw):\n    return {}\n", encoding="utf-8")
+    (system / "agents" / "registry.json").write_text(
+        json.dumps([{"id": "demo-agent", "name": "演示 Agent",
+                     "owner": "100", "visibility": "public"}]),
+        encoding="utf-8")
+
+    fork.fork_copy("agents", "demo-agent")
+    reg = AgentRegistry()
+    run_coro(reg.update("demo-agent", {"forked_from": {"forked_at": "t", "builtin_hash": "h"}}))
+
+    # 公共层条目不得出现个人血缘
+    system_raw = json.loads((system / "agents" / "registry.json").read_text(encoding="utf-8"))
+    assert "forked_from" not in system_raw[0]
+
+    # 私有层拿到完整条目，且不含派生 source
+    private_raw = json.loads((private / "agents" / "registry.json").read_text(encoding="utf-8"))
+    assert [e["id"] for e in private_raw] == ["demo-agent"]
+    assert private_raw[0]["forked_from"]["builtin_hash"] == "h"
+    assert "source" not in private_raw[0]
+
+    merged = next(e for e in reg._read() if e["id"] == "demo-agent")
+    assert merged["source"] == "private"
+
+    # 再次 update 就地修改私有条目，不重复追加
+    run_coro(reg.update("demo-agent", {"name": "我的副本"}))
+    private_raw = json.loads((private / "agents" / "registry.json").read_text(encoding="utf-8"))
+    assert len(private_raw) == 1
+    assert private_raw[0]["name"] == "我的副本"
+    assert private_raw[0]["forked_from"]["builtin_hash"] == "h"
+
+
 def test_unregister_scopes_keep_layers_independent(roots):
     """删除按层生效，公共与个人定制版互不牵连（覆盖层模型的独立性约定）。"""
     from core.resource.registry.tool_registry import ToolRegistry

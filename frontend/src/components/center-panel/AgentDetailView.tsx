@@ -12,6 +12,7 @@ import { useAgentEditorStore } from '@/stores/agent-editor-store'
 import { agentApi } from '@/services/api/agent'
 import { BusinessFlowPanel } from './BusinessFlowPanel'
 import { VersionHistoryView } from './VersionHistoryView'
+import { ForkDiffPanel } from './ForkDiffPanel'
 import type { BusinessFlowGraph } from '@/types/business-flow'
 import { authedUrl } from '@/services/api/auth'
 import { cn } from '@/lib/utils'
@@ -139,6 +140,8 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
   const [versions, setVersions] = useState<Array<Record<string, unknown>>>([])
   const [versionPreview, setVersionPreview] = useState<{ seq: number; code: string; diff?: string } | null>(null)
   const [versionBusy, setVersionBusy] = useState(false)
+  const [versionsLoading, setVersionsLoading] = useState(false)
+  const [versionsError, setVersionsError] = useState<string | null>(null)
   // V5 上游差异（fork 基准 → 上游 / 本地）
   const [forkDiff, setForkDiff] = useState<{ base_available: boolean; files: Array<Record<string, unknown>> } | null>(null)
   const [forkDiffBusy, setForkDiffBusy] = useState(false)
@@ -237,6 +240,8 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     setActiveTab(null)
     setVersionPreview(null)
     setVersions([])
+    setVersionsLoading(false)
+    setVersionsError(null)
     setFlowchart(null)
   }, [agent?.id])
 
@@ -475,20 +480,36 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
       return
     }
     setActiveTab('versions')
+    setVersionsLoading(true)
+    setVersionsError(null)
     setVersionBusy(true)
     try {
       const data = await agentApi.listVersions(agent.id)
       setVersions(data.versions || [])
-    } catch (e) { setSaveMsg(`加载历史失败: ${String(e)}`) } finally { setVersionBusy(false) }
+    } catch (e) { setVersionsError(String(e)) } finally {
+      setVersionsLoading(false)
+      setVersionBusy(false)
+    }
   }
 
   const previewVersion = async (seq: number) => {
     if (!agent) return
     setVersionBusy(true)
+    setVersionsError(null)
     try {
       const data = await agentApi.getVersion(agent.id, seq)
       setVersionPreview(data)
-    } catch (e) { setSaveMsg(`读取版本失败: ${String(e)}`) } finally { setVersionBusy(false) }
+    } catch (e) { setVersionsError(String(e)) } finally { setVersionBusy(false) }
+  }
+
+  const togglePinVersion = async (seq: number, pinned: boolean) => {
+    if (!agent) return
+    setVersionBusy(true)
+    setVersionsError(null)
+    try {
+      await agentApi.pinVersion(agent.id, seq, pinned)
+      setVersions((prev) => prev.map((v) => (Number(v.seq) === seq ? { ...v, pinned } : v)))
+    } catch (e) { setVersionsError(String(e)) } finally { setVersionBusy(false) }
   }
 
   const rollbackTo = async (seq: number) => {
@@ -509,7 +530,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
       setDraftCode(restored.code)
       setVersionPreview(null)
       setSaveMsg(running ? '已回滚，重启后生效' : '已回滚')
-    } catch (e) { setSaveMsg(`回滚失败: ${String(e)}`) } finally { setVersionBusy(false) }
+    } catch (e) { setVersionsError(String(e)) } finally { setVersionBusy(false) }
   }
 
   const handleEditInEditor = async () => {
@@ -520,12 +541,10 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     const isOwner = st?.is_owner ?? forkStatus?.is_owner ?? false
     const isBuiltin = st?.is_builtin ?? forkStatus?.is_builtin ?? false
     const hasCopy = st?.has_copy ?? forkStatus?.has_copy ?? false
-    if (!isOwner && isPublicAgent && !isAdmin) {
-      await alertDialog('不可直接修改', `「${agent.name}」是超级用户发布的公共 Agent，请先复制为我的副本。`)
-      return
-    }
     // 内置 Agent 不可直接修改（改了就是改 git 里的系统文件）：
-    // 先复制为我的副本，编辑落私有，内置不受影响（方案 C）
+    // 先复制为我的副本，编辑落私有，内置不受影响（方案 C）。
+    // 这段必须排在「公共资源不可直接修改」之前：系统根资源都满足
+    // isPublicAgent，先拦会把普通用户的 fork 入口整个挡死（V5 缺陷）。
     if (isBuiltin && !isOwner && !hasCopy) {
       const ok = await confirmDialog({
         title: '编辑前先复制为我的副本？',
@@ -545,6 +564,10 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
         return
       }
       setForkBusy(false)
+    } else if (!isBuiltin && !isOwner && isPublicAgent && !isAdmin) {
+      // 兜底：非内置的公共层资源（当前分层下不会出现）仍需系统身份或副本
+      await alertDialog('不可直接修改', `「${agent.name}」是超级用户发布的公共 Agent，请先复制为我的副本。`)
+      return
     }
     // 带齐现有 MD/代码，从「审阅」步进入，避免被迫重走需求描述流程
     useAgentEditorStore.getState().prefillFromAgent({
@@ -599,6 +622,8 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
       setForkStatus((prev) => prev
         ? { ...prev, has_copy: true, forked: true, upstream_changed: false }
         : prev)
+      // 重新复制后基准已是当前上游：旧差异面板不再成立，直接收起
+      setForkDiff(null)
     } catch (e) {
       await alertDialog('复制失败', String(e))
     }
@@ -620,7 +645,12 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     try {
       const r = await agentApi.forkSync(agent.id, [path], force)
       if (r.conflicts?.length) {
-        setForkSyncMsg(`冲突：${path} 本地也改过，确认后用「强制覆盖」`)
+        const reason = String(r.conflicts[0]?.reason || '')
+        setForkSyncMsg(
+          reason === 'no_base'
+            ? `未同步 ${path}：缺少基准，无法判断归因（可「强制覆盖」或先重建基准）`
+            : `未同步 ${path}：本地也改过（需「强制覆盖」）`,
+        )
       } else if (r.synced?.length) {
         setForkSyncMsg(`已同步 ${path}`)
         setForkDiff(await agentApi.forkDiff(agent.id))
@@ -628,6 +658,17 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
         setForkSyncMsg(`未同步 ${path}（上游无变化）`)
       }
     } catch (e) { setForkSyncMsg(`同步失败: ${String(e)}`) } finally { setForkDiffBusy(false) }
+  }
+
+  const rebuildForkBase = async () => {
+    if (!agent) return
+    setForkDiffBusy(true)
+    try {
+      await agentApi.rebuildForkBase(agent.id)
+      setForkDiff(await agentApi.forkDiff(agent.id))
+      setForkStatus((prev) => (prev ? { ...prev, upstream_changed: false } : prev))
+      setForkSyncMsg('已按当前上游重建基准（现有差异记为本地修改）')
+    } catch (e) { setForkSyncMsg(`重建基准失败: ${String(e)}`) } finally { setForkDiffBusy(false) }
   }
 
   // 来源徽章（公共/系统、我的副本、我的 Agent）——span 而非 Badge：需要 title 悬浮解释
@@ -650,6 +691,10 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     }
     return null
   })()
+
+  // 公共层版本（无副本、非作者）的 meta.json 仅系统身份可写：隐藏回滚/保留
+  const historyReadOnly = detailSource !== 'private'
+    && !!forkStatus && !forkStatus.has_copy && !forkStatus.is_owner
 
   const start = async () => {
     setLoading(true)
@@ -951,53 +996,18 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
           </div>
         </div>
         {forkDiff && (
-          <div className="px-3 py-2 border-t border-maia-border/60 max-h-64 overflow-auto">
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[12px] font-medium text-maia-text-secondary">
-                上游差异（fork 基准 → 当前上游 / 当前本地）
-              </span>
-              <button onClick={() => setForkDiff(null)}>
-                <X className="h-3 w-3 text-maia-text-muted" />
-              </button>
-            </div>
-            {!forkDiff.base_available && (
-              <p className="text-[12px] text-maia-warning mb-1">
-                该副本创建于 V5 之前，缺少基准快照，只能展示当前差异；可重新复制副本后再对比。
-              </p>
-            )}
-            {forkDiff.files.filter((f) => String(f.status) !== 'unchanged').map((f) => {
-              const status = String(f.status)
-              const label: Record<string, string> = {
-                upstream: '上游已改', local: '本地已改', both: '双方都改',
-                same: '内容一致', unknown: '无法判断',
-                local_added: '本地新增', upstream_added: '上游新增',
-              }
-              return (
-                <div key={String(f.path)} className="py-1 border-t border-maia-border-light">
-                  <div className="flex items-center gap-2 text-[12px]">
-                    <span className="font-mono text-maia-text-muted truncate">{String(f.path)}</span>
-                    <span className={status === 'both' ? 'text-maia-danger' : status === 'upstream' ? 'text-maia-warning' : 'text-maia-text-muted'}>
-                      {label[status] || status}
-                    </span>
-                    {(status === 'upstream' || status === 'both' || status === 'unknown') && (
-                      <button className="ml-auto text-maia-accent hover:underline"
-                        onClick={() => void syncForkFile(String(f.path))}>同步上游</button>
-                    )}
-                    {status === 'both' && (
-                      <button className="text-maia-warning hover:underline"
-                        onClick={() => void syncForkFile(String(f.path), true)}>强制覆盖</button>
-                    )}
-                  </div>
-                  {typeof f.upstream_diff === 'string' && f.upstream_diff && (
-                    <pre className="mt-1 max-h-32 overflow-auto rounded bg-maia-code-bg p-2 text-[12px] font-mono text-maia-code-text whitespace-pre">
-                      {f.upstream_diff}
-                    </pre>
-                  )}
-                </div>
-              )
-            })}
-            {forkSyncMsg && <p className="mt-1 text-[12px] text-maia-text-muted">{forkSyncMsg}</p>}
-          </div>
+          <ForkDiffPanel
+            testId="agent-fork-diff"
+            baseAvailable={forkDiff.base_available}
+            files={forkDiff.files}
+            busy={forkDiffBusy}
+            syncMsg={forkSyncMsg}
+            rebuildBusy={forkDiffBusy}
+            onClose={() => setForkDiff(null)}
+            onSync={(path, force) => syncForkFile(path, force)}
+            onRebuildBase={rebuildForkBase}
+            onRefork={handleRefork}
+          />
         )}
         <div className="flex items-center gap-1 px-3 h-9 border-t border-maia-border/60 overflow-x-auto">
           {hasDemand && (
@@ -1116,13 +1126,17 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
               versions={versions}
               preview={versionPreview}
               busy={versionBusy}
+              loading={versionsLoading}
+              error={versionsError}
+              canEdit={!historyReadOnly}
               onPreview={(seq) => void previewVersion(seq)}
               onRollback={(seq) => void rollbackTo(seq)}
+              onPin={(seq, pinned) => void togglePinVersion(seq, pinned)}
               onClose={() => { setActiveTab(null); setVersionPreview(null) }}
             />
           </div>
         ) : activeTab === 'flowchart' && hasCode ? (
-          <div className="max-w-6xl mx-auto h-full">
+          <div data-testid="agent-flowchart-panel" className="max-w-6xl mx-auto h-full">
             <BusinessFlowPanel full graph={flowchart} busy={flowchartBusy}
               onClose={() => setActiveTab(null)} />
           </div>

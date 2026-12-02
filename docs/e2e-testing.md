@@ -2,23 +2,24 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前基线：**2026-11-13，integration/wxbit**。
+> 当前基线：**2026-11-30，本地 main worktree（HEAD `8fff1c3`，含 V5 派生版本线 / V6 业务流程图）**。
 
 ## 0. 当前基线
 
 | 项 | 结果 |
 |---|---|
-| 浏览器用例 | **23 通过 / 0 失败 / 0 跳过** |
-| 路由覆盖 | **95 / 95 应覆盖（100%）**；49 条显式排除（均有理由），未匹配请求 0 |
-| 工具静态冒烟 | **53 / 53 通过** |
+| 浏览器/API 用例 | **43 通过 / 0 失败 / 0 跳过** |
+| 路由覆盖 | **162 操作：113 / 113 应覆盖（100%）**；49 条显式排除（均有理由），未匹配请求 0 |
+| 工具静态冒烟 | **54 / 54 通过** |
 | 工具执行回归（fast） | **4 通过 / 0 失败**（按需，不阻断） |
-| 生产锚点改动 | 22 处，全部为 `data-testid` |
-| 耗时 | 浏览器约 15 秒；含播种/启动/门禁约 1 分钟 |
+| 生产锚点改动 | 25 处（测试锚点），全部为 `data-testid` |
+| 前端类型检查 | `tsc -b` 19 个既有错误；本轮改动文件 0 新增 |
+| 耗时 | 浏览器约 34 秒；含播种/启动/门禁约 1 分钟 |
 
 ## 1. 快速开始
 
 ```powershell
-cd C:\Users\squal\codebuddy-work\wxbit-integration
+cd C:\path\to\SOTABand
 
 # 首次：创建 venv + 安装 dev/e2e 依赖 + Chromium
 python -m venv venv
@@ -47,7 +48,7 @@ python -m venv venv
 
 每次运行创建 `.runtime/e2e/<run-id>/`：
 
-- `SB-USER/`：临时 `SOTABAND_HOME`；先执行 `scripts/seed_system_resources.py`，把出厂资源播种到 `SB-USER/100/`（53 工具 / 3 Agent / 3 数据集）。
+- `SB-USER/`：临时 `SOTABAND_HOME`；先执行 `scripts/seed_system_resources.py`，把出厂资源播种到 `SB-USER/100/`（54 工具 / 3 Agent / 3 数据集）。
 - `SB-USER/<uid>/uploads/e2e-fixture/`：确定性数据集（PNG / CSV / Markdown + spec_md），由 `prepare_fixtures.py` 注册为 `e2e-dataset`。
 - `SB-USER/_platform/auth/users.json`：临时用户表。
 - `logs/`：fake LLM、后端、前端、pytest、播种日志。
@@ -88,7 +89,7 @@ run_e2e.py
 ├─ prepare_fixtures.py (root 建普通用户 + e2e-dataset)
 ├─ pytest tests/e2e -m "e2e and not e2e_live" --run-e2e
 ├─ route_inventory / classify_manifest / coverage_report
-├─ tool_regression (53 静态 + 按需执行)
+├─ tool_regression (54 静态 + 按需执行)
 └─ summary.md / junit.xml / coverage.* / tools.* / screenshots
 ```
 
@@ -139,7 +140,7 @@ expect_api_consumed(
 
 ### 4.3 路由台账
 
-- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（144 操作）。
+- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（162 操作；含 V4 的 8 条版本路由，V5/V6 的 fork/flow 路由与新增的 2 条 fork-base）。
 - 台账：`tests/e2e/coverage-manifest.json`；模式 `ui-consume` / `ui-action` / `api` / `excluded`。
 - 运行期记录：浏览器 `page.on("request")` + API 客户端 + 播种/夹具脚本。
 - 门禁：存在 `uncovered` 或未匹配 `/api/**` 请求即失败。
@@ -159,18 +160,26 @@ expect_api_consumed(
 | `08_files_tasks.py` | 上传 Markdown → 文件树 → 双击预览内容 |
 | `09_routes_api_read.py` | 只读/分支路由：health、apis、migrate、llm config、task/task-jobs、agent 读/导出、data 读、file、tool 读、chat 平台分支、auth prefs/superuser/act-as-system |
 | `10_routes_api_write.py` | 私有工具注册/保存/标签/表格/workspace/fork/删除；临时数据集注册/删除；文件上传/删除；临时用户管理；临时 cron |
+| `11_agent_service.py` | web-service Agent 三态服务徽章 + `/service` 的 `running/starting/process_running` 契约 |
+| `12_chat_attachment.py` | 聊天拖拽上传附件 → 附件引用 → 发送 → 假 LLM 回复 |
+| `13_version_history.py` | V4 工具/Agent 版本列表、单版本预览、pin、rollback、详情页历史面板；首次加载态（加载中 ≠ 暂无版本）、保留/取消保留 UI 与 API 持久化 |
+| `14_security.py` | 注册期静态安全审查拦截 + 运行时越界写 `FILE_WRITE_DENY` |
+| `15_dataset_lookup.py` | 平台 `get_dataset_info` 按 id 命中、未知 id 明确失败 |
+| `16_business_flow.py` | V6 业务流程图接口（步骤/输入输出/异常/调用）与代码流程图（AST 结构、无调用降级、404）；工具/Agent 详情页流程图页签打开、再次点击收起、与代码页签互斥 |
+| `17_fork_sync.py` | V5 fork 三方差异（base/upstream/local）、空/不存在文件校验、本地+上游同时改的冲突与 force 覆盖、Agent 派生线（fork-sync 400/skipped、公共层不落血缘）、强制覆盖二次确认、unknown 归因与重建基准、discard 还原、详情页「上游差异」面板 |
+| `18_spec_refine_sse.py` | 85f3978：编辑器 Step2 文档节点精化 SSE，必须收到 `done` 并渲染「改前/改后」，不得出现「流意外结束」 |
 | `test_chat_new_session_agent_start.py` | **live** 用例（真实 LLM/天气 Agent），默认排除 |
 
 ## 6. 工具回归
 
-- 静态冒烟：全部 53 个工具，`/api/tool/list` + `/api/tool/{id}` 检查字段、code、spec_md。
+- 静态冒烟：全部 54 个工具，`/api/tool/list` + `/api/tool/{id}` 检查字段、code、spec_md。
 - 执行回归：默认不跑；`--tools` / `--tool-profile fast` 触发，失败只进 `tools.md`，不改变主套件退出码。
 - 当前 fast：`calculate-circle-area`、`calc-square`、`test-greeting`、`helloword`（4/4 通过）。
 - 重工具（训练/下载/GPU/外网/模型权重）在清单中标 `excluded` 并写原因。
 
 ## 7. 生产代码锚点改动
 
-结构化清单：`tests/e2e/production-changes.json`（22 处）。
+结构化清单：`tests/e2e/production-changes.json`（25 处）。
 
 | 文件 | 锚点/改动 |
 |---|---|
@@ -187,8 +196,11 @@ expect_api_consumed(
 | `center-panel/DataPreviewView.tsx` | `data-preview/title/image/spec` |
 | `right-panel/DatasetFilesPanel.tsx` | `data-preview-files/file-row` |
 | `center-panel/TableView.tsx` | `data-table-preview` |
-| `center-panel/ToolDetailView.tsx` | `tool-detail`、name、md/code toggle |
-| `center-panel/AgentDetailView.tsx` | `agent-detail`、name、md/code toggle |
+| `center-panel/ToolDetailView.tsx` | `tool-detail`、name、md/code toggle、`tool-versions-toggle/panel/preview`、`tool-flowchart-toggle/panel`、`tool-fork-diff` |
+| `center-panel/AgentDetailView.tsx` | `agent-detail`、name、md/code toggle、`agent-versions-toggle/panel/preview`、`agent-flowchart-toggle/panel`、`agent-fork-diff`、`agent-service-badge`（远端已有） |
+| `center-panel/VersionHistoryView.tsx` | `{prefix}-version-pin-{seq}`；加载/错误态由 `loading`/`error` props 驱动 |
+| `center-panel/ForkDiffPanel.tsx` | `{testId}-rebuild-base`（工具/Agent 共用差异面板） |
+| `center-panel/SpecOutlineView.tsx` | `spec-refine-input/submit/result` |
 | `center-panel/RepositoryView.tsx` | `tool-repository`、count、search、card |
 | `center-panel/DatasetRepositoryView.tsx` | `dataset-repository` |
 | `center-panel/SettingsView.tsx` | `settings-view`（两种权限分支） |
@@ -197,7 +209,7 @@ expect_api_consumed(
 | `center-panel/TaskMonitorView.tsx` | `task-monitor-view`（外层无语义 div） |
 | `center-panel/FilePreviewView.tsx` | `file-preview` |
 
-约束：只新增 `data-testid`；唯一结构变化是 `TaskMonitorView` 多一层无语义包裹 div，不影响布局。未修改任何事件、请求、接口结构。
+约束：只新增 `data-testid`；结构变化仅两处无语义包裹 div（`TaskMonitorView`、工具详情的业务流程页签），不影响布局。未修改任何事件、请求、接口结构。
 
 ## 8. 故障注入自证
 
@@ -214,17 +226,21 @@ expect_api_consumed(
 页面可见文本摘要：E2E 数据集 正在读取文件列表…
 ```
 
-4. 恢复代码后全量通过（23/23）。
+4. 恢复代码后全量通过（当时基线 31/31；当前基线 41/41）。
 
 ## 9. 已知限制
 
-- `tsc -b` 仍有 21 个既有类型错误，`npm run build` 会失败；E2E 默认使用 Vite dev，不修这些错误。
+- `tsc -b` 仍有 19 个既有类型错误，`npm run build` 会失败；E2E 默认使用 Vite dev，不修这些错误（本轮新增锚点文件无新增错误）。
 - `pytest -q -m unit` 在本机为 218 通过 / 1 失败：`test_symlink_escape_rejected` 需要 Windows 符号链接特权（`WinError 1314`），属于环境限制，与 E2E 改造无关。
 - `test_chat_new_session_agent_start.py` 依赖真实 LLM/外网，默认排除；需真实环境时单独运行：
   `.\venv\Scripts\python.exe -m pytest tests/e2e/test_chat_new_session_agent_start.py -q --run-e2e -m e2e_live`。
 - `TaskMonitorView` 是占位组件（16 行），只验证占位渲染，不验证 DAG。
-- **数据预览请求失败时当前实现会静默显示空态**（`fetch(...).catch(() => setLoading(false))`），没有错误提示；这是产品侧可改进点，E2E 目前只验证成功路径，API 层可补 404 分支。
+- **数据预览请求失败时当前实现会静默显示空态**（`fetch(...).catch(() => setLoading(false))`），没有错误提示；这是产品侧可改进点，E2E 验证成功路径，API 层已覆盖 preview 404，UI 错误态仍待补。
+- **聊天历史附件缺少前端 key 兜底**：`MessageBubble` 使用 `att.id` 作为 key，但后端历史里只持久化 `fileId`，加载带附件的历史时会触发 React “Each child in a list should have a unique key” 警告。当前附件用例会在结束时清掉本次会话避免污染后续用例；产品侧建议改为 `att.id || att.fileId || ...`。
 - 工具执行回归只覆盖 4 个低依赖 fast 工具；重工具需要独立 venv/数据/外网，登记为 excluded。
+- **V5 Agent 派生线（2026-11-30 已修复并回归）**：旧实现把 `forked_from` 写进公共层 registry，私有层没有条目，导致 `fork-sync` 被公共层闸门判 403、徽章也不显示「我的副本」。修复后 `AgentRegistry.update` 只写私有层（系统身份的私有根即系统根），并对旧副本提供 `_heal_legacy_fork` 收敛；`test_17_fork_sync.py` 断言 `forked=true`、公共条目无 `forked_from`、空 files=400、不存在文件=skipped，并有新增单测覆盖。
+- **`/api/{tool|agent}/{id}/flowchart` 目前仅 API 覆盖**：前端 `FlowchartPanel.tsx` 与 `toolApi.flowchart` / `agentApi.flowchart` 无调用点（详情页展示的是 `BusinessFlowPanel`），因此按 `api` 模式登记，不做 DOM 对账。
+- 文档节点精化用例依赖编辑器链路（详情 → 编辑 → Step2 → 文档要点概览）；若后续编辑器信息架构调整，需同步更新 `test_18_spec_refine_sse.py` 的导航步骤（断言核心不变：必须渲染「改后」）。
 - 49 条路由显式排除，主要类别：Agent 生成/运行时控制、工具 LLM 生成/自动调试/装依赖、迁移包导入、模型注册、数据目录扫描/归属改写、全局 LLM 配置写、cron 真实触发、工具沙箱执行。每条原因见 `coverage-manifest.json`。
 - 未验证 UI 视觉回归、跨浏览器、移动端。
 
@@ -240,3 +256,18 @@ expect_api_consumed(
 | 运行日志/假 LLM 流水 | `.runtime/e2e/<run-id>/logs/` |
 
 成功运行自动删除 run-dir；失败或 `--keep` 保留现场。报告不写入密码、Token 或完整凭据。
+
+## 11. 2026-11-30 修复回归
+
+| 修复项 | 验证方式 | 结果 |
+|---|---|---|
+| V5 Agent 派生线（fork 血缘写进公共 registry → fork-sync 403） | `test_17_fork_diff_and_sync`：`fork-status.forked=true`、公共条目无 `forked_from`、fork-sync 空 files=400、不存在文件=skipped、`fork-base` 重建成功；新增 `AgentRegistry.update` 单测 | 通过 |
+| UX P1-2 版本列表加载态误报「暂无历史版本」 | `test_13` 用 CDP 注入 1.5s 网络延迟，断言首次加载显示「正在加载历史版本… / 加载中…」且不出现空态 | 通过 |
+| UX P1-3 版本面板无保留入口 | `test_13` 点击「保留」→「取消保留」并回读 `/versions` 断言 `pinned` 由 true 变 false | 通过 |
+| UX P1-4 强制覆盖无确认 / unknown 死路 | `test_17` 断言强制覆盖弹确认框、取消后本地内容不变、确认后同步；删除 fork-base 模拟旧副本，断言 unknown 展示「无法判断」、提供强制覆盖与「重建对比基准」，重建后 `base_available=true` | 通过 |
+
+补充：
+
+- 新增路由 `POST /api/{tool|agent}/{id}/fork-base` 已纳入台账（162 操作 / 113 应覆盖）。
+- 删除工具是「取消注册、不删盘」，同 id 复用会继承版本库；`test_13` 的 UI 用例改用独立工具 id，避免跨用例污染。
+- unknown 场景由测试临时删除 `SB-USER/<uid>/fork-base/tools/<id>` 模拟 V5 之前的旧副本，只影响临时 `SOTABAND_HOME`。

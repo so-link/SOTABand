@@ -5188,5 +5188,67 @@
     ],
     "usage_count": 0,
     "created_at": "2026-11-20T00:00:00Z"
+  },
+  {
+    "id": "milkshake-data-analysis",
+    "name": "奶昔数据分析",
+    "version": "0.1.0",
+    "type": "function",
+    "language": "python",
+    "status": "active",
+    "spec_path": "definitions/milkshake-data-analysis.md",
+    "impl_path": "implementations/milkshake-data-analysis/",
+    "input_schema": {},
+    "output_schema": {},
+    "param_meta": [
+      {
+        "name": "mode",
+        "type": "string",
+        "required": true,
+        "default": null,
+        "desc": "功能模式，可选 train（训练）或 predict（预测）",
+        "hints": [
+          "train",
+          "predict"
+        ]
+      },
+      {
+        "name": "csv_file",
+        "type": "string",
+        "required": true,
+        "default": null,
+        "desc": "CSV 数据文件的路径",
+        "hints": [
+          "CSV文件",
+          "数据文件",
+          "文件路径",
+          "数据集",
+          "csv路径"
+        ]
+      },
+      {
+        "name": "model_type",
+        "type": "string",
+        "required": true,
+        "default": null,
+        "desc": "回归模型类型，可选 random_forest、xgboost、gradient_boosting、svr、linear_regression、ridge",
+        "hints": [
+          "模型",
+          "算法",
+          "选择模型",
+          "random_forest",
+          "xgboost",
+          "模型类型"
+        ]
+      }
+    ],
+    "tags": [
+      "机器学习",
+      "奶昔配方",
+      "品质预测",
+      "数据分析"
+    ],
+    "usage_count": 0,
+    "created_at": "2026-07-03T09:10:28Z"
   }
 ]

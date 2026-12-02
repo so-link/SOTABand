@@ -340,3 +340,55 @@ class DataRegistry(BaseRegistry):
             forked.update(updates)
             data.append(forked)
             self._write(data)
+
+
+# ── 数据集引用凭证（前端拖拽/附件共用） ──
+# 浏览器只持有凭证、不持有磁盘路径：
+#   dataset:<id>          数据集目录（目录节点拖入对话）
+#   dataset:<id>/<rel>    数据集内文件（子文件拖入对话），rel 可含多级子目录
+# id 是目录名（不含 "/"），故按第一个 "/" 切分即无歧义。
+DATASET_REF_PREFIX = "dataset:"
+
+
+def parse_dataset_ref(value: str) -> tuple[str, str] | None:
+    """`dataset:<id>[/<rel>]` → (dataset_id, rel)；非该形态返回 None（目录时 rel 为空串）。"""
+    if not isinstance(value, str) or not value.startswith(DATASET_REF_PREFIX):
+        return None
+    ds_id, _, rel = value[len(DATASET_REF_PREFIX):].partition("/")
+    return (ds_id, rel) if ds_id else None
+
+
+def resolve_dataset_ref(value: str) -> Path | None:
+    """数据集引用凭证 → 磁盘绝对路径；解析不到或越界返回 None。
+
+    目录凭证返回数据集目录，文件凭证返回目录内文件。越界校验与
+    `/api/data/{id}/raw` 同口径：拼接结果必须仍落在数据集目录内。
+    只认精确的 dataset id（私有优先、系统兜底），绝不按名称模糊匹配。
+    """
+    parsed = parse_dataset_ref(value)
+    if parsed is None:
+        return None
+    ds_id, rel = parsed
+    reg = DataRegistry()
+    entry = next(
+        (e for e in reg._read()
+         if str(e.get("id")) == ds_id and e.get("status") == "active"),
+        None,
+    )
+    if entry is None:
+        return None
+    # 与 /api/data/{id}/raw 同口径：不可见的数据集一律当不存在。否则知道 id
+    # 的人可以借拖拽凭证让助手读走他人私有数据（聊天附件会进 prompt）。
+    if not reg.is_visible(entry, get_current_user_id()):
+        return None
+    root = reg.resolve_data_path(entry.get("data_path", ""))
+    if not root.is_dir():
+        return None
+    if not rel:
+        return root
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        return None
+    return target if target.is_file() else None
