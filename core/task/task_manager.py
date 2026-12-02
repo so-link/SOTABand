@@ -216,13 +216,34 @@ class TaskManager:
         return cancelled
 
     def _with_live_progress(self, task: dict[str, Any]) -> dict[str, Any]:
+        """把磁盘上的实时状态合并进任务对象：日志尾部 + progress.json 里的进度。
+
+        两个调用方：``get``（详情，前端任务卡每 1.5s 轮询）与 ``list_all``
+        （列表，每个任务都会带一份日志尾部）。所以日志上限必须按"响应体积"
+        而不是"文件体积"来定，详见下方常量处的说明。
+        """
         log_path = Path(task.get("log_path", ""))
         if not log_path.exists():
             return task
         try:
-            # 日志要给用户看完整前后文（不是截断的尾巴）。
-            # 上限 1MB 防止超大日志把 API 响应撑爆；正常训练日志远小于此。
-            raw = log_path.read_bytes()[-1024 * 1024:]
+            # 日志只回最近 64KB（字节，不是字符）：
+            #   - 64KB ≈ 6.5 万英文字符 / 2.1 万中文字符 / 600~800 行，
+            #     约等于 20 次以上完整 Python traceback，或几百轮训练摘要；
+            #   - 旧实现是 read_text()[-8000:] 再取 tail[-3000:]，
+            #     即"读 8000 字符、只回 3000 字符"，一次长 traceback 就会被切头；
+            #   - 之后一度放大到 1MB（约旧返回值的 340 倍），属于过度修正。
+            #
+            # ⚠️ 改这个上限前先看三个消费方：
+            #   1) GET /api/task-jobs/list 会给每个任务都带一份 log_tail，
+            #      limit 默认 100、最大 500，最坏响应 = N × 上限；
+            #   2) 任务卡运行期间每 1.5s 轮询 /api/task-jobs/{id}，
+            #      日志面板收起时也照传，1MB 时约 40MB/分钟/任务；
+            #   3) read_bytes() 是先读整个文件再切片，日志越大内存峰值越高；
+            #      要彻底解决得改成 seek 尾部读取，属于行为变更，需单独评估。
+            #
+            # 另：get/list 目前原样返回 command / cwd / log_path，未做字段剥离
+            # （已确认暂不处理，勿在无讨论的情况下顺手改）。
+            raw = log_path.read_bytes()[-64 * 1024:]
             tail = raw.decode("utf-8", errors="replace")
             # ultralytics 的日志带 ANSI 颜色码（colorstr 不认 NO_COLOR），
             # 写进文件后前端会显示成 [34m[1m 这类乱码，展示前统一剥掉。
