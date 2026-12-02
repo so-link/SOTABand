@@ -292,19 +292,26 @@ def _try_register(value: str, kind: str) -> dict | None:
 
 _FILE_ID_RE = re.compile(r"^f_[0-9a-f]{12}$")
 
+# 数据集 id 语义的参数名（与交互 Agent 的路径参数判定保持同一口径）：
+# 这些参数要逻辑 id，dataset:<id> 只剥前缀，绝不换成磁盘路径。
+_DATASET_ID_PARAMS = frozenset({"dataset_id", "dataset", "data_id", "dir_id"})
+
 
 def looks_like_file_id(value: str) -> bool:
     return bool(_FILE_ID_RE.fullmatch(value or ""))
 
 
 def resolve_params(params: dict) -> dict:
-    """把参数值里的 file_id / 文件名换成工具可用的绝对路径（就地修改并返回）。
+    """把参数值里的 file_id / 数据集凭证 / 文件名换成工具可用的绝对路径（就地修改并返回）。
 
-    前端界面只持有 file_id；但工具参数的语义就是路径（AI 生成的工具按
+    前端界面只持有凭证；但工具参数的语义就是路径（AI 生成的工具按
     路径写死逻辑）。平台在调用前做这一层替换：
 
     - 整串恰好是 file_id 形态（f_+12hex，高熵随机，业务字符串不可能撞上）
       且能在**当前用户**库中解析成功的值 → 替换为真实路径；
+    - 整串是数据集引用凭证（dataset:<id>[/<rel>]，前端拖拽/附件使用）→
+      数据集目录或目录内文件路径；但 dataset_id 这类参数要的是逻辑 id，
+      只剥前缀、不换路径（换成目录会让工具按 id 查库失败）；
     - 对话里附加文件时只显示名字，参数里可能写的是**文件名**（含扩展名）——
       唯一匹配时同样解析；解析不到就原样传递（工具拿到无效值与拿到无效
       路径的失败面相同，不额外造错）。
@@ -320,6 +327,26 @@ def resolve_params(params: dict) -> dict:
                 continue
             except FileNotFoundError:
                 pass
+        # 数据集凭证：先判前缀再碰注册表，普通参数零开销
+        if val.startswith("dataset:"):
+            from core.resource.registry.data_registry import (
+                parse_dataset_ref,
+                resolve_dataset_ref,
+            )
+            ref = parse_dataset_ref(val)
+            if ref is not None:
+                ds_id, rel = ref
+                if key.lower() in _DATASET_ID_PARAMS:
+                    # 只是平台前缀，不是用户猜的名字：剥掉即可。带文件相对
+                    # 路径的凭证不映射到父数据集（避免静默把"某个文件"
+                    # 升级成"整个数据集"）。
+                    if not rel:
+                        params[key] = ds_id
+                    continue
+                resolved_ref = resolve_dataset_ref(val)
+                if resolved_ref is not None:
+                    params[key] = str(resolved_ref)
+                    continue
         resolved = _resolve_by_name(val)
         if resolved is not None:
             params[key] = str(resolved)

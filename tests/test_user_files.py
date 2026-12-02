@@ -198,6 +198,68 @@ def test_resolve_params_name_ambiguous_not_resolved():
     assert params["input"] == "dup.txt"
 
 
+# ── 数据集引用凭证（dataset:<id>[/<rel>]） ──
+
+def _fake_dataset(monkeypatch, tmp_path, ds_id="ds_001"):
+    """把 DataRegistry._read 换成指向临时目录的单个数据集。"""
+    from core.resource.registry.data_registry import DataRegistry
+
+    ds_dir = tmp_path / "ds"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(
+        DataRegistry, "_read",
+        lambda self: [{"id": ds_id, "status": "active", "data_path": str(ds_dir)}],
+    )
+    return ds_dir
+
+
+def test_resolve_params_dataset_file_token(tmp_path, monkeypatch):
+    """数据集内文件的引用凭证要解析成磁盘路径（前端拖拽数据集子文件）。"""
+    ds_dir = _fake_dataset(monkeypatch, tmp_path)
+    nested = ds_dir / "nested"
+    nested.mkdir()
+    f = nested / "experiment_data.csv"
+    f.write_text("a,b\n1,2\n", encoding="utf-8")
+
+    params = {
+        "path": "dataset:ds_001/nested/experiment_data.csv",
+        "dataset_id": "dataset:ds_001",
+    }
+    user_files.resolve_params(params)
+    assert params["path"] == str(f.resolve())
+    # dataset_id 是逻辑 id：只剥平台前缀，绝不换成目录路径
+    assert params["dataset_id"] == "ds_001"
+
+
+def test_resolve_params_dataset_ref_unresolved(monkeypatch):
+    """解析不到的数据集凭证原样传递（与未登记 file_id 同口径）。"""
+    from core.resource.registry.data_registry import DataRegistry
+
+    monkeypatch.setattr(DataRegistry, "_read", lambda self: [])
+    params = {"path": "dataset:missing/x.csv", "dataset_id": "dataset:missing/x.csv"}
+    user_files.resolve_params(params)
+    assert params["path"] == "dataset:missing/x.csv"
+    # 带相对路径的文件凭证不映射到父数据集（不静默扩大数据范围）
+    assert params["dataset_id"] == "dataset:missing/x.csv"
+
+
+def test_resolve_dataset_ref_rejects_foreign_dataset(tmp_path, monkeypatch):
+    """他人私有的数据集凭证解析为 None（与 /api/data/{id}/raw 同口径）。"""
+    from core.resource.registry.data_registry import DataRegistry, resolve_dataset_ref
+
+    ds_dir = tmp_path / "ds"
+    ds_dir.mkdir()
+    (ds_dir / "secret.csv").write_text("x\n1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        DataRegistry, "_read",
+        lambda self: [{
+            "id": "ds_other", "status": "active", "data_path": str(ds_dir),
+            "owner": "1001", "visibility": "private",
+        }],
+    )
+    assert resolve_dataset_ref("dataset:ds_other/secret.csv") is None
+
+
 # ── /api/file 接口冒烟（只挂 file 路由，身份走 SOTABAND_USER_ID） ──
 
 @pytest.fixture
@@ -287,6 +349,82 @@ def test_build_user_message_includes_file_content():
     assert "# 标题" in msg and "正文内容" in msg
     assert rec["file_id"] in msg
     assert image_urls == []
+
+
+def test_build_user_message_reads_dataset_file(tmp_path, monkeypatch):
+    """数据集内文件附件：内容预览与元数据都按磁盘读取（拖拽 CSV 的场景）。"""
+    ds_dir = _fake_dataset(monkeypatch, tmp_path)
+    f = ds_dir / "experiment_data.csv"
+    f.write_text("id,value\n1,42\n", encoding="utf-8")
+    agent_mod = pytest.importorskip(
+        "resources.agents.implementations.interactive_agent.agent")
+    agent = object.__new__(agent_mod.InteractiveAgent)
+    msg, image_urls = agent._build_user_message(
+        "用这个文件训练",
+        [{"fileName": "experiment_data.csv",
+          "fileId": "dataset:ds_001/experiment_data.csv",
+          "format": "csv", "fileSize": 0}],
+    )
+    assert "id,value" in msg
+    assert "dataset:ds_001/experiment_data.csv" in msg
+    assert "0B" not in msg  # 大小来自磁盘而非前端传的 0
+    assert image_urls == []
+
+
+def test_resolve_path_answer_dataset_token(tmp_path, monkeypatch):
+    """追问路径时，数据集凭证（含整句里的 token）要解析成真实文件路径。"""
+    ds_dir = _fake_dataset(monkeypatch, tmp_path)
+    f = ds_dir / "experiment_data.csv"
+    f.write_text("a\n1\n", encoding="utf-8")
+    agent_mod = pytest.importorskip(
+        "resources.agents.implementations.interactive_agent.agent")
+    cls = agent_mod.InteractiveAgent
+    assert cls._resolve_path_answer("dataset:ds_001/experiment_data.csv") == str(f.resolve())
+    assert cls._resolve_path_answer(
+        "就用 dataset:ds_001/experiment_data.csv 这个文件") == str(f.resolve())
+
+
+def test_resolve_dataset_paths_uses_attachment_credential(tmp_path, monkeypatch):
+    """附件凭证要能直接填路径类参数（现行前端只发 fileId，不发 id/filePath）。"""
+    ds_dir = _fake_dataset(monkeypatch, tmp_path)
+    f = ds_dir / "experiment_data.csv"
+    f.write_text("a\n1\n", encoding="utf-8")
+    agent_mod = pytest.importorskip(
+        "resources.agents.implementations.interactive_agent.agent")
+    agent = object.__new__(agent_mod.InteractiveAgent)
+
+    ds_paths = agent._resolve_dataset_paths([{
+        "fileName": "experiment_data.csv",
+        "fileId": "dataset:ds_001/experiment_data.csv",
+        "filePath": "", "fileSize": 0, "format": "csv",
+    }])
+    assert ds_paths == [str(f.resolve())]
+
+    # 平台文件（f_ id）同样走附件→路径参数，不再依赖前端已废弃的 filePath
+    p = _make_file("upload.csv", "a\n1\n".encode())
+    rec = user_files.register(p)
+    up_paths = agent._resolve_dataset_paths([{"fileId": rec["file_id"], "fileName": "upload.csv"}])
+    assert up_paths == [str(p.resolve())]
+
+
+def test_get_path_params_uses_merged_registry(monkeypatch):
+    """路径参数识别要走 ToolRegistry 合并视图（私有用户工具曾永远命中不到）。"""
+    from core.resource.registry.tool_registry import ToolRegistry
+
+    monkeypatch.setattr(ToolRegistry, "_read", lambda self: [{
+        "id": "private-tool",
+        "param_meta": [
+            {"name": "path", "type": "string", "desc": "CSV 数据文件路径"},
+            {"name": "dataset_id", "type": "string", "desc": "数据集 CSV 目录"},
+            {"name": "r", "type": "float", "desc": "测试集占比"},
+        ],
+    }])
+    agent_mod = pytest.importorskip(
+        "resources.agents.implementations.interactive_agent.agent")
+    agent = object.__new__(agent_mod.InteractiveAgent)
+    # dataset_id 是逻辑标识，不能被附件路径覆盖
+    assert agent._get_path_params("private-tool") == ["path"]
+    assert agent._get_path_params("missing-tool") == []
 
 
 def test_build_user_message_binary_only_metadata():
