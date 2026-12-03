@@ -66,7 +66,10 @@ export function InlineCard({ card, messageId }: InlineCardProps) {
     case 'task-progress':
       return <TaskProgressCard title={title} summary={summary} data={data} />
     default:
-      return null
+      // 未知类型退化成通用结果卡：工具自报的 card_type 不在上面这组闭集里时，
+      // 直接 return null 会让整张结果卡在对话里消失，用户连「执行完成」都看不到。
+      // 通用卡能渲染 message + 原始数据 + image/table/file，信息不丢。
+      return <ResultSummaryCard title={title} summary={summary} data={data} />
   }
 }
 

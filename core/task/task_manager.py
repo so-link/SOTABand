@@ -179,7 +179,10 @@ class TaskManager:
     def list_all(self, limit: int = 100, *, owner: str | None = None) -> list[dict[str, Any]]:
         """列出任务；``owner`` 非空时只返回该 owner 的任务。"""
         tasks = [item for item in self._read() if _owned_by(item, owner)]
-        return [self._with_live_progress(task) for task in tasks[-limit:]][::-1]
+        # 列表只给状态，不带日志正文：一次最多 500 条，每条带几十 KB 日志会让
+        # 响应体成倍膨胀。日志由详情接口按需返回。
+        return [self._with_live_progress(task, include_log=False)
+                for task in tasks[-limit:]][::-1]
 
     def cancel(self, task_id: str, *, owner: str | None = None) -> dict[str, Any] | None:
         """取消任务；``owner`` 非空时只能取消自己的任务（他人 → None/404）。"""
@@ -215,14 +218,37 @@ class TaskManager:
             handler.on_cancel(cancelled, task_id)
         return cancelled
 
-    def _with_live_progress(self, task: dict[str, Any]) -> dict[str, Any]:
+    def _with_live_progress(self, task: dict[str, Any], *,
+                            include_log: bool = True) -> dict[str, Any]:
+        """把磁盘上的实时状态合并进任务对象：日志尾部 + progress.json 里的进度。
+
+        两个调用方：``get``（详情，前端任务卡每 1.5s 轮询）与 ``list_all``
+        （列表）。列表由 ``include_log=False`` 直接不带日志正文；详情保留，
+        但上限按"响应体积"而不是"文件体积"来定，详见下方常量处的说明。
+        """
         log_path = Path(task.get("log_path", ""))
         if not log_path.exists():
             return task
         try:
-            # 日志要给用户看完整前后文（不是截断的尾巴）。
-            # 上限 1MB 防止超大日志把 API 响应撑爆；正常训练日志远小于此。
-            raw = log_path.read_bytes()[-1024 * 1024:]
+            # 日志只回最近 64KB（字节，不是字符）：
+            #   - 64KB ≈ 6.5 万英文字符 / 2.1 万中文字符 / 600~800 行，
+            #     约等于 20 次以上完整 Python traceback，或几百轮训练摘要；
+            #   - 旧实现是 read_text()[-8000:] 再取 tail[-3000:]，即"读 8000
+            #     字符、只回 3000 字符"，一次长 traceback 就会被切头；
+            #   - 之后一度放大到 1MB（约旧返回值的 340 倍），属于过度修正。
+            #
+            # ⚠️ 改这个上限前先看三个消费方：
+            #   1) GET /api/task-jobs/list 曾经给每个任务都带一份 log_tail，
+            #      limit 默认 100、最大 500，最坏响应 = N × 上限；本版已改为
+            #      列表不带日志，只剩详情一条路径；
+            #   2) 任务卡运行期间每 1.5s 轮询 /api/task-jobs/{id}，日志面板
+            #      收起时也照传，1MB 时约 40MB/分钟/任务；
+            #   3) read_bytes() 是先读整个文件再切片，日志越大内存峰值越高；
+            #      要彻底解决得改成 seek 尾部读取，属于行为变更，需单独评估。
+            #
+            # 另：get/list 目前原样返回 command / cwd / log_path，未做字段剥离
+            # （已确认暂不处理，勿在无讨论的情况下顺手改）。
+            raw = log_path.read_bytes()[-64 * 1024:]
             tail = raw.decode("utf-8", errors="replace")
             # ultralytics 的日志带 ANSI 颜色码（colorstr 不认 NO_COLOR），
             # 写进文件后前端会显示成 [34m[1m 这类乱码，展示前统一剥掉。
@@ -230,7 +256,8 @@ class TaskManager:
         except OSError:
             return task
         task = dict(task)
-        task["log_tail"] = tail
+        if include_log:
+            task["log_tail"] = tail
 
         if task.get("status") == "running":
             # 首选：CLI 写的独立 progress.json（不受日志刷屏影响，指标/batch 都在这）。
@@ -283,9 +310,11 @@ class TaskManager:
             # 兼容旧日志（无 progress.json 的老任务）：读最后一条 epoch=N，单调递增
             epoch_matches = re.findall(r"epoch=(\d+)", tail)
             epochs = int(task.get("metadata", {}).get("epochs") or 0)
-            # 老日志兜底只对声明了 epoch 单位的任务生效，别的任务日志里
-            # 出现 epoch= 不该被当进度
-            if (str(meta.get("progress_unit") or "") == "epoch"
+            # 老日志兜底只对 epoch 单位的任务生效，别的任务日志里
+            # 出现 epoch= 不该被当进度。未声明 progress_unit 的是任务化之前
+            # 提交的存量任务（只写 metadata.epochs），必须沿用旧行为，
+            # 否则它们的进度条会永久冻结在 1%。
+            if (str(meta.get("progress_unit") or "") in ("", "epoch")
                     and epoch_matches and epochs > 0):
                 epoch = int(epoch_matches[-1])
                 task["progress"] = min(99, max(int(task.get("progress") or 0), int(epoch * 100 / epochs)))
