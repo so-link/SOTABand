@@ -205,6 +205,9 @@ export function RepositoryView() {
           </span>
         </div>
         <div className="flex items-center gap-2">
+          <Button size="sm" variant="outline" onClick={() => setActiveView('online-market')}>
+            <Globe className="h-3.5 w-3.5" />在线工具库
+          </Button>
           <Button size="sm" variant="outline" className="h-7 px-2 text-[13px]"
             disabled={importing}
             onClick={() => {

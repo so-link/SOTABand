@@ -37,6 +37,7 @@ from app.api.routes.task_routes import router as task_router
 from app.api.routes.task_job_routes import router as task_job_router
 from app.api.routes.cron_routes import router as cron_router
 from app.api.routes.migrate_routes import router as migrate_router
+from app.api.routes.market_routes import router as market_router
 from core.auth import (
     SUPERUSER_UID,
     superuser,
@@ -337,6 +338,7 @@ app.include_router(task_router, prefix="/api/task", tags=["task"])
 app.include_router(task_job_router, prefix="/api/task-jobs", tags=["task-jobs"])
 app.include_router(cron_router, prefix="/api/cron", tags=["cron"])
 app.include_router(migrate_router, prefix="/api/migrate", tags=["migrate"])
+app.include_router(market_router, prefix="/api/market", tags=["market"])
 
 
 @app.get("/")
