@@ -207,3 +207,37 @@ def test_dataset_hint_format(agent_cls):
     ])
     assert "多个" in hint2 and "id" in hint2
     assert "ds_001" in hint2 and "ds_002" in hint2
+
+
+# ── Agent._absolute_dataset_dir()（数据集参数的路径形态） ────────────
+
+def test_absolute_dataset_dir_accepts(tmp_path):
+    """绝对路径目录原样采纳：工具规格写明支持「名称 / id / 绝对路径」。"""
+    from resources.agents.implementations.interactive_agent.agent import InteractiveAgent
+    assert InteractiveAgent._absolute_dataset_dir(str(tmp_path)) == str(tmp_path)
+
+
+def test_absolute_dataset_dir_rejects_non_dir_inputs():
+    """名称、相对路径、空值都不算路径形态，交回注册表精确匹配。"""
+    from resources.agents.implementations.interactive_agent.agent import InteractiveAgent
+    for value in ("rawgouqi", "ds_001", "./data", "", None):
+        assert InteractiveAgent._absolute_dataset_dir(value) is None, value
+
+
+def test_path_param_detection_excludes_logical_ids():
+    """provider / model / dataset 是逻辑标识，不能按文件路径处理。
+
+    回归：provider 的说明里写了"支持图像理解"，命中「图像」关键词，用户
+    回 "deepseek" 时被要求去找一个叫 deepseek 的文件或数据集。
+    """
+    from resources.agents.implementations.interactive_agent.agent import InteractiveAgent
+
+    assert InteractiveAgent._is_path_param(
+        {"name": "provider", "type": "string", "desc": "支持图像理解的视觉模型服务商"}) is False
+    assert InteractiveAgent._is_path_param(
+        {"name": "model", "type": "string", "desc": "权重文件路径"}) is False
+    assert InteractiveAgent._is_path_param(
+        {"name": "dataset", "type": "string", "desc": "数据集目录"}) is False
+    # 真正的路径参数仍要识别出来
+    assert InteractiveAgent._is_path_param(
+        {"name": "input_file", "type": "string", "desc": "输入文件"}) is True
