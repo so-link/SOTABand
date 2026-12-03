@@ -266,115 +266,13 @@ def _resolve_path(path: str) -> str:
 
 # === 头部结束，以下由 LLM 生成 ===
 
+from resources.tools._yolo.datasets import (
+    resolve_dataset as _resolve_dataset,
+    ensure_work_copy as _ensure_work_copy,
+)
+
 # ── 工作副本（源数据集只读，推理写在 <源id>--work）──
 _WORK_SUFFIX = "--work"
-
-
-def _read_names(src: Path) -> dict:
-    """从数据集 yaml 读 names，兼容 list/dict。"""
-    import yaml
-    for yf in [src / "data.yaml", src / "dataset.yaml"] + sorted(src.glob("*.yaml")) + sorted(src.glob("*.yml")):
-        if not yf.is_file():
-            continue
-        try:
-            cfg = yaml.safe_load(yf.read_text(encoding="utf-8")) or {}
-        except Exception:
-            continue
-        names = cfg.get("names")
-        if isinstance(names, dict):
-            return {int(k): str(v) for k, v in names.items()}
-        if isinstance(names, list):
-            return {i: str(v) for i, v in enumerate(names)}
-    return {}
-
-
-def _place(src: Path, dst: Path) -> None:
-    """优先硬链接（省空间），失败回退复制。"""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.link(src, dst)
-    except OSError:
-        import shutil
-        shutil.copy2(src, dst)
-
-
-def _ensure_work_copy(dataset_id: str) -> tuple[str, Path]:
-    """把源数据集做成工作副本 <源id>--work，源只读。
-
-    幂等：已有 meta/work.json 或已注册的 work 数据集直接复用。
-    """
-    raw = str(dataset_id or "").strip()
-    if not raw:
-        raise RuntimeError("缺少 dataset_id")
-    if raw.endswith(_WORK_SUFFIX):
-        # 已经是工作副本，直接返回
-        d = _dataset_dir(raw)
-        if d and Path(d).is_dir():
-            return raw, Path(d)
-        raise RuntimeError(f"工作副本不存在: {raw}")
-
-    resp = _call_api("api-data-get", name=raw) or {}
-    entry = resp.get("dataset") or {}
-    src_id = str(entry.get("id") or raw)
-    src_dir = str(entry.get("data_path") or "") or _dataset_dir(raw)
-    src = Path(src_dir)
-    if not src.is_dir():
-        raise RuntimeError(f"源数据集目录不存在: {src}")
-
-    work_id = src_id + _WORK_SUFFIX
-    work_resp = _call_api("api-data-get", name=work_id) or {}
-    work_entry = work_resp.get("dataset") or {}
-    work_path = Path(work_entry["data_path"]) if work_entry.get("data_path") else None
-    if work_path and (work_path / "meta" / "work.json").is_file():
-        # 幂等短路，但空副本（历史遗留/中断）要重新填充
-        if any((work_path / "images").glob("*")) if (work_path / "images").is_dir() else False:
-            return work_id, work_path
-
-    work = _out_dir("datasets", work_id)
-    (work / "images").mkdir(parents=True, exist_ok=True)
-    (work / "labels").mkdir(parents=True, exist_ok=True)
-    (work / "meta").mkdir(parents=True, exist_ok=True)
-
-    imgs = _iter_images(src)
-    if not imgs:
-        raise RuntimeError(f"源数据集无图片: {src}")
-    used = set()
-    for img in imgs:
-        name = img.name
-        n = 1
-        while name in used:
-            n += 1
-            name = f"{img.stem}__{n}{img.suffix}"
-        used.add(name)
-        _place(img, work / "images" / name)
-        lbl = _label_for(img, src)
-        if lbl:
-            _place(Path(lbl), work / "labels" / f"{Path(name).stem}.txt")
-
-    names = _read_names(src)
-    if names:
-        import yaml
-        cfg = {"path": str(work.resolve()), "nc": len(names),
-               "names": {int(k): str(v) for k, v in sorted(names.items())}}
-        (work / "data.yaml").write_text(
-            yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
-
-    import json as _json
-    (work / "meta" / "work.json").write_text(_json.dumps({
-        "source_id": src_id, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "image_count": len(imgs)}, ensure_ascii=False), encoding="utf-8")
-
-    if not work_entry:
-        try:
-            _call_api("api-data-register", id=work_id, name=f"{work_id}（推理工作副本）",
-                      raw_md=f"由 {src_id} 创建的工作副本；原始数据集只读。",
-                      data_path=str(work), file_count=len(imgs),
-                      total_size=sum(p.stat().st_size for p in work.rglob("*") if p.is_file()),
-                      formats=["jpg", "txt"])
-        except Exception:
-            pass
-    return work_id, work
-
 
 
 import base64 as _b64
@@ -420,23 +318,6 @@ def _iter_images(root: Path) -> list:
             continue
         found.append(p)
     return found
-
-
-def _label_for(img: Path, root: Path):
-    """四个候选位置找标签，且必须仍在数据集目录内（不认兄弟目录的同名标签）。"""
-    stem = img.stem
-    for c in (img.with_suffix(".txt"),
-              img.parent / "labels" / f"{stem}.txt",
-              img.parent.parent / "labels" / f"{stem}.txt",
-              root / "labels" / f"{stem}.txt",
-              root / f"{stem}.txt"):
-        try:
-            c.resolve().relative_to(root.resolve())
-        except (ValueError, OSError):
-            continue
-        if c.is_file():
-            return c
-    return None
 
 
 def _model_path(model_name: str) -> str:
@@ -500,7 +381,10 @@ def _submit_infer(kwargs) -> dict:
     try:
         weights = _model_path(model_name)
         # 工作副本：源只读，所有写入都落在 <源id>--work
-        work_id, work = _ensure_work_copy(dataset_id)
+        entry, src = _resolve_dataset(dataset_id)
+        work_entry, work = _ensure_work_copy(
+            entry, src, require_images=True, strict_register=False, only_if_names=True)
+        work_id = str(work_entry.get("id") or "")
         imgs = _iter_images(work)
         if not imgs:
             raise RuntimeError(f"工作副本无图片: {work}")
@@ -533,6 +417,10 @@ def _submit_infer(kwargs) -> dict:
         "metadata": {"source_dataset_id": dataset_id, "work_dataset_id": work_id,
                      "progress_label": "推理中", "progress_unit": "张",
                      "output_dataset": out_name or work_id,
+                     # CLI 把进度写在 --out（目录）内，而 TaskManager 是从
+                     # --out 的 parent 推断 progress.json。显式声明真实路径，
+                     # 不再依赖推断。
+                     "progress_path": str(work / "progress.json"),
                      "out_dir": str(work), "result_path": str(result_path),
                      "preview_dir": str(preview_dir), "model_name": model_name,
                      "conf": conf, "iou": iou, "imgsz": imgsz,

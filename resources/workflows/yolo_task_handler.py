@@ -74,6 +74,23 @@ class YoloTrainingTaskHandler:
             "train_curve_path": plots.get("results", ""),
             "yolo_plots": plots,
         }
+        # 完成态产物区走通用协议：前端只读 metadata.result_metrics /
+        # metadata.result_panels，不认 yolo_metrics / *_path 这些业务字段，
+        # 只写业务字段时「完成后渲染产物图」这条对训练不成立。
+        artifacts["result_title"] = "训练产物"
+        artifacts["result_metrics"] = {
+            str(k): v for k, v in (metrics or {}).items()
+            if isinstance(v, (int, float, str, bool))
+        }
+        artifacts["result_panels"] = [
+            {"label": label, "image_path": path}
+            for label, path in (
+                ("PR 曲线", plots.get("pr_curve", "")),
+                ("混淆矩阵", plots.get("confusion_matrix", "")),
+                ("训练曲线", plots.get("results", "")),
+            )
+            if path
+        ]
         # 注入 file_id（训练图在 USER_HOME 下）；失败不影响任务完成，仅图不显示。
         try:
             from core.user_files import register_result_paths
@@ -106,14 +123,22 @@ class YoloInferenceTaskHandler:
             except Exception:
                 data = {}
 
-        ds_id = ""
-        if out_dir and Path(out_dir).is_dir() and int(data.get("ok", 0) or 0) > 0:
+        # 推理在 <源>--work 上原地改写：工作副本条目已经指向这个目录，
+        # 再登记一条会与工作副本同名（name 回退成目录名 = 工作副本 id），
+        # api-data-get 又按 name 优先匹配 → 查工作副本会先命中推理条目，
+        # 两次推理后直接 ambiguous，下游清洗/划分/训练全部拒绝执行。
+        # 因此默认复用工作副本条目，只有用户显式给了新名字才新建一条。
+        work_id = str(metadata.get("work_dataset_id") or "")
+        out_name = str(metadata.get("output_dataset") or "")
+        ds_id = work_id
+        if (out_name and out_name != work_id
+                and out_dir and Path(out_dir).is_dir() and int(data.get("ok", 0) or 0) > 0):
             try:
                 from core.api import get_api
                 total_size = sum(f.stat().st_size for f in Path(out_dir).rglob("*") if f.is_file())
                 reg = get_api("api-data-register").call(
                     id=f"yolo_infer_{task_id}",
-                    name=str(metadata.get("output_dataset") or Path(out_dir).name),
+                    name=out_name,
                     raw_md=(f"YOLO11 推理产出；成功 {data.get('ok', 0)} 张，"
                             f"未检出 {data.get('empty', 0)} 张，失败 {data.get('fail', 0)} 张，"
                             f"共 {data.get('boxes', 0)} 个框；"
@@ -123,7 +148,7 @@ class YoloInferenceTaskHandler:
                     total_size=total_size,
                     formats=["jpg", "txt", "yaml"],
                 ) or {}
-                ds_id = str(reg.get("dataset_id", "") or "")
+                ds_id = str(reg.get("dataset_id", "") or "") or ds_id
             except Exception:
                 pass
 
@@ -135,11 +160,17 @@ class YoloInferenceTaskHandler:
             "yolo_infer_boxes": data.get("boxes", 0),
             "yolo_infer_elapsed_sec": data.get("elapsed_sec", 0),
             "yolo_infer_dataset_id": ds_id,
-            "yolo_infer_dataset_name": str(metadata.get("output_dataset", "") or ""),
+            "yolo_infer_dataset_name": out_name or work_id,
             "yolo_infer_dir": out_dir,
             # 首张带框图走标准 *_path → *_id 注入，卡片直接渲染
             "infer_preview_path": data.get("preview", ""),
         }
+        # 完成态产物区走通用协议（同训练：只写 *_path 时前端产物区为空）
+        artifacts["result_title"] = "推理预览"
+        preview = str(data.get("preview", "") or "")
+        artifacts["result_panels"] = (
+            [{"label": "带框预览", "image_path": preview}] if preview else []
+        )
         try:
             from core.user_files import register_result_paths
             register_result_paths(artifacts, kind="tool")
