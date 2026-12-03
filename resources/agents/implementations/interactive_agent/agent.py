@@ -2151,6 +2151,10 @@ class InteractiveAgent(BaseAgent):
         # 再对着真实注册表校验。曾把整句「数据集就用 etf-90d-ohlcv」写进
         # dataset_id，工具随后报「数据集不存在」。
         if (name or "").lower() in ("dataset_id", "dataset", "data_id", "dir_id"):
+            # 绝对路径目录原样采纳（工具规格写明支持），工具侧再校验归属
+            abs_dir = self._absolute_dataset_dir(val)
+            if abs_dir:
+                return {name: abs_dir}
             cand, status, candidates = self._pick_dataset_id(val)
             if cand:
                 return {name: cand}
@@ -2174,6 +2178,24 @@ class InteractiveAgent(BaseAgent):
                         return dp
         except Exception:
             pass
+        return None
+
+    @staticmethod
+    def _absolute_dataset_dir(value: object) -> str | None:
+        """绝对路径形式的数据集目录原样返回；不像目录就返回 None。
+
+        视觉类工具的规格写的是「数据集名称 / id / 绝对路径」，工具侧
+        ``_resolve_dataset`` 也支持（会再校验该路径确实注册在当前用户名下）。
+        Agent 这里只做形态判别，免得把绝对路径丢进 ``_pick_dataset_id``
+        那套 id/name 精确匹配里被直接判成「未命中」。
+        """
+        from pathlib import Path
+        try:
+            p = Path(str(value or "").strip()).expanduser()
+        except (TypeError, ValueError):
+            return None
+        if p.is_absolute() and p.is_dir():
+            return str(p)
         return None
 
     @staticmethod
@@ -2326,6 +2348,15 @@ class InteractiveAgent(BaseAgent):
         # 提示语常含「权重文件」「路径」等词（如"不传新权重路径"），
         # 若按关键词判定会把 model 当路径参数，导致用户传 id 时被要求找真实文件。
         if name in ("model", "base_model", "model_id", "vision_model"):
+            return False
+        # 服务商名是枚举值（deepseek / doubao / openai …），不是文件路径。
+        #
+        # 这是补丁不是根治：param_meta 没有「路径」类型，这里只能按参数名和
+        # 说明文字猜，说明里出现「图像 / 文件 / 目录」就会被误判。全仓还有
+        # 一批同类参数（req、n、dataset_name 等）靠下游的标量兜底侥幸跑通，
+        # 逐个加白名单只会越加越长。根治要给 param_meta 加显式类型，属于
+        # 规范变更，需先改文档再改代码。
+        if name == "provider":
             return False
         return (
             any(kw in desc for kw in ("文件", "路径", "目录", "pdf", "图片", "图像", "csv", "文档"))
@@ -2592,6 +2623,11 @@ class InteractiveAgent(BaseAgent):
                     # → dataset=香菇蘑菇测试），直接采纳会让工具报"数据集不存在"。
                     # 精确命中才填 id；重名/未命中一律不填 → 交给 _check_missing_params
                     # 用 _dataset_hint 追问用户，绝不猜。
+                    # 绝对路径目录例外：规格写明了支持，原样传下去由工具校验。
+                    abs_dir = self._absolute_dataset_dir(val)
+                    if abs_dir:
+                        params[name] = abs_dir
+                        continue
                     cand, _status, _candidates = self._pick_dataset_id(str(val))
                     if cand:
                         params[name] = cand
