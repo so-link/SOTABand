@@ -988,15 +988,22 @@ async def delete_dataset(dataset_id: str):
                     files_kept_reason = f"文件删除失败：{exc}"
         else:
             files_kept_reason = "数据目录不在平台托管范围（可能是用户自己的源目录）"
+    elif resolved is None:
+        files_kept_reason = "数据目录不存在（可能已被删除或从未落盘）"
+    else:
+        files_kept_reason = "数据路径不是目录，未做文件清理"
 
     # 目录删掉后，user_files 里指向它的登记行会变成悬空记录
     # （GET /api/file 仍会列出、resolve 时才抛 FileNotFoundError）。
     # purge=False：文件已随目录删除，这里只清登记。
     if files_removed and resolved is not None:
-        prefix = str(resolved) + os.sep
+        # 两边都归一化再比：resolved 已经 resolve 过，user_home() 还是 .env
+        # 里的原样字符串；Windows 上盘符大小写不一致会让 startswith 恒为假，
+        # 已删文件的登记行就清不掉，GET /api/file 继续列出、点开才 404。
+        prefix = os.path.normcase(str(resolved) + os.sep)
         home = user_home()
         for rec in user_files.list_files():
-            if str(home / rec["rel_path"]).startswith(prefix):
+            if os.path.normcase(str(home / rec["rel_path"])).startswith(prefix):
                 user_files.delete(rec["file_id"], purge=False)
 
     # 删除 MD 文档

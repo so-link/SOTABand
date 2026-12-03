@@ -194,12 +194,13 @@ async def upload_file(
         # 文件夹上传：保留批次内的目录结构
         rel = _safe_rel_path(rel_path)
         dest_path = dest_dir / rel
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        # 兜底复核：段校验之外再按真实路径确认没跑出 dest_dir
+        # 兜底复核：段校验之外再按真实路径确认没跑出 dest_dir。
+        # 必须在 mkdir 之前——先建目录再校验的话，校验失败时目录已经落盘了。
         try:
             dest_path.resolve().relative_to(dest_dir.resolve())
         except ValueError:
             raise HTTPException(400, "文件相对路径越界")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
     else:
         # 同名文件直接覆盖：保留原名，且 user_files.register 幂等——
         # 同路径已登记则复用原 file_id（旧引用不会失效）
