@@ -904,8 +904,8 @@
   },
   {
     "id": "batch-ai-bbox-labeling",
-    "name": "DeepSeek视觉批量标框",
-    "version": "0.5.0",
+    "name": "AI 视觉批量标框",
+    "version": "0.6.0",
     "type": "script",
     "language": "python",
     "status": "active",
@@ -930,17 +930,19 @@
       },
       {
         "name": "provider",
+        "mode": "label",
         "type": "string",
-        "required": false,
+        "required": true,
         "default": "deepseek",
-        "desc": "视觉模型服务商，走平台统一 LLM 通道"
+        "desc": "用哪个 LLM 标注：`deepseek`（默认，DS V4.1 Flash）或 `doubao`（豆包 Seed 2.1，需在火山方舟开通接入点）"
       },
       {
         "name": "model",
+        "mode": "label",
         "type": "string",
         "required": false,
         "default": "deepseek-flash",
-        "desc": "视觉模型名，可覆盖默认值"
+        "desc": "视觉模型名，可覆盖默认值。不填时按 provider 取默认：deepseek → deepseek-flash（DS4.1f），doubao → doubao-seed-2-1-lite-260915"
       },
       {
         "name": "class_names",
@@ -5207,102 +5209,6 @@
       "图像清洗",
       "数据清洗",
       "极端值剔除",
-      "工作副本"
-    ],
-    "usage_count": 0,
-    "created_at": "2026-11-23T08:09:49Z"
-  },
-  {
-    "id": "llm-dataset-annotator",
-    "name": "豆包视觉批量标框",
-    "version": "0.5.0",
-    "type": "script",
-    "language": "python",
-    "status": "active",
-    "spec_path": "definitions/llm-dataset-annotator.md",
-    "impl_path": "implementations/llm-dataset-annotator/",
-    "input_schema": {},
-    "output_schema": {},
-    "param_meta": [
-      {
-        "name": "mode",
-        "type": "string",
-        "required": false,
-        "default": "label",
-        "desc": "`label` 直接执行标注；`check` 只统计标签情况并给建议、不调用模型（仅手工预检用）"
-      },
-      {
-        "name": "dataset",
-        "type": "string",
-        "required": true,
-        "default": null,
-        "desc": "数据集名称 / id / 绝对路径。传原始数据集 id 时自动定位或创建其工作副本"
-      },
-      {
-        "name": "provider",
-        "type": "string",
-        "required": false,
-        "default": "deepseek",
-        "desc": "视觉模型服务商，走平台统一 LLM 通道"
-      },
-      {
-        "name": "model",
-        "type": "string",
-        "required": false,
-        "default": "doubao-seed-2-1-lite-260915",
-        "desc": "视觉模型名，可覆盖默认值"
-      },
-      {
-        "name": "class_names",
-        "type": "string",
-        "required": true,
-        "default": null,
-        "desc": "类别表，**推荐三段式** `0:xianggu:香菇,1:pinggu:平菇`（`id:名称:提示`）。三个字段作用：**id** = 写入 YOLO 标签的 class_id；**名称**（如 xianggu）= 写入 `data.yaml` 的正式类别名；**提示**（如 香菇）= 仅用于标注时提示视觉大模型，**不写入标签、不写入 yaml**。视觉 LLM 对中文提示的语义映射远好于拼音/英文，强烈建议提示字段用中文。旧格式（`0:蘑菇,1:香菇`、JSON 数组/对象）仍兼容，提示字段默认等于名称。与 `data.yaml` 的 `names` 不一致时以本参数为准"
-      },
-      {
-        "name": "relabel",
-        "type": "string",
-        "required": true,
-        "default": null,
-        "desc": "`missing` 只补没有标签的图；`all` 全部重标，被重标图的旧标签先移到 `_backup/labels/<时间戳>/`"
-      },
-      {
-        "name": "max_boxes",
-        "type": "int",
-        "required": false,
-        "default": "20",
-        "desc": "单张图最多输出多少个框"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "required": false,
-        "default": "100",
-        "desc": "单次最多处理多少张，配合重复调用做断点续跑"
-      },
-      {
-        "name": "concurrency",
-        "type": "int",
-        "required": false,
-        "default": "4",
-        "desc": "并发调用视觉模型的张数（1-8）。单张要几十秒，串行会撞平台 300s 的调用上限"
-      },
-      {
-        "name": "time_budget_sec",
-        "type": "int",
-        "required": false,
-        "default": "0",
-        "desc": "本轮最多跑多少秒；0 表示不限时（任务层没有 Agent 那个 300s 上限），填正数则到点停止并返回已完成部分"
-      }
-    ],
-    "modes": [],
-    "tags": [
-      "豆包",
-      "视觉标注",
-      "批量标框",
-      "大模型标框",
-      "LLM标注",
-      "自动标注",
       "工作副本"
     ],
     "usage_count": 0,

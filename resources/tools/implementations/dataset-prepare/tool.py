@@ -249,6 +249,25 @@ def _resolve_path(path: str) -> str:
     return str(Path(os.path.normpath(str(p))))
 
 # === 头部结束，以下由 LLM 生成 ===
+
+from resources.tools._yolo.datasets import (
+    CfgError as _CfgError,
+    entry_path as _entry_path,
+    list_datasets as _list_datasets,
+    resolve_dataset as _resolve_dataset,
+    work_base as _work_base,
+    read_names as _read_names,
+    write_data_yaml as _write_data_yaml,
+    place as _place,
+    entry_of as _entry_of,
+    register_work as _register_work,
+    ensure_work_copy as _ensure_work_copy,
+    shallow_images as _shallow_images,
+    iter_images as _iter_images,
+    within as _within,
+    find_label as _find_label,
+    scan_pairs as _scan_pairs,
+)
 import random
 import shutil
 
@@ -258,8 +277,6 @@ REPORTS_DIR = "_reports"
 SPLIT_NAMES = ("train", "valid", "test")
 
 
-class _CfgError(Exception):
-    """参数/数据集层面的可预期错误，直接转成 failed 返回。"""
 
 
 # ── 小工具 ──
@@ -267,8 +284,6 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _norm(p) -> str:
-    return os.path.normcase(os.path.normpath(str(p)))
 
 
 def _write_json(path: Path, data) -> None:
@@ -289,260 +304,36 @@ def _unique_dst(dst: Path) -> Path:
         n += 1
 
 
-# ── 数据集解析（名 / id / 绝对路径，带归属过滤）──
-def _entry_path(entry: dict) -> Path:
-    raw = entry.get("data_path") or entry.get("path") or ""
-    return Path(raw) if raw else Path()
 
 
-def _list_datasets() -> list:
-    resp = _call_api("api-data-list") or {}
-    items = resp.get("datasets")
-    return items if isinstance(items, list) else []
 
 
-def _resolve_dataset(value: str) -> tuple:
-    raw = str(value or "").strip()
-    if not raw:
-        raise _CfgError("缺少参数 dataset（数据集名 / id / 绝对路径）")
-
-    resp = _call_api("api-data-get", name=raw) or {}
-    entry = resp.get("dataset")
-    if isinstance(entry, dict) and entry:
-        p = _entry_path(entry)
-        if not p.is_dir():
-            raise _CfgError(f"数据集目录不存在: {p}")
-        return entry, p
-
-    cand = Path(raw)
-    if cand.is_absolute():
-        target = _norm(cand)
-        for e in _list_datasets():
-            if _norm(_entry_path(e)) == target:
-                p = _entry_path(e)
-                if p.is_dir():
-                    return e, p
-        raise _CfgError(f"该路径未注册为数据集，或不属于当前用户: {raw}")
-
-    raise _CfgError(str(resp.get("message") or f"未找到数据集: {raw}"))
 
 
-# ── 类别名读写 ──
-def _read_names(root: Path) -> dict:
-    try:
-        import yaml
-    except ImportError:
-        return {}
-    seen = set()
-    files = [root / "data.yaml", root / "dataset.yaml"] + sorted(root.glob("*.yaml")) + sorted(root.glob("*.yml"))
-    for f in files:
-        try:
-            key = _norm(f)
-            if key in seen or not f.is_file():
-                continue
-            seen.add(key)
-            cfg = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
-        except Exception:
-            continue
-        if not isinstance(cfg, dict):
-            continue
-        names = cfg.get("names")
-        out = {}
-        if isinstance(names, dict):
-            for k, v in names.items():
-                try:
-                    out[int(k)] = str(v)
-                except (TypeError, ValueError):
-                    continue
-        elif isinstance(names, list):
-            out = {i: str(v) for i, v in enumerate(names)}
-        if out:
-            return out
-    return {}
 
 
-def _dump_yaml(cfg: dict) -> str:
-    lines = []
-    for key, value in cfg.items():
-        if isinstance(value, dict):
-            lines.append(f"{key}:")
-            for k, v in value.items():
-                lines.append(f"  {k}: {json.dumps(str(v), ensure_ascii=False)}")
-        elif isinstance(value, int):
-            lines.append(f"{key}: {value}")
-        else:
-            lines.append(f"{key}: {json.dumps(str(value), ensure_ascii=False)}")
-    return "\n".join(lines) + "\n"
 
 
-def _write_data_yaml(root: Path, names: dict, splits: list) -> Path:
-    # 目录名保持 valid，但 yaml 的键必须是 Ultralytics 认的 val
-    cfg = {"path": str(root.resolve())}
-    for name in splits:
-        cfg[{"valid": "val"}.get(name, name)] = f"{name}/images"
-    if names:
-        cfg["nc"] = len(names)
-        cfg["names"] = {int(k): v for k, v in sorted(names.items())}
-    p = root / "data.yaml"
-    tmp = root / "data.yaml.tmp"
-    tmp.write_text(_dump_yaml(cfg), encoding="utf-8")
-    os.replace(tmp, p)
-    return p
 
 
-# ── 扫描（三种目录形态）──
-def _shallow_images(d: Path) -> list:
-    if not d.is_dir():
-        return []
-    return sorted(f for f in d.iterdir() if f.is_file() and f.suffix.lower() in IMG_EXTS)
 
 
-def _iter_images(root: Path) -> list:
-    imgs = _shallow_images(root)
-    if imgs:
-        return imgs
-
-    imgs = _shallow_images(root / "images")
-    if imgs:
-        return imgs
-
-    split_imgs = []
-    for name in ("train", "valid", "val", "test"):
-        split_imgs.extend(_shallow_images(root / name / "images"))
-    if split_imgs:
-        return sorted(split_imgs)
-
-    found = []
-    for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.suffix.lower() not in IMG_EXTS:
-            continue
-        rel_parts = p.relative_to(root).parts[:-1]
-        if any(part.startswith("_") or part == "labels" for part in rel_parts):
-            continue
-        found.append(p)
-    return found
 
 
-def _within(root: Path, target: Path) -> bool:
-    try:
-        target.resolve().relative_to(root.resolve())
-        return True
-    except (ValueError, OSError):
-        return False
 
 
-def _find_label(img: Path, root: Path):
-    stem = img.stem
-    cands = [
-        img.with_suffix(".txt"),
-        img.parent / "labels" / f"{stem}.txt",
-        img.parent.parent / "labels" / f"{stem}.txt",
-        root / "labels" / f"{stem}.txt",
-        root / f"{stem}.txt",
-    ]
-    for c in cands:
-        if not _within(root, c):
-            continue
-        try:
-            if c.is_file():
-                return c
-        except OSError:
-            continue
-    return None
 
 
-def _scan_pairs(root: Path) -> list:
-    return [(img, _find_label(img, root)) for img in _iter_images(root)]
 
 
-# ── 工作副本（与清洗工具同一套规则，各写一份）──
-def _work_base() -> Path:
-    d = _DATA_DIR / "datasets"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
 
 
-def _place(src_file: Path, dst_file: Path) -> str:
-    if dst_file.exists():
-        return "exists"
-    dst_file.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.link(src_file, dst_file)
-        return "link"
-    except OSError:
-        shutil.copy2(src_file, dst_file)
-        return "copy"
 
 
-def _entry_of(work_id: str, work_path: Path) -> dict:
-    resp = _call_api("api-data-get", name=work_id) or {}
-    found = resp.get("dataset")
-    if isinstance(found, dict) and found:
-        return found
-    return {"id": work_id, "name": work_id, "data_path": str(work_path)}
 
 
-def _register_work(work_id: str, work_path: Path, entry: dict, img_count: int) -> dict:
-    total = sum(f.stat().st_size for f in work_path.rglob("*") if f.is_file())
-    try:
-        _call_api("api-data-register",
-                  id=work_id,
-                  name=f"{entry.get('name') or work_id}（工作副本）",
-                  raw_md=(f"由 {entry.get('id')} 创建的工作副本；原始数据集只读，"
-                          f"所有处理都在本副本内进行。图片 {img_count} 张。"),
-                  data_path=str(work_path),
-                  file_count=img_count,
-                  total_size=total,
-                  formats=["jpg", "txt"],
-                  )
-    except Exception as exc:  # noqa: BLE001
-        raise _CfgError(f"工作副本已建好但注册失败: {exc}") from exc
-    return _entry_of(work_id, work_path)
 
 
-def _ensure_work_copy(entry: dict, src: Path) -> tuple:
-    src_id = str(entry.get("id") or src.name)
-    if src_id.endswith(WORK_SUFFIX):
-        return entry, src
-
-    work_id = f"{src_id}{WORK_SUFFIX}"
-    resp = _call_api("api-data-get", name=work_id) or {}
-    existed = isinstance(resp.get("dataset"), dict) and resp.get("dataset")
-    work_path = _entry_path(existed) if existed else (_work_base() / work_id)
-
-    marker = work_path / "meta" / "work.json"
-    if marker.is_file():
-        work_path.mkdir(parents=True, exist_ok=True)
-        if existed:
-            return resp["dataset"], work_path
-        return _register_work(work_id, work_path, entry, len(_iter_images(work_path))), work_path
-
-    work_path.mkdir(parents=True, exist_ok=True)
-    pairs = _scan_pairs(src)
-    if not pairs:
-        raise _CfgError("数据集里没有找到图片文件")
-
-    used = set()
-    for img, lbl in pairs:
-        dst_name = img.name
-        dst_img = work_path / "images" / dst_name
-        n = 1
-        while dst_img.exists() and dst_img.stat().st_size != img.stat().st_size and n < 10000:
-            n += 1
-            dst_name = f"{img.stem}__{n}{img.suffix}"
-            dst_img = work_path / "images" / dst_name
-        _place(img, dst_img)
-        used.add(dst_name)
-        if lbl is not None and lbl.is_file():
-            _place(lbl, work_path / "labels" / Path(dst_name).with_suffix(".txt").name)
-
-    _write_data_yaml(work_path, _read_names(src), [])
-    _write_json(marker, {"source_id": src_id, "source_name": entry.get("name", ""),
-                         "created_at": _now_iso(), "image_count": len(used)})
-
-    if existed:
-        return resp["dataset"], work_path
-    return _register_work(work_id, work_path, entry, len(used)), work_path
 
 
 # ── 划分 ──

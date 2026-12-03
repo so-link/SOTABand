@@ -246,6 +246,21 @@ def _resolve_path(path: str) -> str:
     return str(Path(os.path.normpath(str(p))))
 
 # === 头部结束，以下由 LLM 生成 ===
+
+from resources.tools._yolo.datasets import (
+    CfgError as _CfgError,
+    entry_path as _entry_path,
+    list_datasets as _list_datasets,
+    resolve_dataset as _resolve_dataset,
+    work_base as _work_base,
+    read_names as _read_names,
+    place as _place,
+    ensure_work_copy as _ensure_work_copy,
+    iter_images as _iter_images,
+    scan_pairs as _scan_pairs,
+    within as _within,
+    find_label as _find_label,
+)
 import base64
 import io
 import re
@@ -256,11 +271,74 @@ WORK_SUFFIX = "--work"
 REPORTS_DIR = "_reports"
 BACKUP_DIR = "_backup"
 DEFAULT_PROVIDER = "deepseek"
-DEFAULT_MODEL = "deepseek-flash"
+# 服务商 → 默认视觉模型。DS4.1 Flash 是默认：支持图像理解、速度快、单张成本低；
+# 豆包作为备选（需在火山方舟开通对应接入点）。
+PROVIDER_DEFAULT_MODEL = {
+    "deepseek": "deepseek-flash",
+    "doubao": "doubao-seed-2-1-lite-260915",
+}
+
+# 用户口语 → 服务商。Agent 追问「用哪个 LLM 标注」后，回答可能是「默认」「随便」
+# 「用豆包」「DS」这类词，不能原样当服务商名传下去。
+_PROVIDER_ALIASES = {
+    "deepseek": "deepseek", "ds": "deepseek", "ds4": "deepseek",
+    "ds4.1": "deepseek", "ds4.1f": "deepseek", "deepseek-flash": "deepseek",
+    "默认": "deepseek", "默认的": "deepseek", "default": "deepseek",
+    "随便": "deepseek", "都行": "deepseek", "自动": "deepseek",
+    "doubao": "doubao", "db": "doubao", "豆包": "doubao",
+    "火山": "doubao", "ark": "doubao", "volcengine": "doubao",
+}
+
+# 关闭深度思考的私有参数。两家都是 OpenAI 兼容端点，参数落在请求体顶层的
+# thinking 字段，但语义不同：
+#   - deepseek：思考默认开启，必须显式 disabled，否则推理链吃满 max_tokens，
+#     批量标注会慢好几倍；
+#   - doubao：Seed 2.1 默认即非思考模式，这里仍显式声明一次，防止控制台
+#     接入点的默认值被改动后行为漂移。
+# 分键存放而不是合并成一个常量：将来某一家的字段名变化时，不会牵连另一家。
+_NO_THINKING_KWARGS = {
+    "deepseek": {"extra_body": {"thinking": {"type": "disabled"}}},
+    "doubao": {"extra_body": {"thinking": {"type": "disabled"}}},
+}
 
 
-class _CfgError(Exception):
-    """参数/数据集层面的可预期错误，直接转成 failed 返回。"""
+def _normalize_provider(value) -> str:
+    """把用户/LLM 给的服务商收敛成 deepseek | doubao；认不出就用默认。"""
+    raw = str(value or "").strip().lower()
+    return _PROVIDER_ALIASES.get(raw, DEFAULT_PROVIDER)
+
+
+def _resolve_llm(kwargs) -> tuple:
+    """解析本次标注用的 (provider, model)。
+
+    provider 缺省 → DS4.1 Flash；model 缺省 → 按 provider 取默认。
+    只给 model 时按模型名前缀反推服务商，避免「model=豆包某型号 + provider 缺省」
+    被错配到 DeepSeek 端点。
+    """
+    model = str(kwargs.get("model") or "").strip()
+    raw_provider = kwargs.get("provider")
+    if raw_provider:
+        provider = _normalize_provider(raw_provider)
+    elif model:
+        provider = "doubao" if model.lower().startswith("doubao") else DEFAULT_PROVIDER
+    else:
+        provider = DEFAULT_PROVIDER
+    return provider, (model or PROVIDER_DEFAULT_MODEL[provider])
+
+
+def _no_thinking_kwargs(provider: str) -> dict:
+    """该服务商关闭深度思考的请求参数（不支持的返回空 dict）。
+
+    深拷贝：调用方会把返回值展开进请求，万一有人就地改嵌套字段，
+    不能污染模块级的默认参数表。
+    """
+    src = _NO_THINKING_KWARGS.get((provider or "").strip().lower())
+    if not src:
+        return {}
+    import copy
+    return copy.deepcopy(src)
+
+
 
 
 # ── 小工具 ──
@@ -272,8 +350,6 @@ def _stamp() -> str:
     return time.strftime("%Y%m%d%H%M%S")
 
 
-def _norm(p) -> str:
-    return os.path.normcase(os.path.normpath(str(p)))
 
 
 def _write_json(path: Path, data) -> None:
@@ -290,116 +366,24 @@ def _write_text_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-# ── 数据集解析 / 工作副本 ──
-def _entry_path(entry: dict) -> Path:
-    raw = entry.get("data_path") or entry.get("path") or ""
-    return Path(raw) if raw else Path()
 
 
-def _list_datasets() -> list:
-    resp = _call_api("api-data-list") or {}
-    items = resp.get("datasets")
-    return items if isinstance(items, list) else []
 
 
-def _resolve_dataset(value: str) -> tuple:
-    raw = str(value or "").strip()
-    if not raw:
-        raise _CfgError("缺少参数 dataset（数据集名 / id / 绝对路径）")
-
-    resp = _call_api("api-data-get", name=raw) or {}
-    entry = resp.get("dataset")
-    if isinstance(entry, dict) and entry:
-        p = _entry_path(entry)
-        if not p.is_dir():
-            raise _CfgError(f"数据集目录不存在: {p}")
-        return entry, p
-
-    cand = Path(raw)
-    if cand.is_absolute():
-        target = _norm(cand)
-        for e in _list_datasets():
-            if _norm(_entry_path(e)) == target:
-                p = _entry_path(e)
-                if p.is_dir():
-                    return e, p
-        raise _CfgError(f"该路径未注册为数据集，或不属于当前用户: {raw}")
-
-    raise _CfgError(str(resp.get("message") or f"未找到数据集: {raw}"))
 
 
-def _work_base() -> Path:
-    d = _DATA_DIR / "datasets"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
 
 
-def _place(src_file: Path, dst_file: Path) -> str:
-    if dst_file.exists():
-        return "exists"
-    dst_file.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.link(src_file, dst_file)
-        return "link"
-    except OSError:
-        shutil.copy2(src_file, dst_file)
-        return "copy"
 
 
-def _shallow_images(d: Path) -> list:
-    if not d.is_dir():
-        return []
-    return sorted(f for f in d.iterdir() if f.is_file() and f.suffix.lower() in IMG_EXTS)
 
 
-def _iter_images(root: Path) -> list:
-    imgs = _shallow_images(root)
-    if imgs:
-        return imgs
-    imgs = _shallow_images(root / "images")
-    if imgs:
-        return imgs
-    split_imgs = []
-    for name in ("train", "valid", "val", "test"):
-        split_imgs.extend(_shallow_images(root / name / "images"))
-    if split_imgs:
-        return sorted(split_imgs)
-
-    found = []
-    for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.suffix.lower() not in IMG_EXTS:
-            continue
-        parts = p.relative_to(root).parts[:-1]
-        if any(x.startswith("_") or x in ("labels", "preview") for x in parts):
-            continue
-        found.append(p)
-    return found
 
 
-def _within(root: Path, target: Path) -> bool:
-    try:
-        target.resolve().relative_to(root.resolve())
-        return True
-    except (ValueError, OSError):
-        return False
 
 
-def _find_label(img: Path, root: Path):
-    stem = img.stem
-    for c in (img.with_suffix(".txt"),
-              img.parent / "labels" / f"{stem}.txt",
-              img.parent.parent / "labels" / f"{stem}.txt",
-              root / "labels" / f"{stem}.txt",
-              root / f"{stem}.txt"):
-        if not _within(root, c):
-            continue
-        if c.is_file():
-            return c
-    return None
 
 
-def _scan_pairs(root: Path) -> list:
-    return [(img, _find_label(img, root)) for img in _iter_images(root)]
 
 
 def _label_target(img: Path, root: Path) -> Path:
@@ -426,110 +410,8 @@ def _has_boxes(label_path) -> bool:
         return False
 
 
-def _read_names(root: Path) -> dict:
-    try:
-        import yaml
-    except ImportError:
-        return {}
-    seen = set()
-    files = [root / "data.yaml", root / "dataset.yaml"] + sorted(root.glob("*.yaml")) + sorted(root.glob("*.yml"))
-    for f in files:
-        try:
-            key = _norm(f)
-            if key in seen or not f.is_file():
-                continue
-            seen.add(key)
-            cfg = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
-        except Exception:
-            continue
-        if not isinstance(cfg, dict):
-            continue
-        names = cfg.get("names")
-        out = {}
-        if isinstance(names, dict):
-            for k, v in names.items():
-                try:
-                    out[int(k)] = str(v)
-                except (TypeError, ValueError):
-                    continue
-        elif isinstance(names, list):
-            out = {i: str(v) for i, v in enumerate(names)}
-        if out:
-            return out
-    return {}
 
 
-def _ensure_work_copy(entry: dict, src: Path) -> tuple:
-    src_id = str(entry.get("id") or src.name)
-    if src_id.endswith(WORK_SUFFIX):
-        return entry, src
-
-    work_id = f"{src_id}{WORK_SUFFIX}"
-    resp = _call_api("api-data-get", name=work_id) or {}
-    existed = isinstance(resp.get("dataset"), dict) and resp.get("dataset")
-    work_path = _entry_path(existed) if existed else (_work_base() / work_id)
-
-    marker = work_path / "meta" / "work.json"
-    if marker.is_file():
-        work_path.mkdir(parents=True, exist_ok=True)
-        if existed:
-            return resp["dataset"], work_path
-        entry2 = {"id": work_id, "name": f"{entry.get('name') or work_id}（工作副本）",
-                  "data_path": str(work_path)}
-        _call_api("api-data-register", id=work_id, name=entry2["name"],
-                  raw_md=f"由 {src_id} 创建的工作副本。", data_path=str(work_path),
-                  file_count=len(_iter_images(work_path)), total_size=0, formats=["jpg", "txt"])
-        return entry2, work_path
-
-    work_path.mkdir(parents=True, exist_ok=True)
-    pairs = _scan_pairs(src)
-    if not pairs:
-        raise _CfgError("数据集里没有找到图片文件")
-
-    used = set()
-    for img, lbl in pairs:
-        name = img.name
-        dst_img = work_path / "images" / name
-        n = 1
-        while dst_img.exists() and dst_img.stat().st_size != img.stat().st_size and n < 10000:
-            n += 1
-            name = f"{img.stem}__{n}{img.suffix}"
-            dst_img = work_path / "images" / name
-        _place(img, dst_img)
-        used.add(name)
-        if lbl is not None and lbl.is_file():
-            _place(lbl, work_path / "labels" / Path(name).with_suffix(".txt").name)
-
-    names = _read_names(src)
-    cfg = {"path": str(work_path.resolve())}
-    if names:
-        cfg["nc"] = len(names)
-        cfg["names"] = {int(k): v for k, v in sorted(names.items())}
-    yaml_path = work_path / "data.yaml"
-    lines = []
-    for k, v in cfg.items():
-        if isinstance(v, dict):
-            lines.append(f"{k}:")
-            for kk, vv in v.items():
-                lines.append(f"  {kk}: {json.dumps(str(vv), ensure_ascii=False)}")
-        elif isinstance(v, int):
-            lines.append(f"{k}: {v}")
-        else:
-            lines.append(f"{k}: {json.dumps(str(v), ensure_ascii=False)}")
-    _write_text_atomic(yaml_path, "\n".join(lines) + "\n")
-    _write_json(marker, {"source_id": src_id, "created_at": _now_iso(),
-                         "image_count": len(used)})
-
-    if existed:
-        return resp["dataset"], work_path
-    entry2 = {"id": work_id, "name": f"{entry.get('name') or work_id}（工作副本）",
-              "data_path": str(work_path)}
-    _call_api("api-data-register", id=work_id, name=entry2["name"],
-              raw_md=f"由 {src_id} 创建的工作副本；原始数据集只读。",
-              data_path=str(work_path), file_count=len(used),
-              total_size=sum(f.stat().st_size for f in work_path.rglob("*") if f.is_file()),
-              formats=["jpg", "txt"])
-    return entry2, work_path
 
 
 # ── 类别表 ──
@@ -630,7 +512,7 @@ def _vlm_kwargs(img_path: Path, classes: dict, provider: str, model: str, max_bo
         '元素格式：{"class_id":0,"x_center":0.5,"y_center":0.5,"width":0.1,"height":0.1}，'
         "坐标为相对整图的归一化值（0-1）。class_id 必须是上面列出的 id（不是类别名）。"
     )
-    extra = {"extra_body": {"thinking": {"type": "disabled"}}} if provider == "deepseek" else {}
+    extra = _no_thinking_kwargs(provider)
     return {
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -913,8 +795,7 @@ def _run_label(kwargs) -> dict:
     if not targets:
         raise _CfgError("没有需要标注的图片")
 
-    provider = str(kwargs.get("provider") or DEFAULT_PROVIDER).strip()
-    model = str(kwargs.get("model") or "").strip() or DEFAULT_MODEL
+    provider, model = _resolve_llm(kwargs)
 
     # 预览图属于这份数据集，必须留在副本内部；用 _ 前缀让所有扫描自动跳过，
     # 既不脱离数据集，也不会被当成训练样本
@@ -1028,8 +909,7 @@ def _submit_annotate_task(kwargs) -> dict:
     if not cli.exists():
         raise _CfgError("缺少 annotate_cli.py，无法提交标注任务")
 
-    provider = str(kwargs.get("provider") or DEFAULT_PROVIDER).strip()
-    model = str(kwargs.get("model") or "").strip()
+    provider, model = _resolve_llm(kwargs)
     out_dir = _out_dir("annotate_runs", _stamp())
     command = [
         py, str(cli),
