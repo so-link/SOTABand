@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-04T02:46:35+00:00",
+  "generated_at": "2026-12-04T03:19:10+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 167,
+  "count": 168,
   "routes": [
     {
       "key": "GET /",
@@ -1235,6 +1235,16 @@
       ],
       "summary": "Stop Auto Debug",
       "operation_id": "stop_auto_debug_api_tool_auto_debug_stop_post"
+    },
+    {
+      "key": "GET /api/tool/clarify-config",
+      "method": "GET",
+      "path": "/api/tool/clarify-config",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Get Clarify Config",
+      "operation_id": "get_clarify_config_api_tool_clarify_config_get"
     },
     {
       "key": "POST /api/tool/clarify-spec",

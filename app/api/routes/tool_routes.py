@@ -1,5 +1,6 @@
 """工具管理路由 v2 — 规格生成、代码生成、沙箱执行、自动调试、注册"""
 
+import asyncio as _asyncio
 import hashlib
 import json as _json
 import os as _os
@@ -7,10 +8,11 @@ import re
 import shutil
 import threading as _threading
 import time as _time
+from contextlib import aclosing
 from datetime import datetime
 from pathlib import Path as _Path
 
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Request
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
@@ -223,11 +225,57 @@ created: {日期}
 
 CLARIFY_MIN_DESC_CHARS = 30
 CLARIFY_MAX_ROUNDS = 3
-CLARIFY_MAX_TOKENS = 4000
+# 主调用保留思考，给足预算让推理完成；重试再用更大预算/关闭思考兜底
+CLARIFY_MAX_TOKENS = 16000
+CLARIFY_RETRY_MAX_TOKENS = 32000
 _CLARIFY_JSON_RETRY_SUFFIX = (
     "\n\n【输出格式强制】只输出一个 JSON 对象：第一个字符必须是 {，最后一个是 }。"
     "不要输出思考过程、解释、前后缀文字或 markdown 代码块。"
 )
+
+
+def _tool_clarify_timeout() -> float:
+    """澄清调用的服务端总时限（秒）：TOOL_CLARIFY_TIMEOUT，默认 180。
+
+    注意：只用于 clarify-spec；generate-spec / generate-code / 自动调试 /
+    refine-spec-chat 都不受这个限制。
+    """
+    raw = (_os.getenv("TOOL_CLARIFY_TIMEOUT", "180") or "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return 180.0
+    return value if value >= 10 else 180.0
+
+
+def _clarify_fast_extra_body() -> dict | None:
+    """仅在“首次输出无法解析/被截断”的重试里使用：尽量关掉思考，拿回正文。
+
+    主调用不关思考（避免牺牲澄清质量）；这里只做失败兜底。
+    支持的网关可配置；未知 provider 返回 None，由更大的 max_tokens 兜底。
+    """
+    raw = (_os.getenv("TOOL_CLARIFY_FAST_EXTRA_BODY", "") or "").strip()
+    if raw:
+        try:
+            value = _json.loads(raw)
+        except Exception:
+            print("[clarify-spec] TOOL_CLARIFY_FAST_EXTRA_BODY 不是合法 JSON，已忽略")
+            return None
+        return value if isinstance(value, dict) else None
+
+    try:
+        cfg = llm.config
+    except Exception:
+        return None
+    provider = (getattr(cfg, "provider", "") or "").lower()
+    model = (getattr(cfg, "model", "") or "").lower()
+    if "deepseek" in provider or "deepseek" in model:
+        return {"thinking": {"type": "disabled"}}
+    if provider in ("qwen", "dashscope", "siliconflow") or "qwen" in model:
+        return {"enable_thinking": False}
+    if provider in ("zhipu", "glm") or "glm" in model:
+        return {"thinking": {"type": "disabled"}}
+    return None
 
 CLARIFY_PROMPT = """你是一个严谨的工具需求分析师。用户准备创建一个数据处理/业务处理工具，系统会据此生成一份标准 MD 规范文档。
 你的任务不是直接生成文档，而是判断「用户描述里缺少哪些会实质改变文档内容的信息」，并把缺失点变成最多 4 个问题。
@@ -329,6 +377,10 @@ def _norm_ws(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
 
 
+def _is_truncation_warning(text: str) -> bool:
+    return "Response truncated due to max_tokens limit" in (text or "")
+
+
 def _extract_json_object(text: str) -> dict | None:
     """从 LLM 返回中提取 JSON 对象。
 
@@ -338,6 +390,10 @@ def _extract_json_object(text: str) -> dict | None:
     if not text:
         return None
     clean = text.strip()
+    # 客户端在 finish_reason=length 时会追加警告串；先剔除，避免污染 JSON
+    clean = clean.replace(
+        "# [WARNING] Response truncated due to max_tokens limit", ""
+    ).strip()
     for prefix in ("```json", "```JSON", "```"):
         if clean.lower().startswith(prefix.lower()):
             clean = clean[len(prefix):].strip()
@@ -655,8 +711,50 @@ async def generate_spec(req: GenerateToolSpecRequest):
     return EventSourceResponse(event_stream())
 
 
+class _ClientDisconnected(Exception):
+    """浏览器已断开：澄清请求无需再返回业务响应。"""
+
+
+class _LLMTimeout(Exception):
+    """澄清请求超过服务端总时限。"""
+
+
+async def _watch_disconnect(request: Request) -> None:
+    while True:
+        if await request.is_disconnected():
+            return
+        await _asyncio.sleep(0.5)
+
+
+async def _run_llm_cancellable(request: Request, coro, timeout: float) -> str:
+    """执行一次 LLM 调用；客户端断开或超时时取消底层请求。"""
+    task = _asyncio.create_task(coro)
+    watcher = _asyncio.create_task(_watch_disconnect(request))
+    try:
+        done, _pending = await _asyncio.wait(
+            {task, watcher}, timeout=max(0.01, timeout),
+            return_when=_asyncio.FIRST_COMPLETED,
+        )
+        if task in done:
+            return task.result()
+        if watcher in done:
+            task.cancel()
+            await _asyncio.gather(task, return_exceptions=True)
+            raise _ClientDisconnected()
+        task.cancel()
+        await _asyncio.gather(task, return_exceptions=True)
+        raise _LLMTimeout()
+    except _asyncio.CancelledError:
+        task.cancel()
+        await _asyncio.gather(task, return_exceptions=True)
+        raise
+    finally:
+        watcher.cancel()
+        await _asyncio.gather(watcher, return_exceptions=True)
+
+
 @router.post("/clarify-spec")
-async def clarify_spec(req: ClarifyToolSpecRequest):
+async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
     """生成 MD 前判断需求是否完整；缺失关键信息时返回结构化问题。
 
     支持多轮：请求带 `round` 与本轮之前已确认的 `clarifications`。
@@ -698,19 +796,53 @@ async def clarify_spec(req: ClarifyToolSpecRequest):
     terse = round_no == 1 and _is_terse_description(description, reference_code)
     user_content = _clarify_user_content(
         description, reference_code, clarifications, round_no)
+    # 主调用保留思考；只有解析失败后的重试才尝试关闭思考
     base_messages = [
         {"role": "system", "content": CLARIFY_PROMPT},
         {"role": "user", "content": user_content},
     ]
 
+    loop = _asyncio.get_running_loop()
+    deadline = loop.time() + _tool_clarify_timeout()
+
+    def _remaining() -> float:
+        return deadline - loop.time()
+
+    def _timeout_payload() -> dict:
+        return {
+            "questions": [],
+            "coverage": {},
+            "enough": False,
+            "degraded": True,
+            "clarify_failed": True,
+            "timed_out": True,
+            "round": round_no,
+            "max_rounds": CLARIFY_MAX_ROUNDS,
+            "capped": False,
+        }
+
     degraded = False
     raw = ""
+    left = _remaining()
+    if left <= 0:
+        print("[clarify-spec] 澄清超时")
+        return _timeout_payload()
     try:
-        raw = await llm.chat(
-            messages=base_messages, temperature=0.2,
-            max_tokens=CLARIFY_MAX_TOKENS,
+        raw = await _run_llm_cancellable(
+            request,
+            llm.chat(
+                messages=base_messages, temperature=0.2,
+                max_tokens=CLARIFY_MAX_TOKENS, timeout=left,
+            ),
+            left,
         )
         payload = _extract_json_object(raw)
+    except _ClientDisconnected:
+        print("[clarify-spec] 客户端断开，已取消 LLM 调用")
+        return _timeout_payload()
+    except (_LLMTimeout, _asyncio.TimeoutError):
+        print("[clarify-spec] 澄清超时")
+        return _timeout_payload()
     except Exception as exc:
         print(f"[clarify-spec] LLM 调用失败: {type(exc).__name__}: {exc}")
         payload = None
@@ -718,39 +850,56 @@ async def clarify_spec(req: ClarifyToolSpecRequest):
     # 调用成功但内容不是可解析 JSON（空正文/思考过程/截断/尾逗号等）：
     # 先按“只输出 JSON”再试一次，仍失败才降级为通用问题。
     if payload is None:
+        if _is_truncation_warning(raw):
+            print("[clarify-spec] 模型输出被 max_tokens 截断（正文为空）")
         print(f"[clarify-spec] JSON 解析失败（len={len(raw)}）: {raw[:800]!r}")
         retry_messages = [
             {"role": "system",
              "content": CLARIFY_PROMPT + _CLARIFY_JSON_RETRY_SUFFIX},
             {"role": "user", "content": user_content},
         ]
+        left = _remaining()
+        if left <= 0:
+            print("[clarify-spec] 澄清超时")
+            return _timeout_payload()
         try:
-            raw2 = await llm.chat(
-                messages=retry_messages, temperature=0.0,
-                max_tokens=CLARIFY_MAX_TOKENS,
+            raw2 = await _run_llm_cancellable(
+                request,
+                llm.chat(
+                    messages=retry_messages, temperature=0.0,
+                    max_tokens=CLARIFY_RETRY_MAX_TOKENS, timeout=left,
+                    extra_body=_clarify_fast_extra_body(),
+                ),
+                left,
             )
             payload = _extract_json_object(raw2)
             if payload is None:
+                if _is_truncation_warning(raw2):
+                    print("[clarify-spec] JSON 重试仍被 max_tokens 截断（正文为空）")
                 print(
                     f"[clarify-spec] JSON 重试仍失败（len={len(raw2)}）: "
                     f"{raw2[:800]!r}"
                 )
+        except _ClientDisconnected:
+            print("[clarify-spec] 客户端断开，已取消 LLM 调用")
+            return _timeout_payload()
+        except (_LLMTimeout, _asyncio.TimeoutError):
+            print("[clarify-spec] 澄清超时")
+            return _timeout_payload()
         except Exception as exc:
             print(f"[clarify-spec] JSON 重试异常: {type(exc).__name__}: {exc}")
             payload = None
 
     if payload is None:
         degraded = True
-        questions = (
-            _fallback_clarify_questions(
-                ["input_source", "output"], asked_dims, round_no)
-            if terse else []
-        )
+        # 主调用 + JSON 重试都没有可用 JSON：不再生成通用兜底问题，
+        # 明确告诉前端“澄清失败”，由用户选择重试或直接生成。
         return {
-            "questions": questions,
+            "questions": [],
             "coverage": {},
-            "enough": not questions,
+            "enough": False,
             "degraded": True,
+            "clarify_failed": True,
             "round": round_no,
             "max_rounds": CLARIFY_MAX_ROUNDS,
             "capped": False,
@@ -777,17 +926,32 @@ async def clarify_spec(req: ClarifyToolSpecRequest):
                 + "、".join(uncovered or _CLARIFY_HARD_DIMS)
             )},
         ]
+        left = _remaining()
+        if left <= 0:
+            print("[clarify-spec] 澄清超时")
+            return _timeout_payload()
         try:
-            raw2 = await llm.chat(
-                messages=strict_messages, temperature=0.2,
-                max_tokens=CLARIFY_MAX_TOKENS,
+            raw2 = await _run_llm_cancellable(
+                request,
+                llm.chat(
+                    messages=strict_messages, temperature=0.2,
+                    max_tokens=CLARIFY_MAX_TOKENS, timeout=left,
+                ),
+                left,
             )
             payload2 = _extract_json_object(raw2)
             if payload2 is None:
+                degraded = True
                 print(
                     f"[clarify-spec] 缺失维度重试解析失败（len={len(raw2)}）: "
                     f"{raw2[:800]!r}"
                 )
+        except _ClientDisconnected:
+            print("[clarify-spec] 客户端断开，已取消 LLM 调用")
+            return _timeout_payload()
+        except (_LLMTimeout, _asyncio.TimeoutError):
+            print("[clarify-spec] 澄清超时")
+            return _timeout_payload()
         except Exception as exc:
             print(f"[clarify-spec] 严格重试失败: {type(exc).__name__}: {exc}")
             payload2 = None
@@ -817,6 +981,12 @@ async def clarify_spec(req: ClarifyToolSpecRequest):
         "max_rounds": CLARIFY_MAX_ROUNDS,
         "capped": False,
     }
+
+
+@router.get("/clarify-config")
+async def get_clarify_config():
+    """前端读取澄清调用的服务端超时，用于自动设置「超时 + 30s」的客户端兜底。"""
+    return {"timeout_seconds": _tool_clarify_timeout()}
 
 
 @router.post("/generate-code")
@@ -2656,7 +2826,7 @@ async def _postprocess_spec_chat(
 
 
 @router.post("/{tool_id}/refine-spec-chat")
-async def refine_spec_chat(tool_id: str, req: RefineSpecChatRequest):
+async def refine_spec_chat(tool_id: str, req: RefineSpecChatRequest, request: Request):
     """按对话修改整篇规范文档（SSE）。
 
     与 refine-spec-node-stream 的分工：节点级精化用于精确改一处；本端点
@@ -2704,14 +2874,17 @@ async def refine_spec_chat(tool_id: str, req: RefineSpecChatRequest):
         try:
             yield {"event": "begin", "data": _json.dumps({"tool_id": tool_id})}
             buf: list[str] = []
-            async for kind, token in llm.chat_stream_events(
+            async with aclosing(llm.chat_stream_events(
                 messages=build_messages(), temperature=0.0, max_tokens=20000,
-            ):
-                if kind in ("reasoning", "done"):
-                    continue
-                buf.append(token)
-                yield {"event": "delta",
-                       "data": _json.dumps({"token": token}, ensure_ascii=False)}
+            )) as stream:
+                async for kind, token in stream:
+                    if await request.is_disconnected():
+                        return
+                    if kind in ("reasoning", "done"):
+                        continue
+                    buf.append(token)
+                    yield {"event": "delta",
+                           "data": _json.dumps({"token": token}, ensure_ascii=False)}
 
             updated_md, changed, removed, note, err = await _postprocess_spec_chat(
                 "".join(buf), spec_md, tool_id)
@@ -2721,13 +2894,16 @@ async def refine_spec_chat(tool_id: str, req: RefineSpecChatRequest):
                 yield {"event": "retry", "data": _json.dumps(
                     {"reason": err[:200]}, ensure_ascii=False)}
                 buf2: list[str] = []
-                async for kind, token in llm.chat_stream_events(
+                async with aclosing(llm.chat_stream_events(
                     messages=build_messages(strict=True), temperature=0.0,
                     max_tokens=20000,
-                ):
-                    if kind in ("reasoning", "done"):
-                        continue
-                    buf2.append(token)
+                )) as stream2:
+                    async for kind, token in stream2:
+                        if await request.is_disconnected():
+                            return
+                        if kind in ("reasoning", "done"):
+                            continue
+                        buf2.append(token)
                 updated_md, changed, removed, note, err = await _postprocess_spec_chat(
                     "".join(buf2), spec_md, tool_id)
 

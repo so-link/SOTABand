@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T02:46:35+00:00",
+  "generated_at": "2026-12-04T03:19:10+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -690,6 +690,16 @@
       "path": "/api/task/recent-agents",
       "tags": [
         "task"
+      ]
+    },
+    "GET /api/tool/clarify-config": {
+      "mode": "uncovered",
+      "spec": "",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/tool/clarify-config",
+      "tags": [
+        "tool"
       ]
     },
     "GET /api/tool/list": {

@@ -245,7 +245,7 @@ function Step1() {
     stopGeneration,
     isGenerating, isClarifying, error,
     clarifyRounds, clarifyMaxRounds, setClarifyAnswer, clarifyError,
-    clarifyNotice,
+    clarifyNotice, clarifyFailed, retryClarify,
   } = useToolEditorStore()
   const currentRound = clarifyRounds.length
     ? clarifyRounds[clarifyRounds.length - 1]
@@ -278,6 +278,8 @@ function Step1() {
   const [tRange, setTRange] = useState({ start: 0, end: 0 })
 
   useEffect(() => {
+    // 读取后端澄清超时配置，前端按「配置 + 30s」设置兜底；失败沿用默认值
+    void useToolEditorStore.getState().loadClarifyTimeout()
     const TIMEOUT_MS = 10000
     // 统一的列表拉取：带超时与失败原因细分，失败走 onFail 而不是静默吞掉。
     // network：连不上（ECONNREFUSED）、超时——后端多半没起；
@@ -409,12 +411,12 @@ function Step1() {
             ))}
         </div>, document.body)}
       {error && <div className="flex items-center gap-1.5 mt-2 text-[13px] text-maia-danger"><XCircle className="h-3 w-3" />{error}</div>}
-      {clarifyError && (
+      {clarifyError && !clarifyFailed && (
         <div className="mt-2 flex items-center gap-2 text-[12px] text-amber-500">
           <span>{clarifyError}</span>
           <button
             type="button"
-            onClick={() => void restartClarify()}
+            onClick={() => void retryClarify()}
             disabled={isClarifying || isGenerating}
             className="text-maia-accent hover:underline disabled:opacity-40"
           >
@@ -423,6 +425,30 @@ function Step1() {
         </div>
       )}
       {clarifyNotice && <div className="mt-2 text-[12px] text-maia-accent">{clarifyNotice}</div>}
+
+      {clarifyFailed && (
+        <div className="mt-4 rounded-lg border border-maia-danger/30 bg-maia-danger/5 p-3">
+          <div className="text-[13px] font-medium text-maia-text-heading">澄清没有成功</div>
+          <div className="mt-1 text-[12px] text-maia-text-muted">
+            {clarifyError || '澄清模型暂时不可用，未能生成澄清问题。'}
+          </div>
+          <div className="flex justify-end items-center gap-3 mt-3">
+            <Button
+              variant="outline"
+              onClick={() => void retryClarify()}
+              disabled={isClarifying || isGenerating}
+            >
+              重试澄清
+            </Button>
+            <Button
+              onClick={() => void skipClarify()}
+              disabled={isClarifying || isGenerating}
+            >
+              直接生成文档
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* 已完成轮次：折叠展示，可回改（回改会清空后续轮次） */}
       {clarifyRounds.slice(0, -1).map((round, idx) => (
@@ -551,7 +577,7 @@ function Step1() {
         </div>
       )}
 
-      {clarifyRounds.length === 0 && (
+      {clarifyRounds.length === 0 && !clarifyFailed && (
         <div className="flex justify-end items-center gap-2 mt-4">
           {isClarifying && (
             <button

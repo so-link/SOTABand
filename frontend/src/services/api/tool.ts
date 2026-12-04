@@ -28,6 +28,10 @@ export interface ClarifyResult {
   round: number
   max_rounds: number
   capped?: boolean
+  /** 服务端澄清总时限到期 */
+  timed_out?: boolean
+  /** 主调用 + JSON 重试均失败，需要用户选择重试或直接生成 */
+  clarify_failed?: boolean
 }
 
 /** 对话式纠偏的返回结果 */
@@ -161,7 +165,50 @@ export const toolApi = {
       const err = await res.json().catch(() => ({ detail: res.statusText }))
       throw new Error(err.detail)
     }
-    return res.json() as Promise<ClarifyResult>
+    const raw = await res.json() as {
+      questions?: Array<{
+        id?: string
+        question?: string
+        why?: string
+        options?: string[]
+        allow_custom?: boolean
+        dimension?: string
+      }>
+      coverage?: Record<string, unknown>
+      enough?: boolean
+      degraded?: boolean
+      round?: number
+      max_rounds?: number
+      capped?: boolean
+      timed_out?: boolean
+      clarify_failed?: boolean
+    }
+    // 后端返回 allow_custom；在 API 边界统一转成前端使用的 allowCustom。
+    return {
+      questions: (raw.questions || []).map((q, i) => ({
+        id: q.id || `q${i + 1}`,
+        question: q.question || '',
+        why: q.why,
+        options: q.options || [],
+        allowCustom: q.allow_custom !== false,
+        dimension: q.dimension,
+      })),
+      coverage: raw.coverage || {},
+      enough: raw.enough ?? !(raw.questions?.length),
+      degraded: raw.degraded,
+      round: raw.round ?? round,
+      max_rounds: raw.max_rounds ?? 3,
+      capped: raw.capped,
+      timed_out: raw.timed_out,
+      clarify_failed: raw.clarify_failed,
+    }
+  },
+
+  /** 读取后端澄清调用的服务端超时（秒） */
+  async getClarifyConfig(): Promise<{ timeout_seconds: number }> {
+    const res = await fetch(`${BASE_URL}/api/tool/clarify-config`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json() as Promise<{ timeout_seconds: number }>
   },
 
   /**

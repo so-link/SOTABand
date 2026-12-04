@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 
 import pytest
 
@@ -219,7 +221,7 @@ def test_clarify_reference_code_allows_skip(client, monkeypatch):
     assert data["enough"] is True, data
 
 
-def test_clarify_malformed_short_description_degrades_with_questions(
+def test_clarify_malformed_short_description_returns_explicit_failure(
         client, monkeypatch):
     llm = S.FakeLLM(reply="我不是 JSON", async_chat=True)
     S.patch_llm(monkeypatch, _tool_routes(), llm)
@@ -229,11 +231,13 @@ def test_clarify_malformed_short_description_degrades_with_questions(
     })
     assert res.status_code == 200, res.text
     data = res.json()
+    assert data["clarify_failed"] is True, data
     assert data["degraded"] is True
-    assert data["questions"], data
+    assert data["questions"] == [], data
+    assert data["enough"] is False, data
 
 
-def test_clarify_malformed_long_description_does_not_block(
+def test_clarify_malformed_long_description_returns_explicit_failure(
         client, monkeypatch):
     llm = S.FakeLLM(reply="我不是 JSON", async_chat=True)
     S.patch_llm(monkeypatch, _tool_routes(), llm)
@@ -242,8 +246,102 @@ def test_clarify_malformed_long_description_does_not_block(
            "输出平方值到表格，依赖 pandas。"
     res = client.post("/api/tool/clarify-spec", json={"description": desc})
     data = res.json()
-    assert data["enough"] is True, data
+    assert data["clarify_failed"] is True, data
+    assert data["questions"] == [], data
+    assert data["enough"] is False, data
     assert data["degraded"] is True
+
+
+class KwargsRecordingLLM(S.FakeLLM):
+    """记录 clarify 的调用参数（含 timeout）。"""
+
+    def __init__(self, reply: str):
+        super().__init__(reply=reply)
+        self.chat_kwargs: list[dict] = []
+
+    async def chat(self, messages, **kwargs):
+        self.chat_kwargs.append(kwargs)
+        return self.reply
+
+
+class SlowClarifyLLM(S.FakeLLM):
+    """模拟慢模型；被取消时置标记，用于验证服务端取消。"""
+
+    def __init__(self):
+        super().__init__(reply="{}")
+        self.cancelled = False
+
+    async def chat(self, messages, **kwargs):
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return "{}"
+
+
+class _FakeRequest:
+    def __init__(self, disconnect_after: float):
+        self._started = time.monotonic()
+        self._after = disconnect_after
+
+    async def is_disconnected(self) -> bool:
+        return time.monotonic() - self._started >= self._after
+
+
+def test_clarify_config_endpoint(client, monkeypatch):
+    monkeypatch.setenv("TOOL_CLARIFY_TIMEOUT", "42")
+    res = client.get("/api/tool/clarify-config")
+    assert res.status_code == 200, res.text
+    assert res.json()["timeout_seconds"] == 42
+
+
+def test_clarify_timeout_returns_timed_out(client, monkeypatch):
+    # 生产下限是 10s；测试里直接替换 helper，避免等 10 秒
+    monkeypatch.setattr(_tool_routes(), "_tool_clarify_timeout", lambda: 1.0)
+    llm = SlowClarifyLLM()
+    S.patch_llm(monkeypatch, _tool_routes(), llm)
+
+    res = client.post("/api/tool/clarify-spec", json={
+        "description": "我需要一个粉剂的制作工艺流程",
+    })
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["timed_out"] is True, data
+    assert data["clarify_failed"] is True, data
+    assert data["enough"] is False, data
+    assert data["questions"] == [], data
+    assert llm.cancelled is True
+
+
+def test_clarify_passes_remaining_timeout(client, monkeypatch):
+    monkeypatch.setenv("TOOL_CLARIFY_TIMEOUT", "42")
+    desc = "从数据空间注册的数据集中读取 CSV 文件，输入参数 n 为整数，输出表格，列为时间与数值。"
+    llm = KwargsRecordingLLM(_clarify_payload(_coverage_all_covered(desc)))
+    S.patch_llm(monkeypatch, _tool_routes(), llm)
+
+    res = client.post("/api/tool/clarify-spec", json={"description": desc})
+    assert res.status_code == 200, res.text
+    assert llm.chat_kwargs, "clarify 未调用 LLM"
+    timeout = llm.chat_kwargs[0].get("timeout")
+    assert isinstance(timeout, (int, float)), llm.chat_kwargs[0]
+    assert 0 < timeout <= 42, timeout
+
+
+def test_run_llm_cancellable_cancels_on_disconnect():
+    from app.api.routes.tool_routes import _ClientDisconnected, _run_llm_cancellable
+
+    cancelled = {"value": False}
+
+    async def slow():
+        try:
+            await asyncio.sleep(10)
+        finally:
+            cancelled["value"] = True
+
+    with pytest.raises(_ClientDisconnected):
+        asyncio.run(_run_llm_cancellable(_FakeRequest(0.1), slow(), 5))
+    assert cancelled["value"] is True
 
 
 class RecordingChatLLM(S.FakeLLM):
@@ -265,9 +363,11 @@ class SequenceChatLLM(S.FakeLLM):
         super().__init__(reply=replies[0] if replies else "")
         self.replies = list(replies)
         self.calls: list[list[dict]] = []
+        self.chat_kwargs: list[dict] = []
 
     async def chat(self, messages, **kwargs):
         self.calls.append(messages)
+        self.chat_kwargs.append(kwargs)
         idx = min(len(self.calls) - 1, len(self.replies) - 1)
         return self.replies[idx]
 
@@ -297,8 +397,25 @@ def test_clarify_reports_degraded_when_json_retry_also_fails(
         "description": "我需要一个粉剂的制作工艺流程",
     })
     data = res.json()
+    assert data["clarify_failed"] is True, data
     assert data["degraded"] is True, data
-    assert data["questions"], data
+    assert data["questions"] == [], data
+    assert data["enough"] is False, data
+    assert len(llm.calls) == 2, data
+
+
+def test_clarify_total_failure_returns_explicit_failure(
+        client, monkeypatch):
+    warning = "\n\n# [WARNING] Response truncated due to max_tokens limit"
+    llm = SequenceChatLLM([warning, warning])
+    S.patch_llm(monkeypatch, _tool_routes(), llm)
+
+    desc = "从数据空间注册的数据集中读取 CSV 文件，输入参数 n 为整数，输出表格，列为时间与数值。"
+    res = client.post("/api/tool/clarify-spec", json={"description": desc})
+    data = res.json()
+    assert data["clarify_failed"] is True, data
+    assert data["questions"] == [], data
+    assert data["enough"] is False, data
     assert len(llm.calls) == 2, data
 
 
@@ -319,6 +436,52 @@ def test_extract_json_object_tolerances():
         '{"coverage": {}, "questions": [{"question": "第一行\n第二行"}]}')
     assert raw_newline is not None, raw_newline
     assert "第一行" in raw_newline["questions"][0]["question"]
+
+
+class _DeepSeekConfig:
+    provider = "deepseek"
+    model = "deepseek-v4-pro"
+
+
+class DeepSeekSequenceLLM(SequenceChatLLM):
+    config = _DeepSeekConfig()
+
+
+def test_clarify_only_disables_thinking_on_retry(client, monkeypatch):
+    desc = "从数据空间注册的数据集中读取 CSV 文件，输入参数 n 为整数，输出表格，列为时间与数值。"
+    warning = "\n\n# [WARNING] Response truncated due to max_tokens limit"
+    valid = _clarify_payload(_coverage_all_covered(desc))
+    llm = DeepSeekSequenceLLM([warning, valid])
+    S.patch_llm(monkeypatch, _tool_routes(), llm)
+
+    res = client.post("/api/tool/clarify-spec", json={"description": desc})
+    assert res.status_code == 200, res.text
+    assert len(llm.chat_kwargs) == 2, llm.chat_kwargs
+    # 主调用保留思考，给足预算
+    assert llm.chat_kwargs[0].get("extra_body") is None
+    assert llm.chat_kwargs[0].get("max_tokens") == 16000
+    # 解析失败后的重试才关闭思考
+    assert llm.chat_kwargs[1].get("extra_body") == {
+        "thinking": {"type": "disabled"},
+    }
+    assert llm.chat_kwargs[1].get("max_tokens") == 32000
+
+
+def test_clarify_retries_after_max_tokens_warning(client, monkeypatch):
+    desc = "输入参数 a 和 b，输出表格"
+    warning = "\n\n# [WARNING] Response truncated due to max_tokens limit"
+    valid = _clarify_payload(
+        _coverage_all_covered(desc),
+        [{"question": "表格列有哪些？", "dimension": "output"}],
+    )
+    llm = SequenceChatLLM([warning, valid])
+    S.patch_llm(monkeypatch, _tool_routes(), llm)
+
+    res = client.post("/api/tool/clarify-spec", json={"description": desc})
+    data = res.json()
+    assert data["degraded"] is False, data
+    assert len(data["questions"]) == 1, data
+    assert len(llm.calls) == 2, data
 
 
 def test_clarify_round2_includes_history(client, monkeypatch):
