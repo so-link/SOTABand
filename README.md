@@ -92,7 +92,17 @@ python scripts/serve.py dev        # 开发模式：前端热更新
 python scripts/serve.py start      # 部署模式：前端静态构建，暴露面更小，适合长期运行
 ```
 
-`serve.py` 是幂等的：环境已装好的部分自动跳过，重复执行无副作用；Ctrl+C 一次停止前后端。Windows / macOS / Linux 命令相同。
+`serve.py` 是幂等的：已装好的部分自动跳过，重复执行无副作用；Ctrl+C 一次停止前后端。Windows / macOS / Linux 命令相同。
+
+`setup` / `dev` / `start` 都会依次完成：Python/Node 依赖 → 出厂资源播种（工具 / Agent / 数据集 → `SB-USER/100/`）→ YOLO 训练环境（默认 CPU 版 torch）→ 前端构建。
+
+| 场景 | 加参数 |
+|---|---|
+| 有 NVIDIA 显卡，要 GPU 训练 | `--yolo-gpu` |
+| 不训练，跳过 YOLO 环境 | `--skip-yolo` |
+| 国内网络 | `--mirror https://pypi.tuna.tsinghua.edu.cn/simple` |
+
+装完自检：`python scripts/check_deploy.py`；YOLO 版本 pin 与 50 系显卡注意事项见 [docs/deploy.md](docs/deploy.md)。
 
 常用变体：
 

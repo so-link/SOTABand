@@ -1,0 +1,29 @@
+# YOLO11 专用环境依赖（ultralytics 8.3.110 提供 YOLO11 系列：yolo11n/s/m/l/x.pt）
+# 版本组合来源：本机 yolov8 环境实测可用组合，CPU 版把 +cu118 换成 +cpu
+# 所有传递依赖一并 pin 死，避免 pip 解析到与 numpy 1.24.3 不兼容的新版
+
+# ── ML 引擎核心 ──
+torch==2.4.1+cpu
+torchvision==0.19.1+cpu
+numpy==1.24.3
+ultralytics==8.3.110
+
+# ── ultralytics 传递依赖（按实测可用版本 pin）──
+matplotlib==3.7.5
+opencv-python==4.11.0.86
+Pillow==10.4.0
+PyYAML==6.0.2
+requests==2.32.3
+scipy==1.10.1
+tqdm==4.67.1
+psutil==5.9.0
+py-cpuinfo==9.0.0
+pandas==2.0.3
+seaborn==0.13.2
+ultralytics-thop==2.0.14
+
+# ── 平台 API 依赖（工具内 _call_api 需要，与 pyproject.toml:13-24 对齐）──
+# openai 不设上界：本机主 venv 实测 3.57.0 提供 AsyncOpenAI 且平台代码可用
+openai>=1.50.0
+pydantic>=2.0
+python-dotenv>=1.0

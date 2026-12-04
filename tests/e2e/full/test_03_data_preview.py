@@ -55,6 +55,12 @@ def test_preview_files_and_table_are_consumed(page, api, fixtures):
     expect_api_consumed(page, rule, row.click, timeout=25_000)
 
     page.get_by_test_id(S.data_preview_root).wait_for(state="visible", timeout=15_000)
+    # 右栏对超过 200 个文件的数据集默认折叠目录，折叠时文件行不渲染。
+    # 断言「渲染行数 == files 总数」前先点「全部展开」，否则大文件集会误报失败。
+    # 没有目录、或已经全部展开时不会出现这个按钮，count() 为 0 直接跳过。
+    expand = page.get_by_title("全部展开")
+    if expand.count() > 0:
+        expand.first.click()
     file_rows = page.get_by_test_id(S.data_preview_file_row)
     wait_until(
         lambda: file_rows.count() == len(preview["files"]),

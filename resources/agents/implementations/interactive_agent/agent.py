@@ -340,7 +340,12 @@ class InteractiveAgent(BaseAgent):
             )
             if pending["missing"]:
                 p = pending["missing"][0]
-                yield {"event": "content", "data": {"text": f"请提供 **{p['name']}** ({p.get('desc', '')}) 的值。"}}
+                _hint = ""
+                if (p.get("name") or "").lower() in ("dataset_id", "dataset", "data_id", "dir_id"):
+                    # 数据集参数追问时给出真实候选（复用统一 hint），
+                    # 避免用户凭空猜名字又被判不存在。
+                    _hint = "\n" + self._dataset_hint("", "not_found", [])
+                yield {"event": "content", "data": {"text": f"请提供 **{p['name']}** ({p.get('desc', '')}) 的值。{_hint}"}}
                 return
             self._pending_calls.pop(session_key, None)
             matched_tool = {"id": pending["tool_id"], "name": pending["tool_name"]}
@@ -529,9 +534,8 @@ class InteractiveAgent(BaseAgent):
             # 记录执行前的数据集 ID 列表，用于检测新注册的数据集
             datasets_before = set()
             try:
-                from core.resource.registry.data_registry import DataRegistry
-                dr = DataRegistry()
-                datasets_before = {d.get("id") for d in dr._read()}
+                from core.resource.registry.data_registry import read_merged_entries
+                datasets_before = {d.get("id") for d in read_merged_entries()}
             except Exception:
                 pass
 
@@ -587,9 +591,8 @@ class InteractiveAgent(BaseAgent):
                 # 检测工具执行过程中是否注册了新数据集
                 registered_dataset_id = None
                 try:
-                    from core.resource.registry.data_registry import DataRegistry
-                    dr = DataRegistry()
-                    datasets_after = {d.get("id") for d in dr._read()}
+                    from core.resource.registry.data_registry import read_merged_entries
+                    datasets_after = {d.get("id") for d in read_merged_entries()}
                     new_ids = datasets_after - datasets_before
                     if new_ids:
                         registered_dataset_id = list(new_ids)[0]
@@ -603,32 +606,48 @@ class InteractiveAgent(BaseAgent):
                 if not registered_dataset_id:
                     registered_dataset_id = tool_result.get("dataset_id") or tool_result.get("registered_dataset_id")
 
+                # 工具返回 task_request → 转成长任务（平台现成机制）。
+                # 只有成功结果才提交；提交失败时 submit_task_result 会降级为 failed 文本，
+                # 不阻断后续回复。
+                _td = tool_result.get("data", {}) if isinstance(tool_result, dict) else {}
+                if _ok and isinstance(_td, dict) and isinstance(_td.get("task_request"), dict):
+                    tool_result = self.submit_task_result(tool_result, matched_tool)
+
                 # title 与 summary 按成功/失败区分，避免失败时仍显示"工具执行"
                 _result_title = f"工具执行: {matched_tool['name']}" if _ok else f"工具执行失败: {matched_tool['name']}"
                 _result_summary = tool_result.get("message") or (
                     "工具未返回有效结果" if not tool_result
                     else json.dumps(tool_result, ensure_ascii=False, default=str)[:200]
                 )
+                _card_type = str(tool_result.get("card_type") or "result-summary")
+                if _card_type == "task-progress":
+                    # 长任务：把 task/task_id 放到卡片 data 顶层，供 TaskProgressCard 轮询。
+                    _card_data = {**tool_result.get("data", {}),
+                                  "tool_id": matched_tool["id"],
+                                  "target_card_id": exec_op_id}
+                else:
+                    _card_data = {
+                        "tool_id": matched_tool["id"],
+                        "result": tool_result,
+                        "registered_dataset_id": registered_dataset_id,
+                        # 回灌目标：确认门执行卡（card_id=op_id）。前端把本卡
+                        # 合并进执行卡展示，不再单独渲染一张结果卡。
+                        "target_card_id": exec_op_id,
+                    }
                 yield {
                     "event": "card",
                     "data": {
-                        "type": "result-summary",
+                        "type": _card_type,
                         "title": _result_title,
                         "summary": _result_summary,
-                        "data": {
-                            "tool_id": matched_tool["id"],
-                            "result": tool_result,
-                            "registered_dataset_id": registered_dataset_id,
-                            # 回灌目标：确认门执行卡（card_id=op_id）。前端把本卡
-                            # 合并进执行卡展示，不再单独渲染一张结果卡。
-                            "target_card_id": exec_op_id,
-                        },
+                        "data": _card_data,
                     },
                 }
-                # 图片/表格/文件 → 直接结束，不调 LLM（前端已有渲染器）。
+                # 图片/表格/文件/long-task → 直接结束，不调 LLM（前端已有渲染器）。
                 # 失败不能静默：卡片上的报错是给机器看的，用户还需要一句
                 # 「哪里不对、下一步怎么办」，否则对话停在一张红灯卡片上。
-                if _ok and tool_result.get("output_format") in ("image", "table", "file"):
+                if _ok and (tool_result.get("output_format") in ("image", "table", "file", "task")
+                            or _card_type == "task-progress"):
                     return
                 if not _ok:
                     yield {"event": "content", "data": {
@@ -2130,6 +2149,10 @@ class InteractiveAgent(BaseAgent):
         # 再对着真实注册表校验。曾把整句「数据集就用 etf-90d-ohlcv」写进
         # dataset_id，工具随后报「数据集不存在」。
         if (name or "").lower() in ("dataset_id", "dataset", "data_id", "dir_id"):
+            # 绝对路径目录原样采纳（工具规格写明支持），工具侧再校验归属
+            abs_dir = self._absolute_dataset_dir(val)
+            if abs_dir:
+                return {name: abs_dir}
             cand, status, candidates = self._pick_dataset_id(val)
             if cand:
                 return {name: cand}
@@ -2145,14 +2168,32 @@ class InteractiveAgent(BaseAgent):
         if not dataset_id:
             return None
         try:
-            from core.resource.registry.data_registry import DataRegistry
-            for e in DataRegistry()._read():
+            from core.resource.registry.data_registry import read_merged_entries
+            for e in read_merged_entries():
                 if str(e.get("id")) == str(dataset_id) and e.get("status") == "active":
                     dp = str(e.get("data_path") or "")
                     if dp and Path(dp).is_dir():
                         return dp
         except Exception:
             pass
+        return None
+
+    @staticmethod
+    def _absolute_dataset_dir(value: object) -> str | None:
+        """绝对路径形式的数据集目录原样返回；不像目录就返回 None。
+
+        视觉类工具的规格写的是「数据集名称 / id / 绝对路径」，工具侧
+        ``_resolve_dataset`` 也支持（会再校验该路径确实注册在当前用户名下）。
+        Agent 这里只做形态判别，免得把绝对路径丢进 ``_pick_dataset_id``
+        那套 id/name 精确匹配里被直接判成「未命中」。
+        """
+        from pathlib import Path
+        try:
+            p = Path(str(value or "").strip()).expanduser()
+        except (TypeError, ValueError):
+            return None
+        if p.is_absolute() and p.is_dir():
+            return str(p)
         return None
 
     @staticmethod
@@ -2187,8 +2228,8 @@ class InteractiveAgent(BaseAgent):
         if ref is not None and not ref[1]:
             s = ref[0]
         try:
-            from core.resource.registry.data_registry import DataRegistry
-            entries = DataRegistry()._read()
+            from core.resource.registry.data_registry import read_merged_entries
+            entries = read_merged_entries()
         except Exception:
             entries = []
         entries = [e for e in entries if e.get("id")]
@@ -2247,9 +2288,20 @@ class InteractiveAgent(BaseAgent):
     @staticmethod
     def _dataset_hint(val: str, status: str, candidates: list[dict]) -> str:
         """生成数据集未命中/重名的用户提示（候选只作提示，绝不自动选中）。"""
+        # val 为空（初次追问场景）→ 列出真实数据集供用户选择，避免凭空猜名
+        if not val and not candidates:
+            try:
+                from core.resource.registry.data_registry import read_merged_entries
+                entries = read_merged_entries()[:8]
+                candidates = [{"name": str(e.get("name") or ""), "id": str(e.get("id") or "")}
+                              for e in entries if e.get("id")]
+            except Exception:
+                candidates = []
         lines = []
         if status == "ambiguous":
             lines.append(f"找到多个名为「{val}」的数据集，请回复其中一个 **id** 指定：")
+        elif not val:
+            lines.append("当前数据空间中可用的数据集（名称 : id）：")
         else:
             lines.append(f"没有找到名为「{val}」的数据集（请检查名称是否完全一致）。")
             if candidates:
@@ -2267,8 +2319,8 @@ class InteractiveAgent(BaseAgent):
     @staticmethod
     def _known_dataset_ids() -> list[str]:
         try:
-            from core.resource.registry.data_registry import DataRegistry
-            return [str(e.get("id")) for e in DataRegistry()._read() if e.get("id")]
+            from core.resource.registry.data_registry import read_merged_entries
+            return [str(e.get("id")) for e in read_merged_entries() if e.get("id")]
         except Exception:
             return []
 
@@ -2289,6 +2341,20 @@ class InteractiveAgent(BaseAgent):
         # 「CSV/目录」等字样，按关键词会被误判成路径，随后解析不到真实文件
         # 被丢掉，工具反而报「参数不足」。这类参数原样透传给工具。
         if name in ("dataset_id", "dataset", "data_id", "dir_id"):
+            return False
+        # 模型 name/id 是模型空间里的逻辑标识，不是文件路径。
+        # 提示语常含「权重文件」「路径」等词（如"不传新权重路径"），
+        # 若按关键词判定会把 model 当路径参数，导致用户传 id 时被要求找真实文件。
+        if name in ("model", "base_model", "model_id", "vision_model"):
+            return False
+        # 服务商名是枚举值（deepseek / doubao / openai …），不是文件路径。
+        #
+        # 这是补丁不是根治：param_meta 没有「路径」类型，这里只能按参数名和
+        # 说明文字猜，说明里出现「图像 / 文件 / 目录」就会被误判。全仓还有
+        # 一批同类参数（req、n、dataset_name 等）靠下游的标量兜底侥幸跑通，
+        # 逐个加白名单只会越加越长。根治要给 param_meta 加显式类型，属于
+        # 规范变更，需先改文档再改代码。
+        if name == "provider":
             return False
         return (
             any(kw in desc for kw in ("文件", "路径", "目录", "pdf", "图片", "图像", "csv", "文档"))
@@ -2447,12 +2513,18 @@ class InteractiveAgent(BaseAgent):
         a = answer.strip()
         a_lower = a.lower()
 
-        # 1. 按编号选择：1 / 第1个 / 模式1
-        num_matches = re.findall(r"\d+", a)
-        if num_matches:
-            idx = int(num_matches[0])
-            if 1 <= idx <= len(modes):
-                return modes[idx - 1]
+        # 1. 按编号选择：仅接受明确的选模式语境，避免把消息里的无关数字
+        #    （如 "Test04 YOLO训练" 里的 04）误判成模式编号。
+        #    可接受："3" / "第3个" / "模式3" / "选3"
+        idx = None
+        if re.fullmatch(r"\d{1,2}", a):
+            idx = int(a)
+        else:
+            m_num = re.search(r"(?:第|模式\s*|选\s*)(\d{1,2})\s*(?:个|项)?", a)
+            if m_num:
+                idx = int(m_num.group(1))
+        if idx is not None and 1 <= idx <= len(modes):
+            return modes[idx - 1]
 
         # 2. 按模式 id 精确匹配
         for m in modes:
@@ -2543,6 +2615,20 @@ class InteractiveAgent(BaseAgent):
                     if resolved:
                         params[name] = resolved
                     # 路径解析不到就不填，交给引导流程要用户提供真实文件
+                elif (name or "").lower() in ("dataset_id", "dataset", "data_id", "dir_id"):
+                    # 数据集类参数必须过真实注册表校验（复用 _pick_dataset_id）：
+                    # LLM 初次抽取常把任务描述里的词当数据集名（如"香菇蘑菇测试，数据清洗"
+                    # → dataset=香菇蘑菇测试），直接采纳会让工具报"数据集不存在"。
+                    # 精确命中才填 id；重名/未命中一律不填 → 交给 _check_missing_params
+                    # 用 _dataset_hint 追问用户，绝不猜。
+                    # 绝对路径目录例外：规格写明了支持，原样传下去由工具校验。
+                    abs_dir = self._absolute_dataset_dir(val)
+                    if abs_dir:
+                        params[name] = abs_dir
+                        continue
+                    cand, _status, _candidates = self._pick_dataset_id(str(val))
+                    if cand:
+                        params[name] = cand
                 else:
                     params[name] = val
         except Exception:
@@ -2635,7 +2721,7 @@ class InteractiveAgent(BaseAgent):
         paths = []
         try:
             from pathlib import Path
-            from core.resource.registry.data_registry import DataRegistry
+            from core.resource.registry.data_registry import read_merged_entries
             project_root = Path(__file__).resolve().parent.parent.parent.parent.parent
 
             for att in attachments:
@@ -2672,7 +2758,7 @@ class InteractiveAgent(BaseAgent):
 
                 # 方式2: 已注册数据集 ID（历史客户端通道）
                 if ds_id:
-                    for e in DataRegistry()._read():
+                    for e in read_merged_entries():
                         if e["id"] == ds_id and e.get("status") == "active":
                             data_path = e.get("data_path", "")
                             if data_path:

@@ -93,7 +93,10 @@ def _string_constants(tree: ast.AST):
 # 匹配用宽松归一化（去 -_. 后前缀互含），复用 deps.PIP_NAME_MAP 做
 # import 名 → pip 包名转换（cv2→opencv-python-headless 等）。
 
-_PLATFORM_MODULES: frozenset[str] = frozenset({"core"})
+# core 与 resources 都是随仓库分发的平台包：前者是平台实现，后者含内置工具
+# 与共享实现（resources/tools/_vision、_academic）。工具按包路径引用它们
+# 不属于「第三方依赖」，不该逼工具在 requirements.txt 里编一个包名出来。
+_PLATFORM_MODULES: frozenset[str] = frozenset({"core", "resources"})
 
 
 def check_undeclared_imports(code: str, requirements_text: str | None) -> list[str]:

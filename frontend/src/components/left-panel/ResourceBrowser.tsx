@@ -316,15 +316,31 @@ export function ResourceBrowser() {
     if (resource.type === 'data') {
       const ok = await confirmDialog({
         title: `删除数据集「${resource.name}」？`,
-        description: '注册信息与引用将一并移除，托管目录内的数据文件会被清除。',
+        description: '注册信息、规范文档与平台保存的数据文件会一并删除；'
+          + '你自己电脑上用于上传的原始文件夹不受影响。',
         confirmText: '删除',
         danger: true,
       })
       if (!ok) return
       try {
-        await fetch(`/api/data/${resource.id}`, { method: 'DELETE' })
+        const res = await fetch(`/api/data/${encodeURIComponent(resource.id)}`, { method: 'DELETE' })
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}))
+          await alertDialog('删除失败', body.detail || `HTTP ${res.status}`)
+          return
+        }
+        const result = await res.json().catch(() => ({}))
+        // 文件没被删（目录被其他数据集共用 / 不在托管范围）时明确告知，
+        // 否则用户会以为磁盘已清干净
+        if (result.files_removed === false && result.files_kept_reason) {
+          await alertDialog('已注销数据集', String(result.files_kept_reason))
+        }
+        // 清掉预览态：否则右栏会继续显示已删数据集的文件清单
+        useResourceStore.getState().setPreviewFiles('', [])
         fetchDatasetsFromApi()
-      } catch { /* ignore */ }
+      } catch (e) {
+        await alertDialog('删除失败', e instanceof Error ? e.message : String(e))
+      }
       return
     }
     // 模型：确认后彻底删除

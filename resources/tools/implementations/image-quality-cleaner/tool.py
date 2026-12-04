@@ -96,9 +96,40 @@ def _resolve_path(path: str) -> str:
 
 # === 头部结束，以下由 LLM 生成 ===
 
-IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"}
+from resources.tools._yolo.datasets import (
+    CfgError as _CfgError,
+    entry_path as _entry_path,
+    list_datasets as _list_datasets,
+    resolve_dataset as _resolve_dataset,
+    work_base as _work_base,
+    work_id_of as _work_id,
+    read_names as _read_names,
+    write_data_yaml as _write_data_yaml,
+    place as _place,
+    entry_of as _entry_of,
+    register_work as _register_work,
+    ensure_work_copy as _ensure_work_copy,
+    shallow_images as _shallow_images,
+    iter_images as _iter_images,
+    within as _within,
+    label_candidates as _label_candidates,
+    find_label as _find_label,
+    scan_pairs as _scan_pairs,
+)
+
+import shutil
+
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"}
+WORK_SUFFIX = "--work"
+EXCLUDED_DIR = "_excluded"
+REJECTED_SUBDIR = "rejected"
+REPORTS_DIR = "_reports"
+RESTORE_FILE = "restore.json"
 
 
+
+
+# ── 参数解析 ──
 def _as_float(value, default: float) -> float:
     try:
         v = float(value)
@@ -107,220 +138,475 @@ def _as_float(value, default: float) -> float:
         return default
 
 
-def _quality_check(image: Image.Image, cfg: dict) -> tuple[bool, str, dict]:
-    """按规则判定图像质量。返回 (是否保留, 剔除原因, 统计信息)。"""
+def _as_bool(value, default: bool = True) -> bool:
+    if value is None:
+        return default
+    s = str(value).strip().lower()
+    if s in ("", "none"):
+        return default
+    return s not in ("false", "0", "no", "off")
+
+
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _stamp() -> str:
+    return time.strftime("%Y%m%d%H%M%S")
+
+
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path, default):
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    return default
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def _has_boxes(label_path) -> bool:
+    try:
+        if label_path is None or not label_path.is_file():
+            return False
+        return bool(label_path.read_text(encoding="utf-8", errors="replace").strip())
+    except OSError:
+        return False
+
+
+# ── 质量判定 ──
+def _quality_check(image: Image.Image, cfg: dict) -> tuple:
+    """返回 (是否保留, 命中的规则, 原因, 统计)。"""
     w, h = image.size
     stats = {"width": w, "height": h}
 
-    # 1) 尺寸下限：小于阈值的图对训练无意义
-    if w < cfg["min_size"] or h < cfg["min_size"]:
-        return False, f"尺寸过小 {w}x{h} < {cfg['min_size']}", stats
+    if min(w, h) < cfg["min_size"]:
+        return False, "size_too_small", f"尺寸过小 {w}x{h} < {cfg['min_size']}", stats
 
-    # 2) 灰度统计：亮度异常 / 低信息量（纯色或接近纯色）
     gray = image.convert("L")
     stat = ImageStat.Stat(gray)
     mean, stddev = stat.mean[0], stat.stddev[0]
     stats["brightness"] = round(mean, 2)
     stats["contrast"] = round(stddev, 2)
     if mean < cfg["min_brightness"]:
-        return False, f"画面过暗 亮度均值 {mean:.1f} < {cfg['min_brightness']}", stats
+        return False, "too_dark", f"画面过暗 亮度均值 {mean:.1f} < {cfg['min_brightness']}", stats
     if mean > cfg["max_brightness"]:
-        return False, f"画面过亮 亮度均值 {mean:.1f} > {cfg['max_brightness']}", stats
+        return False, "too_bright", f"画面过亮 亮度均值 {mean:.1f} > {cfg['max_brightness']}", stats
     if stddev < cfg["min_contrast"]:
-        return False, f"信息量过低 灰度标准差 {stddev:.1f} < {cfg['min_contrast']}", stats
+        return False, "low_contrast", f"信息量过低 灰度标准差 {stddev:.1f} < {cfg['min_contrast']}", stats
 
-    # 3) 模糊检测：Laplacian 方差。用 PIL FIND_EDGES 近似，避免引入 numpy 依赖。
-    #    边缘图灰度均值越低说明高频分量越少，画面越模糊。
     edges = ImageStat.Stat(gray.filter(ImageFilter.FIND_EDGES)).mean[0]
     stats["edge_score"] = round(edges, 2)
     if edges < cfg["min_edge"]:
-        return False, f"画面模糊 边缘强度 {edges:.1f} < {cfg['min_edge']}", stats
+        return False, "blur", f"画面模糊 边缘强度 {edges:.1f} < {cfg['min_edge']}", stats
 
-    return True, "", stats
+    return True, "", "", stats
+
+
+def _label_warnings(label_path, w: int, h: int) -> list:
+    """标签只做体检，不改图；越界/零宽高只告警。"""
+    if label_path is None:
+        return []
+    issues = []
+    try:
+        text = label_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return issues
+    for idx, line in enumerate(text.splitlines(), 1):
+        parts = line.split()
+        if not parts:
+            continue
+        if len(parts) != 5:
+            issues.append(f"第 {idx} 行字段数={len(parts)}")
+            continue
+        try:
+            cid = int(float(parts[0]))
+            x, y, bw, bh = (float(v) for v in parts[1:])
+        except ValueError:
+            issues.append(f"第 {idx} 行无法解析")
+            continue
+        if cid < 0:
+            issues.append(f"第 {idx} 行类别 id 为负: {cid}")
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            issues.append(f"第 {idx} 行中心点越界: {x},{y}")
+        if bw <= 0 or bh <= 0:
+            issues.append(f"第 {idx} 行宽高非正: {bw},{bh}")
+        elif bw * w < 1 or bh * h < 1:
+            issues.append(f"第 {idx} 行框小于 1 像素")
+    return issues
+
+
+# ── 剔除：移动而非删除 ──
+def _unique_dst(dst: Path) -> Path:
+    if not dst.exists():
+        return dst
+    n = 1
+    while True:
+        cand = dst.with_name(f"{dst.stem}__{n}{dst.suffix}")
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+def _move_to_excluded(img: Path, lbl, work: Path, rule: str, restore_items: list) -> Path:
+    ex_img_dir = work / EXCLUDED_DIR / REJECTED_SUBDIR / "images"
+    ex_lbl_dir = work / EXCLUDED_DIR / REJECTED_SUBDIR / "labels"
+    ex_img_dir.mkdir(parents=True, exist_ok=True)
+    ex_lbl_dir.mkdir(parents=True, exist_ok=True)
+
+    dst_img = _unique_dst(ex_img_dir / img.name)
+    os.replace(img, dst_img)
+    rel_img = str(img.relative_to(work)) if img.is_relative_to(work) else img.name
+
+    rel_lbl = ""
+    if lbl is not None and lbl.is_file():
+        dst_lbl = _unique_dst(ex_lbl_dir / f"{dst_img.stem}.txt")
+        os.replace(lbl, dst_lbl)
+        rel_lbl = str(lbl.relative_to(work)) if lbl.is_relative_to(work) else f"labels/{lbl.name}"
+
+    restore_items.append({"stem": dst_img.stem, "from": rel_img, "label_from": rel_lbl,
+                          "rule": rule, "at": _now_iso()})
+    return dst_img
+
+
+def _load_restore(work: Path) -> dict:
+    data = _read_json(work / EXCLUDED_DIR / RESTORE_FILE, {"version": 1, "items": []})
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return {"version": 1, "items": []}
+    return data
+
+
+# ── 主流程 ──
+def _build_cfg(kwargs) -> dict:
+    cfg = {
+        "min_size": int(_as_float(kwargs.get("min_size"), 64)),
+        "min_brightness": _as_float(kwargs.get("min_brightness"), 35.0),
+        "max_brightness": _as_float(kwargs.get("max_brightness"), 215.0),
+        # 默认阈值放宽：edge 3~6 多为「边缘少但清晰」的正常图（如平滑表面、干净背景），
+        # 不应判模糊；contrast 12~20 同理。宁可少量真模糊图混入，也不误杀可用数据。
+        "min_contrast": _as_float(kwargs.get("min_contrast"), 12.0),
+        "min_edge": _as_float(kwargs.get("min_edge"), 3.0),
+        "dedupe": _as_bool(kwargs.get("dedupe"), True),
+        "normalize_exif": _as_bool(kwargs.get("normalize_exif"), True),
+    }
+    cfg["min_size"] = max(16, min(cfg["min_size"], 4096))
+    return cfg
+
+
+def _count_states(pairs: list) -> dict:
+    labeled = empty = unlabeled = 0
+    for _, lbl in pairs:
+        if lbl is None:
+            unlabeled += 1
+        elif _has_boxes(lbl):
+            labeled += 1
+        else:
+            empty += 1
+    return {"labeled": labeled, "empty": empty, "unlabeled": unlabeled}
+
+
+def _mode_check(kwargs) -> dict:
+    entry, src = _resolve_dataset(kwargs.get("dataset"))
+    cfg = _build_cfg(kwargs)
+    pairs = _scan_pairs(src)
+    if not pairs:
+        raise _CfgError("数据集里没有找到图片文件")
+
+    states = _count_states(pairs)
+    rejected, warnings, seen = [], [], {}
+    for img, lbl in pairs:
+        try:
+            with Image.open(img) as raw:
+                image = ImageOps.exif_transpose(raw) if cfg["normalize_exif"] else raw
+                if image.mode not in ("RGB", "L"):
+                    image = image.convert("RGB")
+                image.load()
+            ok, rule, reason, stats = _quality_check(image, cfg)
+            if ok and cfg["dedupe"]:
+                digest = hashlib.sha256(img.read_bytes()).hexdigest()
+                dup = seen.get(digest)
+                if dup:
+                    ok, rule, reason = False, "duplicate", f"与 {dup} 内容完全一致"
+                else:
+                    seen[digest] = img.name
+            if not ok:
+                rejected.append({"stem": img.stem, "file": img.name, "rule": rule,
+                                 "reason": reason, "stats": stats})
+                continue
+            for issue in _label_warnings(lbl, stats.get("width", 0), stats.get("height", 0))[:3]:
+                warnings.append({"stem": img.stem, "type": "label_issue", "detail": issue})
+        except Exception as exc:  # noqa: BLE001 - 单张异常不影响整批
+            rejected.append({"stem": img.stem, "file": img.name, "rule": "unreadable",
+                             "reason": f"读取失败: {exc}", "stats": {}})
+
+    report = {"mode": "check", "dataset": entry.get("id"), "data_path": str(src),
+              "rules": cfg, "states": states, "total": len(pairs),
+              "would_keep": len(pairs) - len(rejected), "would_reject": len(rejected),
+              "rejected": rejected, "warnings": warnings[:200],
+              "generated_at": _now_iso()}
+    report_path = _out_dir("reports") / f"clean_check_{entry.get('id') or src.name}_{_stamp()}.json"
+    _write_json(report_path, report)
+
+    by_rule = {}
+    for item in rejected:
+        by_rule[item["rule"]] = by_rule.get(item["rule"], 0) + 1
+    detail = "、".join(f"{k} {v} 张" for k, v in sorted(by_rule.items())) or "无命中"
+    msg = (f"预检完成：共 {len(pairs)} 张（有标签 {states['labeled']}、空标签 {states['empty']}、"
+           f"无标签 {states['unlabeled']}），按当前规则将剔除 {len(rejected)} 张（{detail}）。"
+           f"未改动任何文件。")
+
+    return {"status": "success",
+            "message": msg,
+            "output_format": "text",
+            "data": {"text": msg,
+                     "dataset_id": entry.get("id"), "data_path": str(src),
+                     "report_path": str(report_path), "total": len(pairs),
+                     "would_keep": len(pairs) - len(rejected), "would_reject": len(rejected),
+                     "states": states, "by_rule": by_rule}}
+
+
+def _mode_clean(kwargs) -> dict:
+    entry, src = _resolve_dataset(kwargs.get("dataset"))
+    cfg = _build_cfg(kwargs)
+    work_entry, work = _ensure_work_copy(entry, src)
+
+    pairs = _scan_pairs(work)
+    if not pairs:
+        raise _CfgError("副本里没有找到图片文件")
+
+    states = _count_states(pairs)
+    restore = _load_restore(work)
+    keep, rejected, warnings, seen, errors = [], [], [], {}, []
+    pending_writes = 0
+
+    for img, lbl in pairs:
+        try:
+            with Image.open(img) as raw:
+                has_rotation = False
+                if cfg["normalize_exif"]:
+                    orient = raw.getexif().get(274, 1) if hasattr(raw, "getexif") else 1
+                    has_rotation = orient not in (None, 1)
+                    image = ImageOps.exif_transpose(raw) if has_rotation else raw
+                else:
+                    image = raw
+                if image.mode not in ("RGB", "L"):
+                    image = image.convert("RGB")
+                image.load()
+
+                ok, rule, reason, stats = _quality_check(image, cfg)
+                if ok and cfg["dedupe"]:
+                    digest = hashlib.sha256(img.read_bytes()).hexdigest()
+                    dup = seen.get(digest)
+                    if dup:
+                        ok, rule, reason = False, "duplicate", f"与 {dup} 内容完全一致"
+                    else:
+                        seen[digest] = img.name
+
+                if ok:
+                    # EXIF 旋转需要真正写盘时才重编码；否则一个字节都不动
+                    if has_rotation:
+                        _rewrite_exif(img)
+                    keep.append(img)
+                    for issue in _label_warnings(lbl, stats.get("width", 0), stats.get("height", 0))[:3]:
+                        warnings.append({"stem": img.stem, "type": "label_issue", "detail": issue})
+                    continue
+
+                excluded_path = _move_to_excluded(img, lbl, work, rule, restore["items"])
+                rejected.append({"stem": img.stem, "rule": rule, "reason": reason,
+                                 "stats": stats, "path": str(excluded_path.resolve())})
+                pending_writes += 1
+                if pending_writes >= 25:
+                    _write_json(work / EXCLUDED_DIR / RESTORE_FILE, restore)
+                    pending_writes = 0
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc).lower()
+            decode_failed = (
+                type(exc).__name__ in ("UnidentifiedImageError", "TruncatedFileError")
+                or "truncated" in msg
+                or "cannot identify image" in msg
+                or "broken data stream" in msg
+            )
+            if decode_failed:
+                rejected.append({"stem": img.stem, "rule": "unreadable",
+                                 "reason": f"图片无法解码: {exc}", "stats": {}})
+                try:
+                    excluded_path = _move_to_excluded(img, lbl, work, "unreadable", restore["items"])
+                    rejected[-1]["path"] = str(excluded_path.resolve())
+                except OSError as mv_err:
+                    errors.append({"stem": img.stem, "error": f"移出失败: {mv_err}"})
+            else:
+                # 读取/处理异常（文件占用、权限、代码问题）不等于图片不合格：
+                # 保留原文件，只记录，避免把好数据挪走
+                errors.append({"stem": img.stem, "error": str(exc)[:200]})
+
+    _write_json(work / EXCLUDED_DIR / RESTORE_FILE, restore)
+
+    report = {"mode": "clean", "dataset": work_entry.get("id"), "data_path": str(work),
+              "source_id": entry.get("id"), "rules": cfg, "states": states,
+              "total": len(pairs), "kept": len(keep), "rejected": len(rejected),
+              "rejected_items": rejected, "errors": errors,
+              "warnings": warnings[:500],
+              "generated_at": _now_iso()}
+    report_path = work / REPORTS_DIR / "clean_report.json"
+    _write_json(report_path, report)
+
+    if not keep:
+        return {"status": "failed",
+                "message": f"全部 {len(pairs)} 张图片均未通过清洗，详见 {report_path}",
+                "output_format": "text",
+                "data": {"dataset_id": work_entry.get("id"), "report_path": str(report_path),
+                         "total": len(pairs), "kept": 0, "rejected": len(rejected)}}
+
+    by_rule = {}
+    for item in rejected:
+        by_rule[item["rule"]] = by_rule.get(item["rule"], 0) + 1
+    detail = "、".join(f"{k} {v} 张" for k, v in sorted(by_rule.items())) or "无"
+
+    return {"status": "success",
+            "message": (f"清洗完成：{len(pairs)} 张输入，保留 {len(keep)} 张，剔除 {len(rejected)} 张（{detail}）。"
+                        f"剔除文件在 {EXCLUDED_DIR}/{REJECTED_SUBDIR}/，可用 mode=restore 还原。"
+                        + (f" 另有 {len(errors)} 张处理异常、已保留原文件。" if errors else "")),
+            "output_format": "image",
+            "data": {
+                # 预览优先展示「被剔除的图」，让用户能直观确认清洗是否合理；
+                # 无剔除时回退展示第一张保留图。
+                "image_path": (rejected[0]["path"] if rejected and rejected[0].get("path")
+                               else str(keep[0].resolve())),
+                "rejected_image_paths": [r["path"] for r in rejected if r.get("path")][:20],
+                "dataset_id": work_entry.get("id"),
+                "data_path": str(work.resolve()),
+                "report_path": str(report_path.resolve()),
+                "excluded_path": str((work / EXCLUDED_DIR / REJECTED_SUBDIR).resolve()),
+                "total": len(pairs), "kept": len(keep), "rejected": len(rejected),
+                "errors": errors[:20],
+                "states": states, "by_rule": by_rule,
+                "label_count": sum(1 for img in keep if _find_label(img, work))}}
+
+
+def _mode_restore(kwargs) -> dict:
+    entry, src = _resolve_dataset(kwargs.get("dataset"))
+    work_entry, work = _ensure_work_copy(entry, src)
+    restore = _load_restore(work)
+    items = restore.get("items") or []
+    if not items:
+        return {"status": "failed", "message": "没有可还原的记录（restore.json 为空）",
+                "output_format": "text", "data": {}}
+
+    restored, skipped = 0, []
+    remaining = []
+    for item in items:
+        rel_img = str(item.get("from") or "")
+        rel_lbl = str(item.get("label_from") or "")
+        ex_img = work / EXCLUDED_DIR / REJECTED_SUBDIR / "images" / Path(rel_img).name
+        ex_lbl = work / EXCLUDED_DIR / REJECTED_SUBDIR / "labels" / Path(rel_lbl).name if rel_lbl else None
+        if not ex_img.is_file():
+            skipped.append({"stem": item.get("stem"), "reason": "原图已不在隔离目录"})
+            continue
+        dst_img = work / rel_img
+        if dst_img.exists():
+            skipped.append({"stem": item.get("stem"), "reason": "目标位置已被占用"})
+            remaining.append(item)
+            continue
+        dst_img.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(ex_img, dst_img)
+        if ex_lbl is not None and ex_lbl.is_file():
+            dst_lbl = work / rel_lbl
+            dst_lbl.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(ex_lbl, dst_lbl)
+        restored += 1
+
+    _write_json(work / EXCLUDED_DIR / RESTORE_FILE, {"version": 1, "items": remaining})
+
+    msg = f"还原完成：{restored} 张已移回，{len(skipped)} 张跳过"
+    return {"status": "success" if restored else "failed",
+            "message": msg,
+            "output_format": "text",
+            "data": {"text": msg, "dataset_id": work_entry.get("id"), "restored": restored,
+                     "skipped": skipped[:50], "remaining": len(remaining)}}
+
+
+def _rewrite_exif(img: Path) -> None:
+    """按 EXIF 方向重编码，写临时文件再替换。
+
+    不能直接 ``save`` 到 ``img``：工作副本与源数据集共用 inode（``place()``
+    优先 ``os.link``），原地写会把源图一起截断重写，且不可逆——违背工具文档
+    承诺的「原始数据集只读」。
+
+    替换放在 ``with`` 之外：Windows 上原图句柄未释放时 ``os.replace`` 会报
+    ``PermissionError``。重编码失败时清掉半截临时文件，不让它留在副本里。
+    """
+    tmp = img.with_name(img.name + ".tmp")
+    try:
+        with Image.open(img) as fix_src:
+            fixed = ImageOps.exif_transpose(fix_src)
+            if fixed.mode != "RGB":
+                fixed = fixed.convert("RGB")
+            fixed.save(tmp, format="JPEG", quality=95)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, img)
 
 
 def execute(**kwargs) -> dict[str, Any]:
     try:
-        dataset_name = str(kwargs.get("dataset") or "").strip()
-        output_dataset = str(kwargs.get("output_dataset") or "").strip()
-        if not dataset_name or not output_dataset:
-            return {"status": "failed",
-                    "message": "缺少必要参数 dataset, output_dataset"}
-
-        # ── 清洗规则（保守默认值；阈值均可覆盖）──
-        cfg = {
-            "min_size": int(_as_float(kwargs.get("min_size"), 64)),
-            "min_brightness": _as_float(kwargs.get("min_brightness"), 35.0),
-            "max_brightness": _as_float(kwargs.get("max_brightness"), 215.0),
-            "min_contrast": _as_float(kwargs.get("min_contrast"), 20.0),
-            "min_edge": _as_float(kwargs.get("min_edge"), 6.0),
-            # 精确去重：按文件字节 MD5 判定。dHash 近似去重在同场景不同图上
-            # 误判率过高（实测误杀 8/86），不作为剔除依据。
-            "dedupe": str(kwargs.get("dedupe", "true")).strip().lower() not in ("false", "0", "no"),
-            "normalize_exif": str(kwargs.get("normalize_exif", "true")).strip().lower() not in ("false", "0", "no"),
-            "max_edge": int(_as_float(kwargs.get("max_edge"), 0)),  # 0=不缩放
-        }
-        cfg["min_size"] = max(16, min(cfg["min_size"], 4096))
-
-        # ── 1. 获取源数据集 ──
-        ds_resp = _call_api("api-data-get", name=dataset_name)
-        dataset_info = (ds_resp or {}).get("dataset")
-        if not dataset_info:
-            return {"status": "failed", "message": "数据集不存在或无法访问"}
-        data_path_src = dataset_info.get("data_path") or dataset_info.get("path")
-        if not data_path_src or not Path(data_path_src).is_dir():
-            return {"status": "failed", "message": "数据集不存在或无法访问"}
-        src_dir = Path(data_path_src)
-
-        # 只扫描数据集根目录（标注工具的 labeled/ 可视化子目录不参与训练）
-        img_files = sorted(
-            f for f in src_dir.iterdir()
-            if f.is_file() and f.suffix.lower() in IMG_EXTS
-        )
-        if not img_files:
-            return {"status": "failed", "message": "数据集中没有找到图片文件"}
-
-        # ── 2. 建立产物目录 ──
-        # 数据集目录(dataset_dir)与留档目录(rejected_dir)必须分离：
-        # 只把通过清洗的图注册为数据集，坏图留在数据集目录之外，
-        # 否则前端预览会把被剔除的图也列进"清洗后数据集"，看起来像没洗。
-        timestamp = time.strftime("%Y%m%d%H%M%S")
-        target_dir = _DOWNLOADS_DIR / f"cleaned_{timestamp}"
-        dataset_dir = target_dir / "dataset"
-        images_dir = dataset_dir / "images"
-        labels_dir = dataset_dir / "labels"
-        rejected_dir = target_dir / "rejected"
-        for d in (images_dir, labels_dir, rejected_dir):
-            d.mkdir(parents=True, exist_ok=True)
-
-        kept: list[dict] = []
-        rejected: list[dict] = []
-        seen_md5: dict[str, str] = {}
-        total_size = 0
-        collected_formats: set[str] = set()
-
-        # ── 3. 逐张检查 ──
-        for src_path in img_files:
-            name = src_path.name
-            try:
-                with Image.open(src_path) as raw:
-                    if cfg["normalize_exif"]:
-                        image = ImageOps.exif_transpose(raw)
-                    else:
-                        image = raw.copy()
-                    if image.mode not in ("RGB", "L"):
-                        image = image.convert("RGB")
-                    image.load()
-
-                ok, reason, qstats = _quality_check(image, cfg)
-                if not ok:
-                    rejected.append({"file": name, "reason": reason, "stats": qstats})
-                    (rejected_dir / name).write_bytes(src_path.read_bytes())
-                    continue
-
-                # 精确去重：按文件字节 MD5。近似哈希在同场景不同图上误判率高，
-                # 只把内容完全一致的重复文件剔除，避免误删合法训练样本。
-                if cfg["dedupe"]:
-                    digest = hashlib.md5(src_path.read_bytes()).hexdigest()
-                    dup_of = seen_md5.get(digest)
-                    if dup_of:
-                        rejected.append({"file": name, "reason": f"重复文件，与 {dup_of} 内容一致",
-                                         "stats": qstats})
-                        (rejected_dir / name).write_bytes(src_path.read_bytes())
-                        continue
-                    seen_md5[digest] = name
-
-                # 可选等比缩放（最长边上限），保护原始分辨率默认不缩放
-                w, h = image.size
-                if cfg["max_edge"] > 0 and max(w, h) > cfg["max_edge"]:
-                    scale = cfg["max_edge"] / max(w, h)
-                    image = image.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
-
-                # 统一编号命名，保证 YOLO 训练时图像与标签一一对应
-                idx = len(kept) + 1
-                out_name = f"{idx:06d}.jpg"
-                out_path = images_dir / out_name
-                if image.mode != "RGB":
-                    image = image.convert("RGB")
-                image.save(out_path, format="JPEG", quality=95)
-
-                # 同步搬运已有的 YOLO 标签（若存在）：支持同名 .txt 与标框工具产物
-                label_src = src_dir / f"{src_path.stem}.txt"
-                if label_src.is_file():
-                    (labels_dir / f"{idx:06d}.txt").write_bytes(label_src.read_bytes())
-
-                kept.append({
-                    "source": name,
-                    "image": f"images/{out_name}",
-                    "label": f"labels/{idx:06d}.txt" if label_src.is_file() else "",
-                    "stats": qstats,
-                })
-                collected_formats.add("jpg")
-                if label_src.is_file():
-                    collected_formats.add("txt")
-            except Exception as e:
-                rejected.append({"file": name, "reason": f"读取/处理失败: {e!s}", "stats": {}})
-                try:
-                    (rejected_dir / name).write_bytes(src_path.read_bytes())
-                except Exception:
-                    pass
-
-        if not kept:
-            return {"status": "failed",
-                    "message": f"全部 {len(img_files)} 张图片均未通过清洗，详见报告"}
-
-        # ── 4. 写清洗报告（全部剔除决定可追溯）──
-        report = {
-            "source_dataset": dataset_name,
-            "output_dataset": output_dataset,
-            "rules": cfg,
-            "total": len(img_files),
-            "kept": len(kept),
-            "rejected": len(rejected),
-            "kept_items": kept,
-            "rejected_items": rejected,
-        }
-        # 报告放数据集目录内：用户点开清洗后数据集即可看到每张的丢弃原因；
-        # 被剔除的原图则留在数据集目录外的 rejected/，不污染预览与训练集。
-        report_path = dataset_dir / "clean_report.json"
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        # ── 5. 注册为训练数据集（只注册 dataset_dir，不含 rejected/）──
-        total_size = sum(f.stat().st_size for f in dataset_dir.rglob("*") if f.is_file())
-        dataset_id = f"{output_dataset}_{timestamp}"
-        raw_md = (f"图像清洗数据集，源数据集：{dataset_name}，"
-                  f"保留 {len(kept)}/{len(img_files)} 张，剔除 {len(rejected)} 张（原因见 clean_report.json），"
-                  f"规则：min_size={cfg['min_size']} dedupe={cfg['dedupe']}")
-        reg_resp = _call_api(
-            "api-data-register",
-            id=dataset_id,
-            name=output_dataset,
-            raw_md=raw_md,
-            data_path=str(dataset_dir),
-            file_count=len(kept),
-            total_size=total_size,
-            formats=sorted(collected_formats),
-        ) or {}
-        if reg_resp.get("status") == "failed":
-            return {"status": "failed",
-                    "message": f"数据集注册失败: {reg_resp.get('message', '')}"}
-
-        return {
-            "status": "success",
-            "message": (f"清洗完成：{len(img_files)} 张输入，保留 {len(kept)} 张，"
-                        f"剔除 {len(rejected)} 张"),
-            "output_format": "image",
-            "data": {
-                "image_path": str(images_dir / kept[0]["image"].split("/", 1)[1]),
-                "dataset_id": reg_resp.get("dataset_id", dataset_id),
-                "data_path": str(dataset_dir),
-                "rejected_path": str(rejected_dir),
-                "report_path": str(report_path),
-                "total": len(img_files),
-                "kept": len(kept),
-                "rejected": len(rejected),
-                "label_count": sum(1 for k in kept if k["label"]),
-            },
-        }
-    except Exception as e:
-        return {"status": "failed", "message": f"执行异常: {e!s}"}
+        mode = str(kwargs.get("mode") or "clean").strip().lower()
+        if mode in ("check", "dry_run", "dryrun", "preview"):
+            return _mode_check(kwargs)
+        if mode == "clean":
+            return _mode_clean(kwargs)
+        if mode == "restore":
+            return _mode_restore(kwargs)
+        return {"status": "failed", "message": f"未知模式: {mode}（可选 check / clean / restore）",
+                "output_format": "text", "data": {}}
+    except _CfgError as exc:
+        return {"status": "failed", "message": str(exc), "output_format": "text", "data": {}}
+    except Exception as exc:  # noqa: BLE001 - 工具边界必须兜住所有异常
+        return {"status": "failed", "message": f"执行异常: {exc}", "output_format": "text", "data": {}}

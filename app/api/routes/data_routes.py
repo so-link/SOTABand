@@ -367,15 +367,34 @@ async def register_dataset(req: RegisterDatasetRequest):
     total_size = req.total_size
     formats = set(req.formats)
 
+    # 两条通道语义不同：sourceFiles 是裸路径，sourceFileIds 是登记表凭证。
+    # 混用时 data_path 只能覆盖其中一批（批次根 / 首个文件父目录），
+    # 而 file_count 统计的是全部文件，结果是「说有 N 个、点开少一半」。
+    if req.source_files and req.source_file_ids:
+        raise HTTPException(400, "sourceFiles 与 sourceFileIds 不能同时使用")
+
     # 前端只持有 file_id：先解析成当前用户目录内的真实路径，再走原逻辑
     source_files = list(req.source_files)
+    # 这些文件来自哪些上传批次目录（uploads/<subdir>/）。用于确定数据集根：
+    # 「上传文件夹」保留用户选的文件夹名后，文件可能在 uploads/<批次>/mydata/...
+    # 里，公共祖先会是 mydata 而不是批次根，不能用来推 data_path。
+    upload_batches: set[str] = set()
     if req.source_file_ids:
         from core import user_files
         for fid in req.source_file_ids:
+            rec = user_files.get(fid)
             try:
                 source_files.append(str(user_files.resolve(fid)))
             except FileNotFoundError:
                 continue
+            if rec:
+                parts = str(rec.get("rel_path", "")).split("/")
+                # 只认真正的上传批次目录（uploads/dataset_<数字>/…）：
+                # uploads/mydata/ 这类自定义子目录不是批次，算进来会把
+                # 「同批次 + 别处文件」误报成「来自多个上传批次」。
+                if (len(parts) >= 3 and parts[0] == "uploads"
+                        and re.fullmatch(r"dataset_\d+", parts[1])):
+                    upload_batches.add(parts[1])
         if not source_files:
             raise HTTPException(400, "sourceFileIds 均无法解析为有效文件")
 
@@ -394,6 +413,35 @@ async def register_dataset(req: RegisterDatasetRequest):
         first = Path(source_files[0])
         if first.exists():
             data_path = str(first.parent)
+        # 上传文件夹：所有文件都在同一个 uploads/<批次>/ 下时，数据集根就是批次
+        # 目录本身。不能取文件父目录/公共祖先——保留用户选的文件夹名之后，
+        # 它们会指向 mydata/images 这种子层级，导致预览与下载范围错位。
+        if len(upload_batches) == 1:
+            batch = next(iter(upload_batches))
+            if re.fullmatch(r"dataset_\d+", batch):
+                candidate = user_home() / "uploads" / batch
+                if candidate.is_dir():
+                    # 同批次 + 工作区文件混选：批次目录只覆盖一部分文件，
+                    # 把根收敛到批次目录会让 file_count 与实际范围对不上。
+                    batch_root = candidate.resolve()
+                    outside = [
+                        fp for fp in source_files
+                        if not Path(fp).resolve().is_relative_to(batch_root)
+                    ]
+                    if outside:
+                        raise HTTPException(
+                            400,
+                            "所选文件跨越了上传批次目录与工作区，无法确定数据集根；"
+                            f"请只选同一目录下的文件（越界 {len(outside)} 个）",
+                        )
+                    data_path = str(candidate)
+        elif len(upload_batches) > 1:
+            # 跨批次：两批文件互不在对方目录下，硬取一个必然把另一批排除在数据集外，
+            # 而 file_count 又会把它们算进去，形成"说有 N 个文件、点开只有一半"
+            raise HTTPException(
+                400,
+                "所选文件来自多个上传批次，无法合并为一个数据集；请整体重传后再注册",
+            )
         # 统计实际文件信息
         file_count = 0
         total_size = 0
@@ -862,30 +910,127 @@ async def search_datasets(q: str = "", tags: str = ""):
     return {"datasets": results}
 
 
+def _entry_points_into(entry: dict, target) -> bool:
+    """该条目的 data_path 是否等于 target 或位于 target 之下。"""
+    raw = entry.get("data_path", "")
+    if not raw:
+        return False
+    try:
+        p = registry.resolve_data_path(raw).resolve()
+    except (OSError, ValueError):
+        return False
+    return p == target or p.is_relative_to(target)
+
+
+def _upload_batch_of(path, upload_root):
+    """返回 path 所属的上传批次目录（``uploads/dataset_<数字>``），不属于则 None。
+
+    判「父目录等于 uploads」不够：早期条目的 data_path 可能记成批次内的子目录
+    （如 ``uploads/dataset_x/模型``），那条路径同样属于平台托管，也该允许删除。
+    向上找最近的批次祖先，找不到就返回 None（日期目录、工作区上传等都不算）。
+    """
+    cur = path
+    while True:
+        if cur == upload_root or cur.parent == cur:
+            return None
+        if cur.parent == upload_root and re.fullmatch(r"dataset_\d+", cur.name):
+            return cur
+        cur = cur.parent
+
+
 @router.delete("/{dataset_id}")
 async def delete_dataset(dataset_id: str):
-    """删除数据集（registry + data files）"""
+    """删除数据集（注册表 + 规范文档 + 平台自己创建的数据目录）。
+
+    可删范围只有两条白名单：
+
+    1. ``data/datasets/<x>`` —— 工具产物与工作副本；
+    2. ``uploads/dataset_<纯数字>`` —— 数据集编辑器建立的上传批次目录。
+
+    其余位置一律只注销、不动文件：上传注册的 data_path 也可能指向用户自己的
+    目录（如 ``D:/我的数据/标注集``），那属于源文件，删数据集不该连它一起删。
+
+    两道额外保护：
+
+    - 引用计数：registry 里还有别的条目指向该目录（或它的子路径）时不删整目录，
+      避免 ``yolo_infer_*`` 这类共用同一个 ``--work`` 目录的条目被连坐；
+    - 删除失败如实返回 ``files_removed=False``，不再用 ignore_errors 假装成功。
+    """
     entry = await _owned_dataset(dataset_id)
 
     import shutil
-    # 删除数据文件：仅限「托管目录内」的数据集副本。
-    # 上传注册的数据集 data_path 常指向上传器原位置（托管目录之外），
-    # 那属于用户的源文件，删除数据集只注销、不删源文件；
-    # 托管目录（private/data/datasets）之下才允许整目录删除。
+
+    from core import user_files
+    from core.user_paths import user_home
+
     data_path = registry.resolve_data_path(entry.get("data_path", ""))
     managed_root = registry._get_data_dir().resolve()
+    upload_root = (user_home() / "uploads").resolve()
     files_removed = False
-    if data_path.exists() and data_path.is_dir():
-        resolved = data_path.resolve()
-        if resolved in (managed_root, managed_root.parent, managed_root.parent.parent):
+    files_kept_reason = ""
+
+    resolved = data_path.resolve() if data_path.exists() else None
+    if resolved is not None and resolved.is_dir():
+        # 数据根与用户目录本身永远不能删
+        forbidden = {
+            managed_root,
+            managed_root.parent,
+            managed_root.parent.parent,
+            upload_root,
+            upload_root.parent,
+        }
+        if resolved in forbidden:
             raise HTTPException(400, "拒绝删除数据根目录")
-        if resolved.is_relative_to(managed_root):
-            shutil.rmtree(resolved, ignore_errors=True)
-            files_removed = True
+
+        in_managed = resolved.is_relative_to(managed_root)
+        # 上传批次目录：平台自己建的。名字用正则卡死，不靠前缀猜——
+        # subdir 是客户端传的字符串，任何调用方都能伪造 dataset_123。
+        # 用「向上找批次祖先」而不是「父目录等于 uploads」，兼容 data_path
+        # 记成批次内子目录的旧条目。
+        in_upload_batch = _upload_batch_of(resolved, upload_root) is not None
+
+        if in_managed or in_upload_batch:
+            shared_with = [
+                str(e.get("id"))
+                for e in registry._read_private()
+                if e.get("id") != dataset_id and _entry_points_into(e, resolved)
+            ]
+            if shared_with:
+                files_kept_reason = f"该目录仍被其他数据集引用：{', '.join(shared_with)}"
+            else:
+                try:
+                    shutil.rmtree(resolved)
+                    files_removed = True
+                except OSError as exc:
+                    files_kept_reason = f"文件删除失败：{exc}"
+        else:
+            files_kept_reason = "数据目录不在平台托管范围（可能是用户自己的源目录）"
+    elif resolved is None:
+        files_kept_reason = "数据目录不存在（可能已被删除或从未落盘）"
+    else:
+        files_kept_reason = "数据路径不是目录，未做文件清理"
+
+    # 目录删掉后，user_files 里指向它的登记行会变成悬空记录
+    # （GET /api/file 仍会列出、resolve 时才抛 FileNotFoundError）。
+    # purge=False：文件已随目录删除，这里只清登记。
+    if files_removed and resolved is not None:
+        # 两边都归一化再比：resolved 已经 resolve 过，user_home() 还是 .env
+        # 里的原样字符串；Windows 上盘符大小写不一致会让 startswith 恒为假，
+        # 已删文件的登记行就清不掉，GET /api/file 继续列出、点开才 404。
+        prefix = os.path.normcase(str(resolved) + os.sep)
+        home = user_home()
+        for rec in user_files.list_files():
+            if os.path.normcase(str(home / rec["rel_path"])).startswith(prefix):
+                user_files.delete(rec["file_id"], purge=False)
+
     # 删除 MD 文档
     spec_path = registry._get_def_dir() / f"{dataset_id}.md"
     if spec_path.exists():
         spec_path.unlink()
     # 从 registry 移除
     await registry.unregister(dataset_id)
-    return {"deleted": dataset_id, "files_removed": files_removed}
+    return {
+        "deleted": dataset_id,
+        "files_removed": files_removed,
+        "files_kept_reason": files_kept_reason,
+    }

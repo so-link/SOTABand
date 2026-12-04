@@ -14,7 +14,7 @@ eggs/
 venv/
 env/
 .runtime/
-
+envs/
 # IDE
 .vscode/
 .idea/
@@ -62,6 +62,7 @@ models/*.pt
 models/*_2026*.pkl
 models/random_forest_*.pkl
 models/linear_regression_*.pkl
+*.mdc
 
 # Local runtime cache
 .cache/

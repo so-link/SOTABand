@@ -66,7 +66,10 @@ export function InlineCard({ card, messageId }: InlineCardProps) {
     case 'task-progress':
       return <TaskProgressCard title={title} summary={summary} data={data} />
     default:
-      return null
+      // 未知类型退化成通用结果卡：工具自报的 card_type 不在上面这组闭集里时，
+      // 直接 return null 会让整张结果卡在对话里消失，用户连「执行完成」都看不到。
+      // 通用卡能渲染 message + 原始数据 + image/table/file，信息不丢。
+      return <ResultSummaryCard title={title} summary={summary} data={data} />
   }
 }
 
@@ -253,6 +256,9 @@ type LongTaskState = {
   log_path?: string
   return_code?: number | null
   metadata?: Record<string, unknown>
+  log_tail?: string
+  progress_detail?: { label: string; value: number | string }[]
+  progress_batch?: { done: number; total: number; label: string }
 }
 
 const TASK_STATUS_LABEL: Record<LongTaskState['status'], string> = {
@@ -274,6 +280,7 @@ function TaskProgressCard({ title, summary, data }: { title: string; summary: st
   const taskId = String(data.task_id || initialTask?.id || '')
   const [task, setTask] = useState<LongTaskState | null>(initialTask || null)
   const [pollError, setPollError] = useState('')
+  const [showLog, setShowLog] = useState(false)
 
   useEffect(() => {
     if (!taskId) return
@@ -356,6 +363,97 @@ function TaskProgressCard({ title, summary, data }: { title: string; summary: st
             </Button>
           ) : null}
         </div>
+        {Array.isArray(task?.progress_detail) && task.progress_detail.length > 0 ? (
+          <div className="mt-2 rounded border border-maia-border bg-maia-surface px-2 py-1.5">
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono text-maia-text-secondary">
+              {task.progress_detail.map((row, i) => (
+                <span key={`${row.label}-${i}`}>
+                  {row.label} {typeof row.value === 'number' ? row.value.toFixed(4) : String(row.value)}
+                </span>
+              ))}
+            </div>
+            {task?.progress_batch ? (
+              <div className="mt-1 flex items-center gap-2">
+                <span className="text-[10px] text-maia-text-muted shrink-0">{task.progress_batch.label}</span>
+                <div className="flex-1 h-1 bg-maia-border rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-maia-accent/60"
+                    style={{ width: `${task.progress_batch.total ? (task.progress_batch.done / task.progress_batch.total) * 100 : 0}%` }}
+                  />
+                </div>
+                <span className="text-[10px] font-mono text-maia-text-muted shrink-0">
+                  {task.progress_batch.done}/{task.progress_batch.total}
+                </span>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {task?.log_tail ? (
+          <div className="mt-2">
+            <button
+              className="text-[12px] text-maia-accent hover:underline"
+              onClick={() => setShowLog(v => !v)}
+            >{showLog ? '收起日志' : '查看实时日志'}</button>
+            {showLog && (
+              <pre className="mt-1 max-h-96 overflow-auto rounded bg-maia-bg border border-maia-border p-2 text-[11px] font-mono whitespace-pre-wrap break-all">
+                {task.log_tail
+                  .split('\n')
+                  .map(line => {
+                    // CRLF 行尾的 \r 要去掉；行内 \r（tqdm 覆盖）取最后一段非空内容
+                    const parts = line.split('\r').filter(s => s.length > 0)
+                    return parts.length ? parts[parts.length - 1] : ''
+                  })
+                  .filter(line => line.trim())
+                  .join('\n')}
+              </pre>
+            )}
+          </div>
+        ) : null}
+        {/* 任务产物：钩子按通用协议写 result_title / result_metrics / result_panels，
+            平台出口把每个 panel 的 image_path 登记成 *_id。前端不认业务类型——
+            新增任务只要按同样三个键回传，这里就能渲染。 */}
+        {status === 'completed' ? (() => {
+          const md = (task?.metadata || {}) as Record<string, unknown>
+          const metrics = (md.result_metrics || {}) as Record<string, unknown>
+          const raw = Array.isArray(md.result_panels) ? md.result_panels : []
+          const panels = raw
+            .map(p => (p && typeof p === 'object' ? p as Record<string, unknown> : null))
+            .map(p => (p
+              ? {
+                  label: String(p.label || ''),
+                  fid: String(p.image_path_id || p.imageId || ''),
+                }
+              : null))
+            .filter((p): p is { label: string; fid: string } => !!p && !!p.fid)
+          const metricEntries = Object.entries(metrics)
+          if (!panels.length && !metricEntries.length) return null
+          return (
+            <div className="mt-3 border-t border-maia-border pt-2">
+              <p className="text-[12px] font-medium text-maia-text mb-1">
+                {String(md.result_title || '任务产物')}
+              </p>
+              {metricEntries.length ? (
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono text-maia-text-secondary">
+                  {metricEntries.map(([k, v]) => (
+                    <span key={k}>{k}: {typeof v === 'number' ? v.toFixed(4) : String(v)}</span>
+                  ))}
+                </div>
+              ) : null}
+              <div className="mt-2 grid grid-cols-1 gap-2">
+                {panels.map((p, i) => (
+                  <div key={`${p.label}-${i}`}>
+                    <p className="text-[11px] text-maia-text-muted mb-0.5">{p.label}</p>
+                    <img
+                      src={authedUrl(fileUrl(p.fid))}
+                      alt={p.label}
+                      className="w-full max-h-[260px] object-contain rounded border border-maia-border bg-maia-bg"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )
+        })() : null}
         {pollError ? <p className="mt-1 text-[12px] text-maia-danger">{pollError}</p> : null}
       </CardBody>
     </Card>

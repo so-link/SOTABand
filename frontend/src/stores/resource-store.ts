@@ -25,6 +25,9 @@ function taskToResource(t: TaskRecord): TaskResource {
   }
 }
 
+/** 预览区文件种类：图片 / 表格 / Markdown / 纯文本 */
+export type PreviewKind = 'image' | 'csv' | 'md' | 'text'
+
 interface ResourceState {
   selectedResource: Resource | null
   cachedToolForDetail: ToolResource | null
@@ -46,16 +49,25 @@ interface ResourceState {
   // 文件内容一律按「数据集 id + 相对路径」访问，不再共享磁盘路径。
   previewDatasetId: string | null
   previewFiles: Array<Record<string, unknown>>
-  activeCsvIndex: number
-  activeMdIndex: number
-  activeTextIndex: number
+  /** 右栏当前选中的目录（数据集内相对路径，''=根）。中栏按它过滤图片/表格/文本 */
+  previewDir: string
+  /**
+   * 当前选中的文件（数据集内相对路径）。
+   *
+   * 用路径而不是下标标识选中：中栏按目录过滤后，下标在「全量」和「当前目录」
+   * 两套数组里含义不同，一旦某一边按目录过滤，下标就会指到别的文件。
+   * 路径在两种视图下都唯一。空串表示未显式选择，取该类第一个。
+   */
+  activeImagePath: string
+  activeCsvPath: string
+  activeMdPath: string
+  activeTextPath: string
 
   selectResource: (resource: Resource | null) => void
   setCachedToolForDetail: (tool: ToolResource | null) => void
   setPreviewFiles: (datasetId: string, files: Array<Record<string, unknown>>) => void
-  setActiveCsvIndex: (idx: number) => void
-  setActiveMdIndex: (idx: number) => void
-  setActiveTextIndex: (idx: number) => void
+  setPreviewDir: (dir: string) => void
+  setActivePath: (kind: PreviewKind, path: string) => void
   fetchResources: (type: ResourceType) => Promise<void>
   fetchAllResources: () => Promise<void>
   fetchAgentsFromApi: () => Promise<void>
@@ -81,20 +93,28 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
   cachedDatasetForDetail: null,
   previewDatasetId: null,
   previewFiles: [],
-  activeCsvIndex: 0,
-  activeMdIndex: 0,
-  activeTextIndex: 0,
+  previewDir: '',
+  activeImagePath: '',
+  activeCsvPath: '',
+  activeMdPath: '',
+  activeTextPath: '',
 
   setPreviewFiles: (datasetId, files) => set({
     previewDatasetId: datasetId,
     previewFiles: files,
-    activeCsvIndex: 0,
-    activeMdIndex: 0,
-    activeTextIndex: 0,
+    previewDir: '',
+    activeImagePath: '',
+    activeCsvPath: '',
+    activeMdPath: '',
+    activeTextPath: '',
   }),
-  setActiveCsvIndex: (idx) => set({ activeCsvIndex: idx }),
-  setActiveMdIndex: (idx) => set({ activeMdIndex: idx }),
-  setActiveTextIndex: (idx) => set({ activeTextIndex: idx }),
+  setPreviewDir: (dir) => set({ previewDir: dir }),
+  setActivePath: (kind, path) => set(
+    kind === 'image' ? { activeImagePath: path }
+      : kind === 'csv' ? { activeCsvPath: path }
+        : kind === 'md' ? { activeMdPath: path }
+          : { activeTextPath: path },
+  ),
 
   selectResource: (resource) => {
     const state: Partial<ResourceState> = { selectedResource: resource }
@@ -122,9 +142,11 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
     loadedOnce: false,
     previewDatasetId: null,
     previewFiles: [],
-    activeCsvIndex: 0,
-    activeMdIndex: 0,
-    activeTextIndex: 0,
+    previewDir: '',
+    activeImagePath: '',
+    activeCsvPath: '',
+    activeMdPath: '',
+    activeTextPath: '',
   }),
 
   fetchResources: async (type) => {
@@ -265,7 +287,9 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
       // 默认只取本机可用的数据集：注册表里他人环境的条目（data_path 指向
       // 对方机器）本机没有数据，展示出来会造成"能选中但跑不了"的误导。
       const result = await dataApi.list(true)
-      if (Array.isArray(result.datasets) && result.datasets.length > 0) {
+      // 空数组也要写回：删到 0 个数据集时列表必须清空，
+      // 否则会残留一个已经不存在的条目（"幽灵数据集"）
+      if (Array.isArray(result.datasets)) {
         set({ dataResources: result.datasets.map((d: Record<string, unknown>) => ({
           id: d.id as string, name: (d.name as string) || (d.id as string), description: '', type: 'data' as const,
           version: (d.version as string) || '0.1.0', status: 'active' as const, createdAt: (d.created_at as string) || '',

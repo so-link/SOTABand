@@ -1,0 +1,39 @@
+# YOLO11 GPU 环境依赖（可选，当前测试期用 yolo_requirements.txt 的 CPU 版）
+#
+# 与 CPU 版唯一区别：torch / torchvision 的 +cpu 换成 +cu128
+# 其他所有依赖（numpy 1.24.3、ultralytics 8.3.110 等）完全不变
+#
+# 为什么锁 torch 2.7.1 + cu128（这是覆盖面最宽的 GPU 组合）：
+#   cu128 是第一个原生支持 sm_120（RTX 50 系 Blackwell）的通道；
+#   而 Maxwell/Pascal（sm_50/60）在 cu128 的 2.8.0 起被移除、Volta（sm_70）
+#   在 2.11 起被移除（PyTorch 2.8/2.11 release notes）。只有 2.7.x 的 cu128
+#   同时含 sm_50 到 sm_120 —— 一套依赖覆盖 GTX 9xx/10 系到 RTX 50 系。
+#   代价：不能跟随 PyTorch 升级到 2.8+，否则老卡直接失去二进制支持。
+#
+# 驱动要求：cu128 需要 NVIDIA 驱动 >= 570（推荐 576+）；CUDA 12.x 驱动可用
+# 若目标机器最高只到 Turing 及更新，可用 2.11.0+cu128（wheel 更小，但没了 Volta 及更老）
+
+# ── ML 引擎核心（GPU 版）──
+torch==2.7.1+cu128
+torchvision==0.22.1+cu128
+numpy==1.24.3
+ultralytics==8.3.110
+
+# ── 以下与 CPU 版完全一致 ──
+matplotlib==3.7.5
+opencv-python==4.11.0.86
+Pillow==10.4.0
+PyYAML==6.0.2
+requests==2.32.3
+scipy==1.10.1
+tqdm==4.67.1
+psutil==5.9.0
+py-cpuinfo==9.0.0
+pandas==2.0.3
+seaborn==0.13.2
+ultralytics-thop==2.0.14
+
+# ── 平台 API 依赖 ──
+openai>=1.50.0
+pydantic>=2.0
+python-dotenv>=1.0

@@ -103,7 +103,9 @@ function markExecCardStatus(messages: Message[]): Message[] {
   for (const m of messages) {
     for (const c of m.cards || []) {
       const d = c.data as Record<string, unknown>
-      if (c.type !== 'result-summary') continue
+      // 长任务卡（task-progress）同样带 target_card_id：跳过它会让确认卡的
+      // 「已执行」徽标永不回写，用户看到的永远是待确认，而执行其实已经发生。
+      if (c.type !== 'result-summary' && c.type !== 'task-progress') continue
       const target = String(d?.target_card_id || '')
       if (!target) continue
       const res = (d.result as Record<string, unknown>) || null

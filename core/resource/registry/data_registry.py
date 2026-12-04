@@ -25,6 +25,31 @@ def _write_json(path: Path, data) -> None:
 # registry.json 读-改-写锁：并发注册/删除时防止后写覆盖前写丢条目
 _WRITE_LOCK = threading.Lock()
 
+# 进程内已做过孤儿认领的 uid。`DataRegistry()` 构造一次就扫一遍全表 + 逐条
+# stat 目录，而 Agent 的追问链路一次会构造好几次；认领是一次性迁移，重复执行
+# 纯属空转。不加锁：重复认领是幂等的，最坏多跑一遍。
+_claimed_uids: set[str] = set()
+
+
+def read_merged_entries() -> list[dict]:
+    """只读合并视图（内置 + 私有），不构造 DataRegistry、不建目录、不认领孤儿。
+
+    Agent 的追问与参数校验每轮都要读一次数据集清单；构造 DataRegistry 会
+    ensure_private_dirs 并触发一次性迁移，属于热路径上的无谓写盘。
+    """
+    merged: dict[str, dict] = {}
+    for root in paths.resource_roots():
+        rf = root / "data" / "registry.json"
+        if not rf.exists():
+            continue
+        try:
+            for e in json.loads(rf.read_text(encoding="utf-8")):
+                if isinstance(e, dict) and e.get("id") and e["id"] not in merged:
+                    merged[e["id"]] = e
+        except Exception:
+            continue
+    return list(merged.values())
+
 
 class DataRegistry(BaseRegistry):
     """数据注册中心。
@@ -39,10 +64,23 @@ class DataRegistry(BaseRegistry):
         # 认领给当前用户。之后列表走精确的归属匹配，不再依赖
         # "本机是否有数据"的启发式判断。
         # 只认领本机真实存在的条目，因此不会误认他人环境的数据。
+        #
+        # 每个 uid 在进程内只跑一次：认领完 registry 里就没有 owner 为空的
+        # 条目了，后续构造再读全表、逐条 stat 目录纯属空转。Agent 的追问链路
+        # 一次会构造好几次，数据集多时这段空转是可感知的延迟。
         try:
-            self.claim_local_orphans()
-        except (OSError, ValueError):
-            pass  # 迁移失败不影响正常使用，退化为运行时启发式判断
+            uid = get_current_user_id()
+        except Exception:
+            uid = ""
+        if uid not in _claimed_uids:
+            try:
+                self.claim_local_orphans(uid)
+            except (OSError, ValueError):
+                pass  # 迁移失败不影响正常使用，退化为运行时启发式判断
+            else:
+                # 只有认领成功才缓存：失败时下轮还能重试，别把一次性迁移失败
+                # 永久固化成「本进程不再认领」。
+                _claimed_uids.add(uid)
 
     def _private_registry_file(self) -> Path:
         d = paths.ensure_private_dirs("data")
@@ -53,18 +91,7 @@ class DataRegistry(BaseRegistry):
 
     def _read(self) -> list[dict]:
         """合并内置与私有 registry（**私有优先**：同 id 取先命中的私有条目）。"""
-        merged: dict[str, dict] = {}
-        for root in paths.resource_roots():
-            rf = root / "data" / "registry.json"
-            if not rf.exists():
-                continue
-            try:
-                for e in json.loads(rf.read_text(encoding="utf-8")):
-                    if isinstance(e, dict) and e.get("id") and e["id"] not in merged:
-                        merged[e["id"]] = e
-            except Exception:
-                continue
-        return list(merged.values())
+        return read_merged_entries()
 
     def _read_private(self) -> list[dict]:
         """只读私有 registry（不合并内置）。
