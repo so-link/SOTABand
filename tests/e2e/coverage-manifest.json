@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-30T09:00:42+00:00",
+  "generated_at": "2026-12-03T03:17:21+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -1295,6 +1295,16 @@
         "tool"
       ]
     },
+    "POST /api/tool/clarify-spec": {
+      "mode": "uncovered",
+      "spec": "",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/tool/clarify-spec",
+      "tags": [
+        "tool"
+      ]
+    },
     "POST /api/tool/generate-code": {
       "mode": "excluded",
       "spec": "",
@@ -1431,6 +1441,16 @@
       "reason": "会调用 LLM 改写工具代码",
       "method": "POST",
       "path": "/api/tool/{tool_id}/modify-code",
+      "tags": [
+        "tool"
+      ]
+    },
+    "POST /api/tool/{tool_id}/refine-spec-chat": {
+      "mode": "uncovered",
+      "spec": "",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/refine-spec-chat",
       "tags": [
         "tool"
       ]

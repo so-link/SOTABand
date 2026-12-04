@@ -17,6 +17,7 @@ from sse_starlette.sse import EventSourceResponse
 from app.api.schemas.tool_schemas import (
     GenerateToolSpecRequest, GenerateToolCodeRequest, RegisterToolRequest,
     ExecuteToolRequest, ModifyCodeRequest, ModifyAndDebugRequest,
+    ClarifyToolSpecRequest, RefineSpecChatRequest,
 )
 from core.llm.client import create_gen_llm_client
 from core.resource.builder.tool_builder import ToolCodeBuilder, TOOL_TEMPLATE, stop_debug
@@ -210,6 +211,352 @@ created: {日期}
 9. dataset_id 只表示「数据空间里已注册的数据集 id」，【禁止】把它写成目录下的某个文件名（如 ETTh1.csv）或凭用户描述臆造一个 id。数据集目录里通常有多个文件（例如每个标的/实体一个 CSV），具体读哪个文件属于运行期事实，应在「说明」里写「由工具在数据集目录内按扩展名/文件名选择」，而不是假设只有一个文件
 10. 时间/日期类处理必须在「运行机制」里写明「用 pandas 将时间列解析为时间类型后按字段分组」，【禁止】写「按行号推断小时/日期」这类假设数据规整的降级方案"""
 
+
+# ── 生成前的需求澄清 ────────────────────────────────────────────
+# 目标：把「用户没说、但会实质改变 MD」的信息在生成前问清楚，避免模型
+# 自行猜测后生成一份看似完整、实则偏离需求的文档。
+#
+# 关键约束：是否提问由「覆盖度 + 原文证据」决定，max_tokens 只是输出上限，
+# 不参与“是否跳过”的判断。模型对一句话需求很容易一路标 covered，因此
+# evidence 必须是原文子串，否则服务端强制降级为未覆盖（见
+# _normalize_clarify_coverage）。
+
+CLARIFY_MIN_DESC_CHARS = 30
+CLARIFY_MAX_ROUNDS = 3
+CLARIFY_MAX_TOKENS = 4000
+_CLARIFY_JSON_RETRY_SUFFIX = (
+    "\n\n【输出格式强制】只输出一个 JSON 对象：第一个字符必须是 {，最后一个是 }。"
+    "不要输出思考过程、解释、前后缀文字或 markdown 代码块。"
+)
+
+CLARIFY_PROMPT = """你是一个严谨的工具需求分析师。用户准备创建一个数据处理/业务处理工具，系统会据此生成一份标准 MD 规范文档。
+你的任务不是直接生成文档，而是判断「用户描述里缺少哪些会实质改变文档内容的信息」，并把缺失点变成最多 4 个问题。
+
+## 评估维度（逐项判断，必须给出原文证据）
+1. input_source：工具运行时的输入从哪来？上传文件/本地路径、数据空间里已注册的数据集 id、直接填写的参数、还是调用系统 API。
+2. parameters：关键输入参数的名称、类型、是否必填、默认值。
+3. output：期望输出形态（text/table/image/file）与关键字段/列。table 必须知道列名。
+4. domain：工具面向的对象/物料/行业/设备/工艺规则等会改变实现方式的约束。纯通用计算工具可标 na。
+5. modes：单模式还是多模式（如训练/测试）。未提及时默认单模式，标 na。
+
+## 输出格式（严格 JSON，不要解释，不要 markdown 围栏）
+{
+  "coverage": {
+    "input_source": {"covered": true, "evidence": "逐字引用用户原句或参考代码"},
+    "parameters": {"covered": false, "evidence": ""},
+    "output": {"covered": false, "evidence": ""},
+    "domain": {"covered": false, "evidence": ""},
+    "modes": {"covered": true, "na": true, "reason": "未提多模式，按单模式"}
+  },
+  "questions": [
+    {"id": "q1", "dimension": "domain", "question": "……？", "why": "为什么问", "options": ["选项1", "选项2"], "allow_custom": true}
+  ]
+}
+
+## 硬性规则
+- evidence 必须从用户描述、参考代码或此前已确认的答案中逐字复制；无法引用 → covered 必须为 false。
+- 只要有硬性维度（input_source / parameters / output / domain）为 false，就必须至少提出 1 个问题。
+- 禁止因为描述很短、像一句话就一路标 covered。用户只说一句目标属于严重信息不足，必须提问。
+- 问题总数 ≤ 4，按对文档影响从大到小排序；每题给 2~6 个短选项；用户可自定义回答。
+- 不要问 tool-id、工具名、版本号、type；不要重复用户已经写明的内容；不要把【API】/【【工具】】标记当成疑问。
+- 如果描述中已有「## 需求澄清（与用户确认）」段落，把其中的问答视为已确认，不得重复提问。
+- 如果所有硬性维度都有合法证据，questions 返回空数组。
+- 宁可多问一个关键问题，也不要替用户默认一个会改变实现方式的选择。
+- 每个问题必须输出 dimension：input_source / parameters / output / domain / modes / contradiction。
+
+## 示例
+用户：「我需要一个粉剂的制作工艺流程」
+→ 第 1 轮：input_source / parameters / output / domain 全为 false，提问：粉剂类型/原料配比、设备与工艺约束、产出形态。
+→ 用户答「药品/药用粉剂、需要设备约束」后，第 2 轮必须继续追问：剂型（散剂/颗粒剂）、GMP/洁净等级、灭菌方式。
+
+## 多轮澄清规则（重要）
+- 你会看到「此前已确认的问答」。已确认的问题不得原样重复；若新答案引出了该维度下更具体的决策点，最多再问 1 个，禁止把一个维度拆成多个问题。
+- 每轮都要结合全部答案重新检查两类问题：
+  1) 新细节：答案是否引入了会改变参数/流程/输出的新决策点？
+     例：选了「药品/药用粉剂」→ 剂型（散剂/颗粒剂）、GMP/洁净等级、灭菌方式；
+         选了「调用系统 API」→ API 名称与参数映射；
+         选了「需要设备约束」→ 设备型号、温度/时间/粒度范围。
+  2) 矛盾：答案与原始描述、或前后答案之间是否冲突？必须提出明确的选择题，在问题中点出冲突
+     （如「描述写的是食品级，但你选择了药品级，按哪个标准生成？」），dimension 填 contradiction，禁止自行默认。
+- 后续轮次只问「真正阻塞生成」的问题；能在现有信息下合理推断的不要再问。
+- 如果是最后一轮：只问最关键、不确认就无法生成的问题；答完即生成。
+- 如果答案已足够，questions 返回空数组。
+"""
+
+_CLARIFY_HARD_DIMS = ("input_source", "parameters", "output", "domain")
+_CLARIFY_ALL_DIMS = _CLARIFY_HARD_DIMS + ("modes",)
+
+# 具体性闸门：模型即使把某一维度标成 covered，语料里也必须出现一个
+# 能落到实现上的具体线索，否则视为未覆盖。
+# 例：「通过实验数据，分析不同实验条件的影响」没有任何输入通道/参数名/
+# 输出形态，模型仍可能拿「实验数据」「实验条件」当证据——这不算具体。
+_CLARIFY_INPUT_HINTS = (
+    "文件", "上传", "路径", "数据集", "dataset", "csv", "edf", "excel",
+    "xlsx", "参数", "api", "接口", "表格", "json", "数据库", "目录",
+)
+_CLARIFY_PARAM_HINTS = ("参数", "字段", "列", "变量", "输入项", "表单", "|")
+_CLARIFY_OUTPUT_HINTS = (
+    "文本", "表格", "图片", "图", "文件", "csv", "json", "excel", "xlsx",
+    "报告", "文档", "清单", "曲线", "可视化", "html", "pdf", "word",
+)
+
+_CLARIFY_FALLBACK_QUESTIONS: dict[str, dict] = {
+    "input_source": {
+        "question": "工具运行时，输入数据/对象从哪里来？",
+        "why": "决定参数设计是文件路径、数据集 id，还是直接填写",
+        "options": ["上传文件/本地路径", "数据空间中的数据集", "直接填写参数", "调用系统 API"],
+    },
+    "parameters": {
+        "question": "有哪些关键输入参数？哪些必填、默认值是多少？",
+        "why": "直接决定「输入规范」表格与执行参数表单",
+        "options": ["我会在下一步补充", "由你按最佳实践设计"],
+    },
+    "output": {
+        "question": "希望得到什么形态的结果？",
+        "why": "决定「输出规范」与界面渲染方式",
+        "options": ["文本", "表格", "图片", "文件"],
+    },
+    "domain": {
+        "question": "这个工具面向的对象/物料/工艺有什么约束？",
+        "why": "领域约束会改变具体实现步骤",
+        "options": ["无特殊约束", "我会补充说明"],
+    },
+}
+
+
+def _norm_ws(text: str) -> str:
+    """去掉全部空白，用于中文原文证据的子串比对。"""
+    return re.sub(r"\s+", "", text or "")
+
+
+def _extract_json_object(text: str) -> dict | None:
+    """从 LLM 返回中提取 JSON 对象。
+
+    容忍：markdown 围栏、JSON 前后缀说明文字、尾逗号、字符串内裸换行
+    （strict=False）、以及模型只返回 questions 数组的情况。
+    """
+    if not text:
+        return None
+    clean = text.strip()
+    for prefix in ("```json", "```JSON", "```"):
+        if clean.lower().startswith(prefix.lower()):
+            clean = clean[len(prefix):].strip()
+            break
+    if clean.endswith("```"):
+        clean = clean[:-3].strip()
+
+    decoder = _json.JSONDecoder(strict=False)
+    fallback_dict: dict | None = None
+    for idx, ch in enumerate(clean):
+        if ch not in "{[":
+            continue
+        candidate = clean[idx:]
+        for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+            try:
+                value, _ = decoder.raw_decode(attempt)
+            except Exception:
+                continue
+            if isinstance(value, list):
+                # 模型只返回了问题数组
+                return {"questions": value}
+            if isinstance(value, dict):
+                if "coverage" in value or "questions" in value:
+                    return value
+                fallback_dict = fallback_dict or value
+            break
+    return fallback_dict
+
+
+_CLARIFY_QUESTION_DIMS = set(_CLARIFY_ALL_DIMS) | {"contradiction"}
+
+
+def _has_concrete_hint(dim: str, corpus: str) -> bool:
+    """该维度在语料里是否出现了能落到实现上的具体线索。"""
+    hints = {
+        "input_source": _CLARIFY_INPUT_HINTS,
+        "parameters": _CLARIFY_PARAM_HINTS,
+        "output": _CLARIFY_OUTPUT_HINTS,
+    }.get(dim)
+    if not hints:
+        return True
+    text = (corpus or "").lower()
+    return any(h in text for h in hints)
+
+
+def _normalize_clarify_coverage(
+    raw, description: str, reference_code: str,
+    clarifications: list | None = None,
+) -> dict:
+    """校验模型自报的覆盖度：evidence 必须是原文子串，否则强制降级。
+
+    「原文」包含用户描述、参考代码与此前已确认的答案——模型可以引用
+    第 1 轮的答案作为第 2 轮的覆盖依据。
+    """
+    answers = "\n".join(
+        (getattr(qa, "answer", "") or "").strip()
+        for qa in (clarifications or [])
+        if (getattr(qa, "answer", "") or "").strip()
+    )
+    corpus = _norm_ws(f"{description}\n{reference_code}\n{answers}")
+    raw = raw if isinstance(raw, dict) else {}
+    coverage: dict = {}
+    for dim in _CLARIFY_ALL_DIMS:
+        item = raw.get(dim)
+        if not isinstance(item, dict):
+            coverage[dim] = {"covered": False, "evidence": ""}
+            continue
+        if bool(item.get("na")) and dim in ("domain", "modes"):
+            # 只有 domain / modes 允许“不适用”；输入/参数/输出不允许靠 na 跳过
+            coverage[dim] = {
+                "covered": True, "na": True,
+                "reason": str(item.get("reason") or "").strip()[:120],
+            }
+            continue
+        evidence = str(item.get("evidence") or "").strip()
+        covered = (
+            bool(item.get("covered"))
+            and bool(_norm_ws(evidence))
+            and _norm_ws(evidence) in corpus
+        )
+        # 具体性闸门：参考代码已给出实现细节时不拦；否则必须出现具体线索。
+        if covered and not reference_code.strip():
+            covered = _has_concrete_hint(dim, corpus)
+        coverage[dim] = {"covered": covered, "evidence": evidence[:300]}
+    return coverage
+
+
+def _uncovered_clarify_dims(coverage: dict) -> list[str]:
+    return [d for d in _CLARIFY_HARD_DIMS if not (coverage.get(d) or {}).get("covered")]
+
+
+def _question_key(text: str) -> str:
+    """问题去重键：去空白与中英文标点后比较。"""
+    return re.sub(
+        r"[\s，。！？、；：,.!?;:\"'“”‘’（）()\[\]【】<>《》\-—]",
+        "", text or "",
+    ).lower()
+
+
+def _normalize_clarify_questions(raw, round_no: int = 1) -> list[dict]:
+    questions: list[dict] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("question") or "").strip()
+        if not text:
+            continue
+        options: list[str] = []
+        for opt in item.get("options") or []:
+            opt_text = str(opt).strip()
+            if opt_text and opt_text not in options:
+                options.append(opt_text)
+        dimension = str(item.get("dimension") or "").strip()
+        if dimension not in _CLARIFY_QUESTION_DIMS:
+            dimension = ""
+        questions.append({
+            # 强制使用轮次前缀，避免模型返回的 id 跨轮冲突
+            "id": f"r{round_no}-q{len(questions) + 1}",
+            "question": text[:200],
+            "why": str(item.get("why") or "").strip()[:200],
+            "options": options[:6],
+            "allow_custom": bool(item.get("allow_custom", True)),
+            "dimension": dimension,
+        })
+        if len(questions) >= 4:
+            break
+    return questions
+
+
+def _dedupe_clarify_questions(
+    questions: list[dict], asked_keys: set[str],
+) -> list[dict]:
+    """过滤掉与历史轮次完全重复的问题。"""
+    return [
+        q for q in questions
+        if _question_key(q.get("question", "")) not in asked_keys
+    ]
+
+
+def _fallback_clarify_questions(
+    dims: list[str], asked_dims: set[str] | None = None, round_no: int = 1,
+) -> list[dict]:
+    """模型该问却没问时的确定性兜底，保证模糊需求不会被静默跳过。"""
+    asked = set(asked_dims or ())
+    targets = [d for d in (dims or ["input_source", "output"]) if d not in asked]
+    out: list[dict] = []
+    for dim in targets[:4]:
+        tpl = _CLARIFY_FALLBACK_QUESTIONS.get(dim)
+        if not tpl:
+            continue
+        out.append({
+            "id": f"r{round_no}-fallback-{dim}",
+            "dimension": dim,
+            "question": tpl["question"],
+            "why": tpl["why"],
+            "options": list(tpl["options"]),
+            "allow_custom": True,
+        })
+    return out
+
+
+def _is_terse_description(description: str, reference_code: str) -> bool:
+    """一句话需求的硬下限：短文本、无参考代码、且没有贴表格。"""
+    if reference_code.strip():
+        return False
+    text = description.strip()
+    if "|" in text:  # 用户已经贴了表格/结构化参数
+        return False
+    return len(text) < CLARIFY_MIN_DESC_CHARS
+
+
+def _clarify_user_content(
+    description: str, reference_code: str,
+    clarifications: list | None = None, round_no: int = 1,
+) -> str:
+    last_round = round_no >= CLARIFY_MAX_ROUNDS
+    parts = [
+        f"【本轮】第 {round_no} 轮 / 最多 {CLARIFY_MAX_ROUNDS} 轮"
+        + ("（最后一轮：只问不确认就无法生成的问题）" if last_round else "")
+    ]
+    parts.append(f"【用户需求描述】\n{description.strip()}")
+    if reference_code.strip():
+        parts.append(
+            f"【用户提供的参考代码】\n```python\n{reference_code.strip()}\n```")
+    if clarifications:
+        lines = ["【此前已确认的问答（按时间顺序，后者覆盖前者）】"]
+        for i, qa in enumerate(clarifications, 1):
+            question = (getattr(qa, "question", "") or "").strip()
+            answer = (getattr(qa, "answer", "") or "").strip() or "由系统按最佳实践决定"
+            lines.append(f"{i}. 问：{question}  答：{answer}")
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
+
+
+# ── 生成后的对话式纠偏 ──────────────────────────────────────────
+# 用户用自然语言说「要改哪里」，模型输出完整新版文档；服务端负责结构
+# 校验、frontmatter 保护与改动段落统计，前端只在 done 后整篇应用。
+
+SPEC_CHAT_PROMPT = """你是工具规范文档的保守编辑。用户会针对当前文档提出修改要求，你要输出修改后的完整文档。
+
+## 核心原则：最小必要改动
+- 只改用户本轮明确要求的地方，其余段落必须逐字保留。
+- 禁止改同义词、调语序、润色措辞、改动无关表格单元格、调整格式或空行。
+- 不得删除或重命名章节：功能概述 / 输入规范 / 输出规范 / 依赖环境 / 运行机制（多模式工具保留「模式定义」及其子章节）。
+- 保留文档开头的 frontmatter（--- 块）原样，不得修改 id/name/version/created。
+- 如果改动会牵连同一段落里的其他引用（例如改默认值后说明文字仍写旧值），一并同步。
+
+## 输出要求
+1. 只输出修改后的完整 Markdown 文档，不要解释，不要用 ``` 代码块包裹。
+2. 如果本轮用户不是在要求修改（只是提问、确认或闲聊），原样返回当前文档，并在第一行加：
+   <!-- 改动说明: 未做修改：<一句话原因> -->
+3. 如果做了修改，在第一行加：
+   <!-- 改动说明: <一句话说明改了什么> -->
+4. 文档必须仍然包含上述全部必需章节。
+"""
+
+_SPEC_REQUIRED_SECTIONS = ("功能概述", "输入规范", "输出规范", "依赖环境", "运行机制")
+
+
 UPLOAD_DIR = _Path("/tmp/sotaband-uploads")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -306,6 +653,170 @@ async def generate_spec(req: GenerateToolSpecRequest):
             yield {"event": "error", "data": _json.dumps({"detail": detail}, ensure_ascii=False)}
 
     return EventSourceResponse(event_stream())
+
+
+@router.post("/clarify-spec")
+async def clarify_spec(req: ClarifyToolSpecRequest):
+    """生成 MD 前判断需求是否完整；缺失关键信息时返回结构化问题。
+
+    支持多轮：请求带 `round` 与本轮之前已确认的 `clarifications`。
+    「是否跳过澄清」由覆盖度 + 原文证据决定，max_tokens 只是输出上限。
+    任何失败都不能阻塞后续生成：短描述（仅第 1 轮）给兜底问题，其余直接放行。
+    """
+    description = (req.description or "").strip()
+    reference_code = (req.reference_code or "").strip()
+    if not description:
+        raise HTTPException(400, "描述不能为空")
+
+    round_no = max(1, int(req.round or 1))
+    clarifications = list(req.clarifications or [])
+
+    # 超出轮次上限：不再调用模型，直接放行生成。
+    if round_no > CLARIFY_MAX_ROUNDS:
+        return {
+            "questions": [],
+            "coverage": {},
+            "enough": True,
+            "degraded": False,
+            "round": round_no,
+            "max_rounds": CLARIFY_MAX_ROUNDS,
+            "capped": True,
+        }
+
+    asked_keys = {
+        _question_key(getattr(qa, "question", ""))
+        for qa in clarifications
+        if (getattr(qa, "question", "") or "").strip()
+    }
+    asked_dims = {
+        (getattr(qa, "dimension", "") or "").strip()
+        for qa in clarifications
+        if (getattr(qa, "dimension", "") or "").strip()
+    } & set(_CLARIFY_ALL_DIMS)
+
+    # 短描述硬下限只在第 1 轮生效；后续轮次只看真实缺口，避免反复问通用问题。
+    terse = round_no == 1 and _is_terse_description(description, reference_code)
+    user_content = _clarify_user_content(
+        description, reference_code, clarifications, round_no)
+    base_messages = [
+        {"role": "system", "content": CLARIFY_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+    degraded = False
+    raw = ""
+    try:
+        raw = await llm.chat(
+            messages=base_messages, temperature=0.2,
+            max_tokens=CLARIFY_MAX_TOKENS,
+        )
+        payload = _extract_json_object(raw)
+    except Exception as exc:
+        print(f"[clarify-spec] LLM 调用失败: {type(exc).__name__}: {exc}")
+        payload = None
+
+    # 调用成功但内容不是可解析 JSON（空正文/思考过程/截断/尾逗号等）：
+    # 先按“只输出 JSON”再试一次，仍失败才降级为通用问题。
+    if payload is None:
+        print(f"[clarify-spec] JSON 解析失败（len={len(raw)}）: {raw[:800]!r}")
+        retry_messages = [
+            {"role": "system",
+             "content": CLARIFY_PROMPT + _CLARIFY_JSON_RETRY_SUFFIX},
+            {"role": "user", "content": user_content},
+        ]
+        try:
+            raw2 = await llm.chat(
+                messages=retry_messages, temperature=0.0,
+                max_tokens=CLARIFY_MAX_TOKENS,
+            )
+            payload = _extract_json_object(raw2)
+            if payload is None:
+                print(
+                    f"[clarify-spec] JSON 重试仍失败（len={len(raw2)}）: "
+                    f"{raw2[:800]!r}"
+                )
+        except Exception as exc:
+            print(f"[clarify-spec] JSON 重试异常: {type(exc).__name__}: {exc}")
+            payload = None
+
+    if payload is None:
+        degraded = True
+        questions = (
+            _fallback_clarify_questions(
+                ["input_source", "output"], asked_dims, round_no)
+            if terse else []
+        )
+        return {
+            "questions": questions,
+            "coverage": {},
+            "enough": not questions,
+            "degraded": True,
+            "round": round_no,
+            "max_rounds": CLARIFY_MAX_ROUNDS,
+            "capped": False,
+        }
+
+    coverage = _normalize_clarify_coverage(
+        payload.get("coverage"), description, reference_code, clarifications)
+    questions = _dedupe_clarify_questions(
+        _normalize_clarify_questions(payload.get("questions"), round_no),
+        asked_keys,
+    )
+    uncovered = _uncovered_clarify_dims(coverage)
+
+    # 有未覆盖的硬性维度、或第 1 轮短到像一句话，但模型没提问 → 强制重试一次。
+    if (uncovered or terse) and not questions:
+        strict_messages = [
+            {"role": "system", "content": CLARIFY_PROMPT + (
+                "\n\n【强制要求】上一轮你遗漏了必须确认的信息。"
+                "现在必须为每个缺失维度提出至少一个问题，questions 不得为空；"
+                "不得重复此前已确认的问题。"
+            )},
+            {"role": "user", "content": user_content + (
+                "\n\n【必须覆盖的缺失维度】"
+                + "、".join(uncovered or _CLARIFY_HARD_DIMS)
+            )},
+        ]
+        try:
+            raw2 = await llm.chat(
+                messages=strict_messages, temperature=0.2,
+                max_tokens=CLARIFY_MAX_TOKENS,
+            )
+            payload2 = _extract_json_object(raw2)
+            if payload2 is None:
+                print(
+                    f"[clarify-spec] 缺失维度重试解析失败（len={len(raw2)}）: "
+                    f"{raw2[:800]!r}"
+                )
+        except Exception as exc:
+            print(f"[clarify-spec] 严格重试失败: {type(exc).__name__}: {exc}")
+            payload2 = None
+            degraded = True
+        if payload2 is not None:
+            coverage = _normalize_clarify_coverage(
+                payload2.get("coverage"), description, reference_code, clarifications)
+            questions = _dedupe_clarify_questions(
+                _normalize_clarify_questions(payload2.get("questions"), round_no),
+                asked_keys,
+            )
+            uncovered = _uncovered_clarify_dims(coverage)
+
+    # 重试仍不提问 → 确定性兜底；只补未覆盖且此前没问过的维度。
+    if (uncovered or terse) and not questions:
+        questions = _dedupe_clarify_questions(
+            _fallback_clarify_questions(uncovered, asked_dims, round_no),
+            asked_keys,
+        )
+
+    return {
+        "questions": questions,
+        "coverage": coverage,
+        "enough": not questions,
+        "degraded": degraded,
+        "round": round_no,
+        "max_rounds": CLARIFY_MAX_ROUNDS,
+        "capped": False,
+    }
 
 
 @router.post("/generate-code")
@@ -2064,6 +2575,178 @@ async def refine_spec_node_stream(tool_id: str, req: RefineSpecNodeRequest):
         except Exception as e:
             yield {"event": "error", "data": _json.dumps(
                 {"message": f"精化失败: {str(e)[:300]}"}, ensure_ascii=False)}
+
+    return EventSourceResponse(event_generator())
+
+
+def _strip_md_fence(text: str) -> str:
+    s = (text or "").strip()
+    for marker in ("```markdown", "```md", "```"):
+        if s.startswith(marker):
+            s = s[len(marker):].strip()
+            if s.endswith("```"):
+                s = s[:-3].strip()
+            break
+    return s
+
+
+def _split_frontmatter(md: str) -> tuple[str, str]:
+    """拆出文首 YAML frontmatter，返回 (frontmatter, 正文)。"""
+    m = re.match(r"^---\s*\n.*?\n---\s*\n", md or "", re.DOTALL)
+    if m:
+        return m.group(0), md[m.end():]
+    return "", md or ""
+
+
+def _changed_outline_nodes(
+    old_md: str, new_md: str, tool_id: str
+) -> tuple[list[str], list[str]]:
+    old_outline = parse_markdown_outline(old_md, tool_id=tool_id)
+    new_outline = parse_markdown_outline(new_md, tool_id=tool_id)
+    if old_outline.nodes and not new_outline.nodes:
+        raise ValueError("更新后的文档没有可识别的章节结构")
+    old_map = {n.id: n.content_md for n in old_outline.nodes}
+    new_map = {n.id: n.content_md for n in new_outline.nodes}
+    changed = [
+        n.title for n in new_outline.nodes
+        if n.id not in old_map or old_map[n.id] != n.content_md
+    ]
+    removed = [n.title for n in old_outline.nodes if n.id not in new_map]
+    return changed, removed
+
+
+async def _postprocess_spec_chat(
+    raw: str, old_md: str, tool_id: str
+) -> tuple[str, list[str], list[str], str, str]:
+    """清洗模型输出并做结构校验。
+
+    返回 (updated_md, changed_nodes, removed_nodes, note, error)；
+    error 非空表示不得应用。
+    """
+    updated = _strip_md_fence(raw)
+    note = ""
+    m = re.search(r"<!--\s*改动说明[:：]\s*(.*?)\s*-->", updated, re.DOTALL)
+    if m:
+        note = m.group(1).strip()
+        updated = re.sub(
+            r"<!--\s*改动说明[:：].*?-->", "", updated, flags=re.DOTALL
+        ).strip()
+    if not updated:
+        return "", [], [], note, "模型未返回文档内容"
+
+    # frontmatter 保护：id/name/version/created 不允许被顺带改掉。
+    old_fm, _ = _split_frontmatter(old_md)
+    new_fm, new_body = _split_frontmatter(updated)
+    if old_fm and new_fm != old_fm:
+        updated = old_fm + new_body
+
+    if not await builder.validate_spec({"raw_md": updated}):
+        missing = [s for s in _SPEC_REQUIRED_SECTIONS if s not in updated]
+        return "", [], [], note, (
+            "更新后的文档缺少必需章节：" + "、".join(missing)
+        )
+    if updated.strip() == old_md.strip():
+        return updated, [], [], note, ""
+
+    try:
+        changed, removed = _changed_outline_nodes(old_md, updated, tool_id)
+    except Exception as exc:
+        return "", [], [], note, f"文档结构解析失败：{exc}"
+    return updated, changed, removed, note, ""
+
+
+@router.post("/{tool_id}/refine-spec-chat")
+async def refine_spec_chat(tool_id: str, req: RefineSpecChatRequest):
+    """按对话修改整篇规范文档（SSE）。
+
+    与 refine-spec-node-stream 的分工：节点级精化用于精确改一处；本端点
+    用于「整体改成表格输出」「默认值统一改成 4」这类跨段落纠偏。不落盘，
+    保存仍由 Step 2 的「保存文档」按钮负责。
+    """
+    spec_md = req.spec_md
+    is_draft = tool_id in ("", "_draft_", "draft", "@new")
+    if not spec_md.strip() and not is_draft:
+        spec_md, found = registry.read_def_text(tool_id, ".md")
+        if not found:
+            raise HTTPException(404, "该工具尚无规范文档")
+    if not spec_md.strip():
+        raise HTTPException(400, "缺少 spec_md：新建文档请直接传入文档内容")
+
+    history = [
+        m for m in req.messages
+        if m.role in ("user", "assistant") and m.content.strip()
+    ][-12:]
+    if not any(m.role == "user" for m in history):
+        raise HTTPException(400, "请说明要改哪里")
+
+    def build_messages(strict: bool = False) -> list[dict]:
+        lines = [
+            f"{'用户' if m.role == 'user' else '助手'}：{m.content.strip()}"
+            for m in history
+        ]
+        user_prompt = (
+            f"【当前完整文档】\n{spec_md}\n\n"
+            "【本轮修改对话】\n" + "\n".join(lines) + "\n\n"
+            "请输出修改后的完整文档："
+        )
+        if strict:
+            user_prompt += (
+                "\n\n【上一次输出未通过结构校验】必须保留全部必需章节："
+                "功能概述 / 输入规范 / 输出规范 / 依赖环境 / 运行机制，"
+                "不得省略或改名。"
+            )
+        return [
+            {"role": "system", "content": SPEC_CHAT_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+
+    async def event_generator():
+        try:
+            yield {"event": "begin", "data": _json.dumps({"tool_id": tool_id})}
+            buf: list[str] = []
+            async for kind, token in llm.chat_stream_events(
+                messages=build_messages(), temperature=0.0, max_tokens=20000,
+            ):
+                if kind in ("reasoning", "done"):
+                    continue
+                buf.append(token)
+                yield {"event": "delta",
+                       "data": _json.dumps({"token": token}, ensure_ascii=False)}
+
+            updated_md, changed, removed, note, err = await _postprocess_spec_chat(
+                "".join(buf), spec_md, tool_id)
+
+            # 结构被破坏 → 严格重试一次（静默消费 token，只推 retry 进度）
+            if err:
+                yield {"event": "retry", "data": _json.dumps(
+                    {"reason": err[:200]}, ensure_ascii=False)}
+                buf2: list[str] = []
+                async for kind, token in llm.chat_stream_events(
+                    messages=build_messages(strict=True), temperature=0.0,
+                    max_tokens=20000,
+                ):
+                    if kind in ("reasoning", "done"):
+                        continue
+                    buf2.append(token)
+                updated_md, changed, removed, note, err = await _postprocess_spec_chat(
+                    "".join(buf2), spec_md, tool_id)
+
+            if err:
+                yield {"event": "error", "data": _json.dumps(
+                    {"message": err}, ensure_ascii=False)}
+                return
+
+            yield {"event": "done", "data": _json.dumps({
+                "updated_md": updated_md,
+                "changed_nodes": changed,
+                "removed_nodes": removed,
+                "impact_hint": note,
+                "note": note,
+                "changed": bool(changed or removed),
+            }, ensure_ascii=False)}
+        except Exception as exc:
+            yield {"event": "error", "data": _json.dumps(
+                {"message": f"文档修改失败: {str(exc)[:300]}"}, ensure_ascii=False)}
 
     return EventSourceResponse(event_generator())
 

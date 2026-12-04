@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-11-30T09:00:42+00:00",
+  "generated_at": "2026-12-03T03:17:21+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 162,
+  "count": 164,
   "routes": [
     {
       "key": "GET /",
@@ -1207,6 +1207,16 @@
       "operation_id": "stop_auto_debug_api_tool_auto_debug_stop_post"
     },
     {
+      "key": "POST /api/tool/clarify-spec",
+      "method": "POST",
+      "path": "/api/tool/clarify-spec",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Clarify Spec",
+      "operation_id": "clarify_spec_api_tool_clarify_spec_post"
+    },
+    {
       "key": "POST /api/tool/generate-code",
       "method": "POST",
       "path": "/api/tool/generate-code",
@@ -1485,6 +1495,16 @@
       ],
       "summary": "Modify Code",
       "operation_id": "modify_code_api_tool__tool_id__modify_code_post"
+    },
+    {
+      "key": "POST /api/tool/{tool_id}/refine-spec-chat",
+      "method": "POST",
+      "path": "/api/tool/{tool_id}/refine-spec-chat",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Refine Spec Chat",
+      "operation_id": "refine_spec_chat_api_tool__tool_id__refine_spec_chat_post"
     },
     {
       "key": "POST /api/tool/{tool_id}/refine-spec-node",

@@ -8,6 +8,38 @@ import { authedUrl } from '@/services/api/auth'
  */
 const BASE_URL = ''
 
+/** 生成前需求澄清的结构化问题 */
+export interface ClarifyQuestion {
+  id: string
+  question: string
+  why?: string
+  options: string[]
+  allowCustom: boolean
+  /** 该问题对应的评估维度，供服务端跨轮去重/兜底 */
+  dimension?: string
+}
+
+/** 生成前需求澄清结果：questions 为空表示需求已足够具体 */
+export interface ClarifyResult {
+  questions: ClarifyQuestion[]
+  coverage: Record<string, unknown>
+  enough: boolean
+  degraded?: boolean
+  round: number
+  max_rounds: number
+  capped?: boolean
+}
+
+/** 对话式纠偏的返回结果 */
+export interface RefineSpecChatResult {
+  updated_md: string
+  changed_nodes: string[]
+  removed_nodes: string[]
+  impact_hint?: string
+  note?: string
+  changed: boolean
+}
+
 /** 通用 SSE 解析的可选差异项：各端点的事件名 / 载荷字段并不统一 */
 interface SseOptions {
   /** 增量正文的事件名，默认 'delta' */
@@ -102,6 +134,64 @@ export const toolApi = {
     if (!res.ok) { const err = await res.json().catch(() => ({ detail: res.statusText })); throw new Error(err.detail) }
     const data = await _consumeSse(res, onDelta, onReasoning, 'spec_md', onStatus)
     return data as { spec_md: string; tags: string[] }
+  },
+
+  /**
+   * 生成 MD 前的需求澄清判断。
+   * 返回空 questions 表示描述已足够具体，可直接生成；失败时由调用方降级。
+   */
+  async clarifySpec(
+    description: string,
+    referenceCode: string = '',
+    clarifications: Array<{ question: string; answer: string; dimension?: string }> = [],
+    round: number = 1,
+    signal?: AbortSignal,
+  ): Promise<ClarifyResult> {
+    const res = await fetch(`${BASE_URL}/api/tool/clarify-spec`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        description,
+        reference_code: referenceCode,
+        clarifications,
+        round,
+      }),
+      signal,
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail)
+    }
+    return res.json() as Promise<ClarifyResult>
+  },
+
+  /**
+   * 按对话修改整篇规范文档（SSE）。
+   * 只在 done 事件到达后应用结果，网络中断不会把半截文档写进编辑器。
+   */
+  async refineSpecChat(
+    params: {
+      toolId: string
+      specMd: string
+      messages: Array<{ role: 'user' | 'assistant'; content: string }>
+    },
+    onDelta?: (token: string) => void,
+    signal?: AbortSignal,
+  ): Promise<RefineSpecChatResult> {
+    const res = await fetch(
+      `${BASE_URL}/api/tool/${encodeURIComponent(params.toolId)}/refine-spec-chat`,
+      {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ specMd: params.specMd, messages: params.messages }),
+        signal,
+      },
+    )
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail)
+    }
+    const data = await _consumeSse(
+      res, onDelta, undefined, 'updated_md', undefined, { requireDone: true })
+    return data as unknown as RefineSpecChatResult
   },
 
   async generateCode(
