@@ -11,6 +11,7 @@
 """
 
 import ast
+import json
 import os
 import re
 import subprocess
@@ -103,6 +104,84 @@ def get_python_exe() -> str:
     return sys.executable
 
 
+def yolo_env_python() -> Path:
+    """YOLO 专用环境解释器（与 scripts/setup_yolo_env.py::venv_python 同约定）。"""
+    return (Path(__file__).resolve().parent.parent / "envs" / "yolo"
+            / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+
+
+_YOLO_IMPORT_BY_PIP = {
+    "pillow": "PIL", "pyyaml": "yaml", "opencv-python": "cv2",
+    "opencv-python-headless": "cv2", "python-dotenv": "dotenv",
+    "py-cpuinfo": "cpuinfo", "ultralytics-thop": "thop",
+}
+
+
+def yolo_health(cli_extras: dict[str, list[str]]) -> tuple[bool, list[str]]:
+    """探测 envs/yolo 是否真的可用，返回 (可用, 缺失模块)。
+
+    探测目标来自 CLI 脚本实际 import 的包（cli_runtime_deps 的结果），不逐个
+    探测 yolo_requirements.txt 里的传递依赖：有些包没有独立顶层模块，
+    find_spec 会误报缺失。
+    """
+    exe = yolo_env_python()
+    req_file = Path(__file__).resolve().parent / "yolo_requirements.txt"
+    if not exe.exists() or not req_file.is_file():
+        return False, []
+    modules = sorted({
+        _YOLO_IMPORT_BY_PIP.get(name.lower(), name)
+        for deps in cli_extras.values() for name in deps
+    })
+    if not modules:
+        return True, []
+    code = (
+        "import importlib.util, json, sys\n"
+        "missing = []\n"
+        "for m in json.loads(sys.argv[1]):\n"
+        "    try:\n"
+        "        if importlib.util.find_spec(m) is None:\n"
+        "            missing.append(m)\n"
+        "    except Exception:\n"
+        "        missing.append(m)\n"
+        "print(json.dumps(missing))\n"
+    )
+    try:
+        result = subprocess.run(
+            [str(exe), "-c", code, json.dumps(modules)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, check=False,
+        )
+        if result.returncode != 0:
+            return False, modules
+        # 探测进程只输出一行 JSON，但环境里的 sitecustomize 等可能插入噪声：
+        # 取最后一个 JSON 数组行，别被无关 stdout 带偏。
+        lines = [ln.strip() for ln in (result.stdout or "").splitlines()
+                 if ln.strip().startswith("[")]
+        missing = json.loads(lines[-1]) if lines else modules
+        return not missing, [str(m) for m in missing]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False, modules
+
+
+def final_status(cli_extras: dict[str, list[str]], yolo_py: Path,
+                 missing_modules: list[str] | None = None,
+                 ready: bool = True) -> str:
+    """收尾文案：工具 .venv 与 YOLO 专用环境的就绪状态分开表述。"""
+    if not cli_extras:
+        return "🎉 所有工具运行环境就绪！"
+    if not yolo_py.exists():
+        return (f"⚠️  YOLO 专用环境缺失（{yolo_py}），上面的 CLI 依赖尚未安装；"
+                "请运行 python scripts/setup_yolo_env.py\n"
+                "✅ 工具 .venv 依赖就绪（YOLO 链路未就绪）")
+    if not ready or missing_modules:
+        detail = (f"缺依赖：{', '.join(missing_modules)}" if missing_modules
+                  else "环境探测失败（依赖清单缺失或解释器不可用）")
+        return (f"⚠️  YOLO 专用环境{detail}；"
+                "请重新运行 python scripts/setup_yolo_env.py\n"
+                "✅ 工具 .venv 依赖就绪（YOLO 链路未就绪）")
+    return "🎉 所有工具运行环境就绪！"
+
+
 def extract_imports(file_path: Path) -> List[str]:
     """从 Python 文件中提取所有顶层 import 的模块名"""
     try:
@@ -127,6 +206,24 @@ def extract_imports(file_path: Path) -> List[str]:
 def is_std_lib(module_name: str) -> bool:
     """判断是否为标准库"""
     return module_name in STD_LIBS
+
+
+def cli_runtime_deps(tool_dir: Path, pip_name_fn) -> List[str]:
+    """扫描 ``tool.py`` 之外的脚本（``*_cli.py`` 等）引用的第三方包。
+
+    工具的 ``.venv`` 只承载 ``tool.py``；``train_cli.py`` / ``detect_cli.py``
+    跑在 YOLO 专用环境里（见工具内的 ``_yolo_python()``，指向
+    ``envs/yolo``）。两条链路的依赖清单不同，本检查器只管前者——把后者列出来，
+    避免「依赖就绪」被误读成「YOLO 环境也就绪」。
+    """
+    names: Set[str] = set()
+    for py in sorted(tool_dir.glob("*.py")):
+        if py.name == "tool.py":
+            continue
+        for mod in extract_imports(py):
+            if not is_std_lib(mod) and not is_project_module(mod):
+                names.add(pip_name_fn(mod))
+    return sorted(names)
 
 
 def is_project_module(module_name: str) -> bool:
@@ -232,6 +329,22 @@ def check_and_install(dry_run: bool = False) -> Dict[str, List[str]]:
         print(f"{name:<40} {status:<14} {env}")
     print()
 
+    # CLI 脚本的依赖不在工具 .venv 里（跑在 envs/yolo），单列一段说明，
+    # 否则「✅ 依赖就绪」会被当成整个工具链就绪。
+    cli_extras: Dict[str, List[str]] = {}
+    for impl_root_ in impl_dirs:
+        for tool_path_ in sorted(impl_root_.iterdir()):
+            if not tool_path_.is_dir() or not (tool_path_ / "tool.py").exists():
+                continue
+            extra = cli_runtime_deps(tool_path_, _deps.pip_name)
+            if extra:
+                cli_extras[tool_path_.name] = extra
+    if cli_extras:
+        print("ℹ️  以下工具的 CLI 脚本另有运行时依赖（不在 .venv 里，见 scripts/setup_yolo_env.py）:")
+        for _name, _extra in sorted(cli_extras.items()):
+            print(f"   • {_name}: {', '.join(_extra)}")
+        print()
+
     if pending:
         if dry_run:
             print(f"🔍 以下 {len(pending)} 个工具需要 uv 初始化/重建（--auto 执行）:")
@@ -258,7 +371,8 @@ def check_and_install(dry_run: bool = False) -> Dict[str, List[str]]:
         print(f"⚠ {len(failed)} 个工具环境处理失败: {', '.join(failed)}")
         return {"success": [], "failed": failed}
 
-    print("🎉 所有工具运行环境就绪！")
+    yolo_ready, yolo_missing = yolo_health(cli_extras)
+    print(final_status(cli_extras, yolo_env_python(), yolo_missing, yolo_ready))
     return {}
 
 

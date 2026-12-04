@@ -449,11 +449,7 @@ def _mode_clean(kwargs) -> dict:
                 if ok:
                     # EXIF 旋转需要真正写盘时才重编码；否则一个字节都不动
                     if has_rotation:
-                        with Image.open(img) as fix_src:
-                            fixed = ImageOps.exif_transpose(fix_src)
-                            if fixed.mode != "RGB":
-                                fixed = fixed.convert("RGB")
-                            fixed.save(img, format="JPEG", quality=95)
+                        _rewrite_exif(img)
                     keep.append(img)
                     for issue in _label_warnings(lbl, stats.get("width", 0), stats.get("height", 0))[:3]:
                         warnings.append({"stem": img.stem, "type": "label_issue", "detail": issue})
@@ -571,6 +567,32 @@ def _mode_restore(kwargs) -> dict:
             "output_format": "text",
             "data": {"text": msg, "dataset_id": work_entry.get("id"), "restored": restored,
                      "skipped": skipped[:50], "remaining": len(remaining)}}
+
+
+def _rewrite_exif(img: Path) -> None:
+    """按 EXIF 方向重编码，写临时文件再替换。
+
+    不能直接 ``save`` 到 ``img``：工作副本与源数据集共用 inode（``place()``
+    优先 ``os.link``），原地写会把源图一起截断重写，且不可逆——违背工具文档
+    承诺的「原始数据集只读」。
+
+    替换放在 ``with`` 之外：Windows 上原图句柄未释放时 ``os.replace`` 会报
+    ``PermissionError``。重编码失败时清掉半截临时文件，不让它留在副本里。
+    """
+    tmp = img.with_name(img.name + ".tmp")
+    try:
+        with Image.open(img) as fix_src:
+            fixed = ImageOps.exif_transpose(fix_src)
+            if fixed.mode != "RGB":
+                fixed = fixed.convert("RGB")
+            fixed.save(tmp, format="JPEG", quality=95)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, img)
 
 
 def execute(**kwargs) -> dict[str, Any]:

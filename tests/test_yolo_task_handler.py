@@ -36,7 +36,8 @@ def test_training_artifacts_expose_panels(handlers):
     }), encoding="utf-8")
 
     art = mod.YoloTrainingTaskHandler().on_success(
-        {"metadata": {"model_name": "m1"}}, "t1")
+        {"metadata": {"model_name": "m1",
+                      "result_path": str(run / "result.json")}}, "t1")
 
     assert art["result_title"] == "训练产物"
     # 嵌套对象不进指标区，前端只会渲染成 [object Object]
@@ -53,7 +54,8 @@ def test_training_without_plots_has_empty_panels(handlers):
         "status": "ok", "model_path": "", "metrics": {}, "plots": {},
     }), encoding="utf-8")
 
-    art = mod.YoloTrainingTaskHandler().on_success({"metadata": {}}, "t2")
+    art = mod.YoloTrainingTaskHandler().on_success(
+        {"metadata": {"result_path": str(run / "result.json")}}, "t2")
     assert art["result_panels"] == []
 
 
@@ -99,3 +101,48 @@ def test_inference_without_preview_has_empty_panels(handlers):
 
     assert art["result_panels"] == []
     assert art["infer_preview_path"] == ""
+
+
+def test_outside_result_path_is_not_read(handlers, tmp_path, monkeypatch):
+    """工具提交的 result_path 越出用户目录时，worker 先清洗，钩子读不到内容。"""
+    from core.task import worker as wmod
+
+    mod, home = handlers
+    monkeypatch.setattr(wmod, "user_home", lambda uid=None: home)
+    outside = tmp_path.parent / "outside-result.json"
+    outside.write_text(json.dumps({
+        "status": "ok", "model_path": "", "metrics": {"SECRET_MARK": "OUTSIDE"},
+        "plots": {},
+    }), encoding="utf-8")
+    try:
+        cleaned = wmod._with_owned_metadata(
+            {"metadata": {"model_name": "m", "result_path": str(outside)}})
+        assert cleaned["metadata"]["result_path"] == ""
+        art = mod.YoloTrainingTaskHandler().on_success(cleaned, "t5")
+        assert "SECRET_MARK" not in json.dumps(art, ensure_ascii=False)
+
+        cleaned2 = wmod._with_owned_metadata({"metadata": {
+            "work_dataset_id": "ds", "out_dir": str(home),
+            "result_path": str(outside),
+        }})
+        assert cleaned2["metadata"]["result_path"] == ""
+        art2 = mod.YoloInferenceTaskHandler().on_success(cleaned2, "t6")
+        assert "SECRET_MARK" not in json.dumps(art2, ensure_ascii=False)
+    finally:
+        outside.unlink()
+
+
+def test_train_cli_json_write_is_atomic(tmp_path):
+    """progress/result 的 JSON 写入走 tmp + os.replace，不留半写文件。"""
+    import importlib.util
+    from pathlib import Path
+
+    cli = (Path(__file__).resolve().parents[1] / "resources" / "tools"
+           / "implementations" / "yolo-train" / "train_cli.py")
+    spec = importlib.util.spec_from_file_location("train_cli_under_test", cli)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    target = tmp_path / "progress.json"
+    module.write_json(target, {"epoch": 1, "total": 10})
+    assert json.loads(target.read_text(encoding="utf-8"))["epoch"] == 1
+    assert not list(tmp_path.glob("*.tmp"))

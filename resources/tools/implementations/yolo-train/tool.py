@@ -649,6 +649,11 @@ def _submit_train(kwargs, warm: bool) -> dict:
         out_model = str(Path(_USER_HOME) / "models" / out_name / "best.pt")
         model_dir = Path(out_model).parent
         model_dir.mkdir(parents=True, exist_ok=True)
+        # 同名模型二次训练：上一轮遗留的 progress.json 会在 ultralytics 导入和
+        # 模型加载的几十秒里被任务卡读走，显示上一轮的完成度（可能是 99%）。
+        # 改为给本轮进度打 run_id，由 TaskManager 校验后忽略旧文件；直接删会
+        # 删掉同名并发任务正在写的进度。
+        run_id = f"train-{time.time_ns()}"
 
         # Ultralytics 只认 data.yaml 里的 path。上传数据集的 path 常残留原机器
         # 绝对路径，直接训练会读到旧目录；这里在模型目录生成一份路径已修正的
@@ -686,7 +691,8 @@ def _submit_train(kwargs, warm: bool) -> dict:
                    "--epochs", str(epochs), "--imgsz", str(imgsz),
                    "--batch", str(batch), "--device", device,
                    "--out", out_model, "--model-name", out_name,
-                   "--classes", _json.dumps(classes, ensure_ascii=False)]
+                   "--classes", _json.dumps(classes, ensure_ascii=False),
+                   "--run-id", run_id]
         # 高级训练参数（用户未在对话中提及则 CLI 用默认值）
         for key, cli_flag in (("optimizer", "--optimizer"), ("lr0", "--lr0"), ("lrf", "--lrf"),
                               ("momentum", "--momentum"), ("weight_decay", "--weight-decay"),
@@ -721,7 +727,7 @@ def _submit_train(kwargs, warm: bool) -> dict:
             "kind": "yolo-training",
             "command": command,
             "cwd": str(Path(_USER_HOME)),
-            "metadata": {"epochs": epochs, "model_name": out_name,
+            "metadata": {"epochs": epochs, "model_name": out_name, "run_id": run_id,
                          "progress_label": "训练中", "progress_unit": "epoch",
                          "dataset_id": dataset_id, "device": device,
                          "warm_start": warm, "base_model": base_model,

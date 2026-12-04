@@ -188,7 +188,6 @@ async def upload_file(
     if not _UPLOAD_SUBDIR_RE.fullmatch(dir_name):
         raise HTTPException(400, "子目录名非法：只允许字母、数字、点、下划线、连字符")
     dest_dir = _upload_root() / dir_name
-    dest_dir.mkdir(parents=True, exist_ok=True)
 
     if rel_path.strip():
         # 文件夹上传：保留批次内的目录结构
@@ -200,8 +199,10 @@ async def upload_file(
             dest_path.resolve().relative_to(dest_dir.resolve())
         except ValueError:
             raise HTTPException(400, "文件相对路径越界")
+        dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
     else:
+        dest_dir.mkdir(parents=True, exist_ok=True)
         # 同名文件直接覆盖：保留原名，且 user_files.register 幂等——
         # 同路径已登记则复用原 file_id（旧引用不会失效）
         dest_path = dest_dir / safe_name

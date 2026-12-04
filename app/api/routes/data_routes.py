@@ -389,7 +389,11 @@ async def register_dataset(req: RegisterDatasetRequest):
                 continue
             if rec:
                 parts = str(rec.get("rel_path", "")).split("/")
-                if len(parts) >= 3 and parts[0] == "uploads":
+                # 只认真正的上传批次目录（uploads/dataset_<数字>/…）：
+                # uploads/mydata/ 这类自定义子目录不是批次，算进来会把
+                # 「同批次 + 别处文件」误报成「来自多个上传批次」。
+                if (len(parts) >= 3 and parts[0] == "uploads"
+                        and re.fullmatch(r"dataset_\d+", parts[1])):
                     upload_batches.add(parts[1])
         if not source_files:
             raise HTTPException(400, "sourceFileIds 均无法解析为有效文件")
@@ -417,6 +421,19 @@ async def register_dataset(req: RegisterDatasetRequest):
             if re.fullmatch(r"dataset_\d+", batch):
                 candidate = user_home() / "uploads" / batch
                 if candidate.is_dir():
+                    # 同批次 + 工作区文件混选：批次目录只覆盖一部分文件，
+                    # 把根收敛到批次目录会让 file_count 与实际范围对不上。
+                    batch_root = candidate.resolve()
+                    outside = [
+                        fp for fp in source_files
+                        if not Path(fp).resolve().is_relative_to(batch_root)
+                    ]
+                    if outside:
+                        raise HTTPException(
+                            400,
+                            "所选文件跨越了上传批次目录与工作区，无法确定数据集根；"
+                            f"请只选同一目录下的文件（越界 {len(outside)} 个）",
+                        )
                     data_path = str(candidate)
         elif len(upload_batches) > 1:
             # 跨批次：两批文件互不在对方目录下，硬取一个必然把另一批排除在数据集外，

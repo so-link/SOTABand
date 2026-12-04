@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from core.task.task_manager import _now
 from core.user_paths import user_home
 
 
@@ -22,9 +21,11 @@ class YoloTrainingTaskHandler:
     def on_success(self, task: dict[str, Any], task_id: str) -> dict[str, Any]:
         metadata = task.get("metadata", {})
         model_name = str(metadata.get("model_name", "") or "yolo-model")
-        result_path = Path(user_home()) / "data" / "yolo_tasks" / task_id / "result.json"
-        if not result_path.exists():
-            # CLI 可能把结果写在 out 目录旁，按 model_name 再找一次
+        # 提交任务时 metadata 里带了 result_path（models/<name>/result.json），
+        # 直接用它；早先按 data/yolo_tasks/<task_id>/ 找的那条路径没有生产者。
+        result_path = Path(str(metadata.get("result_path") or ""))
+        if not result_path.is_file():
+            # 兜底：旧任务或 metadata 缺字段时按模型名找
             candidates = list((Path(user_home()) / "models").glob(f"**/{model_name}/result.json"))
             result_path = candidates[0] if candidates else result_path
         if not result_path.exists():
@@ -49,7 +50,7 @@ class YoloTrainingTaskHandler:
                             f"数据集 {metadata.get('dataset_id', '')}；task {task_id}"),
                     framework="Ultralytics-YOLO11",
                     model_path=model_path,
-                    input_format=f"image/{metadata.get('imgsz', 416)}",
+                    input_format="image",
                     output_format="json/bbox",
                     version="0.1.0",
                     tags=["YOLO11", "目标检测", metadata.get("device", "cpu")],

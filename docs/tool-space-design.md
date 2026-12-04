@@ -462,6 +462,19 @@ unregister 的 scope 三态：`system`（只删公共层条目，兼容旧名 `b
 
 依赖不在导入时安装，与注册语义一致，由 check-deps / install-deps 懒安装接管。
 
+### 5.8 平台共享库边界（单工具迁移包不自带）
+
+导出包只含 `implementations/<id>/**` 与 `definitions/<id>.md`，不含
+`resources/tools/_yolo`、`_vision`、`_academic` 等平台共享库。这些库随仓库分发，
+工具按包路径从项目根 `import`；因此迁移包的兼容范围是「同一版本平台的不同
+资源根」，不是「任意版本实例」。
+
+导入端在落盘前的静态审查里检查包内 `.py` 是否引用了目标实例不存在的共享库，
+缺失时拒绝导入并提示升级平台，避免「导入成功、第一次执行才
+`ModuleNotFoundError`」。`core/security/code_scan.py` 把 `resources` 视为平台包
+而非第三方依赖，所以这类 import 不进 `import_warnings`，该检查由
+`core/migration/tool_bundle.py` 单独完成。
+
 ---
 
 ## 六、标签系统

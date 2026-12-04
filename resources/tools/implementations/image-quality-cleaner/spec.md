@@ -1,6 +1,6 @@
 ---
 id: image-quality-cleaner
-name: 图像数据清洗
+name: 图像数据集清洗
 version: 0.2.0
 type: script
 language: python

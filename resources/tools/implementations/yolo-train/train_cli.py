@@ -29,8 +29,11 @@ except Exception:
 
 
 def write_json(path: Path, data: dict) -> None:
+    """临时文件 + os.replace 原子替换，避免轮询读到半写的 JSON。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 _DEVICE_INFO = {"mode": "", "note": "", "arch": "", "torch_archs": []}
@@ -143,6 +146,7 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="best.pt 输出路径")
     ap.add_argument("--model-name", default="yolo-model")
     ap.add_argument("--classes", default="[]", help="类别 JSON 字符串")
+    ap.add_argument("--run-id", default="", help="本轮训练标识；写进 progress.json 供任务卡校验")
     ap.add_argument("--result-json", default="", help="result.json 路径（默认从 --out 推断）")
     # 优化器 / 调度 / 增广参数
     ap.add_argument("--optimizer", default="auto")
@@ -233,7 +237,13 @@ def main() -> int:
     # （日志里的 EPOCH_PROGRESS 行会被刷出 tail 窗口，导致前端读到旧值）
     progress_file = result_path.parent / "progress.json"
     batch_counter = {"n": 0, "epoch": 0, "total": 0}
-    write_json(progress_file, {"epoch": 0, "total": args.epochs,
+
+    def write_progress(payload: dict) -> None:
+        """每帧进度都带本轮 run_id；任务卡据此忽略上一轮遗留的文件。"""
+        payload["run_id"] = args.run_id
+        write_json(progress_file, payload)
+
+    write_progress({"epoch": 0, "total": args.epochs,
                                "batch": 0, "batch_total": 0, "metrics": {},
                                "device": str(actual_device),
                                "device_mode": _DEVICE_INFO.get("mode", ""),
@@ -262,7 +272,7 @@ def main() -> int:
                 {"label": "eta", "value": f"{int(state['eta_sec'])}s"},
             ]
             epoch_detail.extend({"label": k, "value": v} for k, v in metrics.items())
-            write_json(progress_file, {
+            write_progress({
                 "epoch": ep, "training_epoch": ep, "total": args.epochs,
                 "batch": batch_counter["n"], "batch_total": batch_counter["total"],
                 "batch_label": "batch",
@@ -297,7 +307,7 @@ def main() -> int:
                 {"label": "设备", "value": str(actual_device)},
             ]
             batch_detail.extend({"label": k, "value": v} for k, v in (state.get("metrics") or {}).items())
-            write_json(progress_file, {
+            write_progress({
                 "epoch": state.get("current_epoch", 0),
                 "training_epoch": ep,
                 "total": args.epochs,

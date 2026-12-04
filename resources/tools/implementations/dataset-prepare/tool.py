@@ -276,6 +276,26 @@ WORK_SUFFIX = "--work"
 REPORTS_DIR = "_reports"
 SPLIT_NAMES = ("train", "valid", "test")
 
+# 同步划分的规模上限：超过就明确失败，别让 Agent 在 300s 处静默掐断。
+MAX_PREPARE_IMAGES = 5000
+MAX_PREPARE_BYTES = 2 * 1024 ** 3
+
+
+def _preflight_size(root: Path) -> tuple[int, int]:
+    """只读统计数据集图片数与图片总字节；内部 `_` 目录不算数据集内容。"""
+    images, total = 0, 0
+    for p in root.rglob("*"):
+        rel = p.relative_to(root)
+        if any(part.startswith("_") for part in rel.parts[:-1]):
+            continue
+        if p.is_file() and p.suffix.lower() in IMG_EXTS:
+            images += 1
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return images, total
+
 
 
 
@@ -590,6 +610,13 @@ def _class_instances(subset_dirs: dict) -> dict:
 def execute(**kwargs) -> dict[str, Any]:
     try:
         entry, src = _resolve_dataset(kwargs.get("dataset"))
+        images, total_bytes = _preflight_size(Path(src))
+        if images > MAX_PREPARE_IMAGES or total_bytes > MAX_PREPARE_BYTES:
+            raise _CfgError(
+                f"数据集 {images} 张 / {total_bytes / 1024 ** 3:.1f} GiB 超过单次同步划分上限"
+                f"（{MAX_PREPARE_IMAGES} 张 / {MAX_PREPARE_BYTES // 1024 ** 3} GiB）；"
+                "请先拆分成多个数据集再划分，避免撞上 Agent 的 300s 工具上限"
+            )
         work_entry, work = _ensure_work_copy(entry, src)
 
         ratios = _parse_ratios(kwargs.get("ratios"))

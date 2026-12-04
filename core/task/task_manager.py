@@ -19,7 +19,40 @@ from typing import Any
 
 from core.resource.registry.json_store import update_json_list
 from core.user_context import get_current_user_id
+from core.user_paths import PROJECT_ROOT, user_home
 from core.workflow.paths import task_registry_file, task_runs_dir
+
+# progress.json 的路径由工具提交的 metadata 决定；限定大小，避免详情页
+# 每 1.5s 轮询时读进一个巨型文件。
+MAX_PROGRESS_BYTES = 64 * 1024
+
+
+def _worker_env(owner_id: str) -> dict[str, str]:
+    """worker 进程环境：身份必须按任务 owner 显式下发，不能靠继承。
+
+    contextvar 不跨进程；常驻 Agent 的 SOTABAND_USER_ID 是注册 owner，未必等于
+    本轮提交者。缺了这一步，worker 会按错误 uid 解析
+    <user_home>/tasks/registry.json，读不到刚提交的任务就退出，任务卡永远
+    停在 queued。
+    """
+    env = dict(os.environ)
+    env["SOTABAND_ROOT"] = str(PROJECT_ROOT)
+    env["SOTABAND_USER_ID"] = owner_id
+    try:
+        env["SOTABAND_USER_HOME"] = str(user_home(owner_id))
+    except (ValueError, OSError):
+        pass
+    return env
+
+
+def _progress_path_owned(p: Path) -> Path | None:
+    """progress.json 必须在当前用户目录内，否则返回 None。"""
+    try:
+        resolved = p.expanduser().resolve()
+        _ = resolved.relative_to(user_home().resolve())
+        return resolved
+    except (ValueError, OSError):
+        return None
 
 
 # 进度文案由任务自己在 metadata 里声明（progress_label / progress_unit）。
@@ -42,6 +75,19 @@ def _progress_message(task: dict[str, Any], epoch: int, total: int,
     label = _progress_label(task)
     unit = str((task.get("metadata") or {}).get("progress_unit") or "").strip()
     return f"{label}: {unit} {epoch}/{total}" if unit else f"{label}: {epoch}/{total}"
+
+
+def _read_tail(path: Path, limit: int) -> bytes:
+    """只读文件尾部 ``limit`` 字节。
+
+    ``read_bytes()[-N:]`` 会把整个文件读进内存再切片，列表接口对 500 条任务
+    各来一次，日志越大内存峰值越高。seek 到尾再读，峰值固定为 limit。
+    """
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - limit))
+        return f.read()
 
 
 def _owned_by(task: dict[str, Any], owner: str | None) -> bool:
@@ -144,6 +190,7 @@ class TaskManager:
             process = subprocess.Popen(
                 worker_command,
                 cwd=str(Path(__file__).resolve().parents[2]),
+                env=_worker_env(owner_id),
                 creationflags=creationflags,
                 close_fds=os.name != "nt",
             )
@@ -226,8 +273,14 @@ class TaskManager:
         （列表）。列表由 ``include_log=False`` 直接不带日志正文；详情保留，
         但上限按"响应体积"而不是"文件体积"来定，详见下方常量处的说明。
         """
-        log_path = Path(task.get("log_path", ""))
-        if not log_path.exists():
+        # 已完成的任务不需要实时进度；列表接口（include_log=False）连日志都不取，
+        # 直接返回——否则 500 条历史任务会各开一次日志文件。
+        if not include_log and task.get("status") != "running":
+            return task
+        raw_log = task.get("log_path", "")
+        log_path = (_progress_path_owned(Path(raw_log))
+                    if isinstance(raw_log, (str, Path)) else None)
+        if log_path is None or not log_path.exists():
             return task
         try:
             # 日志只回最近 64KB（字节，不是字符）：
@@ -243,12 +296,11 @@ class TaskManager:
             #      列表不带日志，只剩详情一条路径；
             #   2) 任务卡运行期间每 1.5s 轮询 /api/task-jobs/{id}，日志面板
             #      收起时也照传，1MB 时约 40MB/分钟/任务；
-            #   3) read_bytes() 是先读整个文件再切片，日志越大内存峰值越高；
-            #      要彻底解决得改成 seek 尾部读取，属于行为变更，需单独评估。
+            #   3) 读取走 _read_tail 的 seek，内存峰值固定为上限，与文件大小无关。
             #
             # 另：get/list 目前原样返回 command / cwd / log_path，未做字段剥离
             # （已确认暂不处理，勿在无讨论的情况下顺手改）。
-            raw = log_path.read_bytes()[-64 * 1024:]
+            raw = _read_tail(log_path, 64 * 1024)
             tail = raw.decode("utf-8", errors="replace")
             # ultralytics 的日志带 ANSI 颜色码（colorstr 不认 NO_COLOR），
             # 写进文件后前端会显示成 [34m[1m 这类乱码，展示前统一剥掉。
@@ -264,17 +316,35 @@ class TaskManager:
             # 路径从 command 的 --out 推断：best.pt 同目录的 progress.json。
             cmd = [str(x) for x in (task.get("command") or [])]
             meta = task.get("metadata") or {}
-            progress_p = Path(meta["progress_path"]) if meta.get("progress_path") else None
+            raw_progress = meta.get("progress_path")
+            progress_p = (_progress_path_owned(Path(raw_progress))
+                          if isinstance(raw_progress, (str, Path)) else None)
             if progress_p is None and "--out" in cmd:
                 try:
                     out = Path(cmd[cmd.index("--out") + 1])
-                    progress_p = out.parent / "progress.json"
-                except (IndexError, OSError):
+                    progress_p = _progress_path_owned(out.parent / "progress.json")
+                except (IndexError, OSError, TypeError):
                     progress_p = None
             loaded = False
             if progress_p and progress_p.exists():
                 try:
+                    if progress_p.stat().st_size > MAX_PROGRESS_BYTES:
+                        task["message"] = "进度文件超过大小上限，本轮进度暂不可用"
+                        return task
                     p = json.loads(progress_p.read_text(encoding="utf-8"))
+                    if not isinstance(p, dict):
+                        task["message"] = "进度文件格式错误，本轮进度暂不可用"
+                        return task
+                    run_id = str(meta.get("run_id") or "").strip()
+                    file_run_id = str(p.get("run_id") or "").strip()
+                    if run_id and file_run_id != run_id:
+                        # 同一模型目录里上一轮训练遗留的进度，或同名并发任务写的帧，
+                        # 都不属于本次任务；给明确文案，别让任务卡静默冻结在 0%。
+                        task["message"] = (
+                            "进度文件来自未升级的训练 CLI，本轮进度暂不可用"
+                            if not file_run_id else
+                            "进度文件属于另一次训练，本轮进度暂不可用")
+                        return task
                     epoch, total = int(p["epoch"]), int(p["total"])
                     if total > 0:
                         # CLI 可以给小数点级的总进度（含当前 epoch 已跑完的 batch）
@@ -291,19 +361,30 @@ class TaskManager:
                         detail = p.get("detail")
                         if not (isinstance(detail, list) and detail):
                             detail = [{"label": "进度", "value": f"{epoch}/{total}"}]
-                            for k, v in (p.get("metrics") or {}).items():
-                                detail.append({"label": str(k), "value": v})
-                            if p.get("eta_sec"):
-                                detail.append({"label": "eta", "value": f"{int(p['eta_sec'])}s"})
+                            metrics = p.get("metrics")
+                            if isinstance(metrics, dict):
+                                for k, v in metrics.items():
+                                    detail.append({"label": str(k), "value": v})
+                            try:
+                                eta = int(p.get("eta_sec") or 0)
+                            except (TypeError, ValueError):
+                                eta = 0
+                            if eta > 0:
+                                detail.append({"label": "eta", "value": f"{eta}s"})
                         task["progress_detail"] = detail
-                        if int(p.get("batch_total") or 0) > 0:
+                        try:
+                            batch_total = int(p.get("batch_total") or 0)
+                            batch_done = int(p.get("batch") or 0)
+                        except (TypeError, ValueError):
+                            batch_total, batch_done = 0, 0
+                        if batch_total > 0:
                             task["progress_batch"] = {
-                                "done": int(p.get("batch") or 0),
-                                "total": int(p["batch_total"]),
+                                "done": batch_done,
+                                "total": batch_total,
                                 "label": str(p.get("batch_label") or "本批"),
                             }
                         loaded = True
-                except (ValueError, KeyError, TypeError, OSError):
+                except (ValueError, KeyError, TypeError, AttributeError, OSError):
                     pass
             if loaded:
                 return task

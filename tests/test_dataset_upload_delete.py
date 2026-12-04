@@ -280,6 +280,28 @@ def test_register_rejects_cross_batch(client):
     assert "多个上传批次" in res.text
 
 
+def test_register_rejects_batch_plus_outside_file(client):
+    """同批次文件 + 批次目录之外的文件：根只能覆盖一半，必须 400。
+
+    只拦「多个批次」还不够——一个批次 + 一个非批次目录的文件时，
+    ``upload_batches`` 长度为 1，根会被收敛到批次目录，但被选中的文件还有
+    一个在外面，``file_count`` 与实际范围对不上。
+    """
+    up_batch = _upload(client, "a.jpg")
+    up_other = _upload(client, "b.jpg", subdir="mydata")
+
+    res = client.post(
+        "/api/data/register",
+        json={
+            "specMd": "# mixed root\n",
+            "datasetName": "demo_batch_plus_other",
+            "sourceFileIds": [up_batch.json()["fileId"], up_other.json()["fileId"]],
+        },
+    )
+    assert res.status_code == 400, res.text
+    assert "数据集根" in res.text
+
+
 def test_register_falls_back_when_subdir_is_not_batch(client):
     """subdir 不以 dataset_<数字> 命名时，data_path 退回文件所在目录。"""
     up = _upload(client, "a.jpg", subdir="mydata")
@@ -460,3 +482,17 @@ def test_delete_when_spec_md_missing(client):
     res = client.delete(f"/api/data/{ds_id}")
     assert res.status_code == 200, res.text
     assert res.json()["files_removed"] is True
+
+
+def test_invalid_rel_path_does_not_create_batch(client):
+    """非法 rel_path 被 400 拒绝时不该留下空批次目录。"""
+    from core import user_paths
+
+    batch = "dataset_1700000000002"
+    res = client.post(
+        "/api/file/upload",
+        data={"subdir": batch, "rel_path": "../evil.jpg"},
+        files={"file": ("a.jpg", b"fake-jpeg", "image/jpeg")},
+    )
+    assert res.status_code == 400
+    assert not (user_paths.USER_HOME_ROOT / "0" / "uploads" / batch).exists()

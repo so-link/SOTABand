@@ -96,12 +96,12 @@ def test_get_empty_name(api_data):
 
 @pytest.fixture
 def agent_cls(monkeypatch):
-    """把 DataRegistry._read 替换为可控假数据，并加载 InteractiveAgent。"""
-    from core.resource.registry.data_registry import DataRegistry
+    """把静态读 read_merged_entries 替换为可控假数据，并加载 InteractiveAgent。"""
+    import core.resource.registry.data_registry as dr
     from resources.agents.implementations.interactive_agent.agent import InteractiveAgent
 
     state = {"entries": []}
-    monkeypatch.setattr(DataRegistry, "_read", lambda self: state["entries"])
+    monkeypatch.setattr(dr, "read_merged_entries", lambda: state["entries"])
     return InteractiveAgent, state
 
 

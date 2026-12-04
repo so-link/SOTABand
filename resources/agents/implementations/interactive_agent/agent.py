@@ -534,9 +534,8 @@ class InteractiveAgent(BaseAgent):
             # 记录执行前的数据集 ID 列表，用于检测新注册的数据集
             datasets_before = set()
             try:
-                from core.resource.registry.data_registry import DataRegistry
-                dr = DataRegistry()
-                datasets_before = {d.get("id") for d in dr._read()}
+                from core.resource.registry.data_registry import read_merged_entries
+                datasets_before = {d.get("id") for d in read_merged_entries()}
             except Exception:
                 pass
 
@@ -592,9 +591,8 @@ class InteractiveAgent(BaseAgent):
                 # 检测工具执行过程中是否注册了新数据集
                 registered_dataset_id = None
                 try:
-                    from core.resource.registry.data_registry import DataRegistry
-                    dr = DataRegistry()
-                    datasets_after = {d.get("id") for d in dr._read()}
+                    from core.resource.registry.data_registry import read_merged_entries
+                    datasets_after = {d.get("id") for d in read_merged_entries()}
                     new_ids = datasets_after - datasets_before
                     if new_ids:
                         registered_dataset_id = list(new_ids)[0]
@@ -2170,8 +2168,8 @@ class InteractiveAgent(BaseAgent):
         if not dataset_id:
             return None
         try:
-            from core.resource.registry.data_registry import DataRegistry
-            for e in DataRegistry()._read():
+            from core.resource.registry.data_registry import read_merged_entries
+            for e in read_merged_entries():
                 if str(e.get("id")) == str(dataset_id) and e.get("status") == "active":
                     dp = str(e.get("data_path") or "")
                     if dp and Path(dp).is_dir():
@@ -2230,8 +2228,8 @@ class InteractiveAgent(BaseAgent):
         if ref is not None and not ref[1]:
             s = ref[0]
         try:
-            from core.resource.registry.data_registry import DataRegistry
-            entries = DataRegistry()._read()
+            from core.resource.registry.data_registry import read_merged_entries
+            entries = read_merged_entries()
         except Exception:
             entries = []
         entries = [e for e in entries if e.get("id")]
@@ -2293,8 +2291,8 @@ class InteractiveAgent(BaseAgent):
         # val 为空（初次追问场景）→ 列出真实数据集供用户选择，避免凭空猜名
         if not val and not candidates:
             try:
-                from core.resource.registry.data_registry import DataRegistry
-                entries = DataRegistry()._read()[:8]
+                from core.resource.registry.data_registry import read_merged_entries
+                entries = read_merged_entries()[:8]
                 candidates = [{"name": str(e.get("name") or ""), "id": str(e.get("id") or "")}
                               for e in entries if e.get("id")]
             except Exception:
@@ -2321,8 +2319,8 @@ class InteractiveAgent(BaseAgent):
     @staticmethod
     def _known_dataset_ids() -> list[str]:
         try:
-            from core.resource.registry.data_registry import DataRegistry
-            return [str(e.get("id")) for e in DataRegistry()._read() if e.get("id")]
+            from core.resource.registry.data_registry import read_merged_entries
+            return [str(e.get("id")) for e in read_merged_entries() if e.get("id")]
         except Exception:
             return []
 
@@ -2723,7 +2721,7 @@ class InteractiveAgent(BaseAgent):
         paths = []
         try:
             from pathlib import Path
-            from core.resource.registry.data_registry import DataRegistry
+            from core.resource.registry.data_registry import read_merged_entries
             project_root = Path(__file__).resolve().parent.parent.parent.parent.parent
 
             for att in attachments:
@@ -2760,7 +2758,7 @@ class InteractiveAgent(BaseAgent):
 
                 # 方式2: 已注册数据集 ID（历史客户端通道）
                 if ds_id:
-                    for e in DataRegistry()._read():
+                    for e in read_merged_entries():
                         if e["id"] == ds_id and e.get("status") == "active":
                             data_path = e.get("data_path", "")
                             if data_path:
