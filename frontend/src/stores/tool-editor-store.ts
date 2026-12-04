@@ -1,8 +1,106 @@
 import { create } from 'zustand'
-import { toolApi } from '@/services/api/tool'
+import { toolApi, type ClarifyQuestion, type RefineSpecChatResult } from '@/services/api/tool'
 import { confirmDialog } from '@/components/ui/confirm-dialog'
 
 export type EditorStep = 1 | 2 | 3 | 4
+
+/** 占位 toolId：新建工具尚未注册时使用，后端据此跳过注册项校验。 */
+export const DRAFT_TOOL_ID = '_draft_'
+
+/** 澄清问答合并进需求描述的固定标记（重复生成时按它替换旧块）。 */
+const CLARIFY_BLOCK_MARKER = '\n\n## 需求澄清（与用户确认）\n'
+const DEFAULT_CLARIFY_ANSWER = '由系统按最佳实践决定'
+
+/** 一轮澄清：问题 + 该轮的回答 */
+interface ClarifyRound {
+  questions: ClarifyQuestion[]
+  answers: Record<string, string>
+}
+
+/** 扁平化后的问答，用于请求下一轮 / 写入需求描述 */
+interface ClarifyQA {
+  question: string
+  answer: string
+  dimension?: string
+}
+
+/** 未回答的问题视为「按系统最佳实践决定」，与 UI 的「按你的判断」一致 */
+function commitClarifyAnswers(round: ClarifyRound): ClarifyRound {
+  const answers = { ...round.answers }
+  for (const q of round.questions) {
+    if (!(answers[q.id] || '').trim()) answers[q.id] = DEFAULT_CLARIFY_ANSWER
+  }
+  return { ...round, answers }
+}
+
+function flattenClarifyRounds(rounds: ClarifyRound[]): ClarifyQA[] {
+  return rounds.flatMap((round) => round.questions.map((q) => ({
+    question: q.question,
+    answer: (round.answers[q.id] || '').trim() || DEFAULT_CLARIFY_ANSWER,
+    dimension: q.dimension || '',
+  })))
+}
+
+function clarifyQuestionKey(text: string): string {
+  return (text || '')
+    .replace(/[\s，。！？、；：,.!?;:"'“”‘’（）()[\]【】<>《》\-—]/g, '')
+    .toLowerCase()
+}
+
+/** 拆出需求正文与末尾的确认块；base 用于判断「需求正文是否被改过」 */
+function splitClarifyBlock(text: string): { base: string; hasBlock: boolean } {
+  const idx = text.indexOf(CLARIFY_BLOCK_MARKER)
+  if (idx < 0) return { base: text.trimEnd(), hasBlock: false }
+  return { base: text.slice(0, idx).trimEnd(), hasBlock: true }
+}
+
+/** 解析需求描述里已有的确认块，避免重新生成时丢掉上一版确认过的答案 */
+function parseClarifyBlock(description: string): ClarifyQA[] {
+  const markerAt = description.indexOf(CLARIFY_BLOCK_MARKER)
+  if (markerAt < 0) return []
+  const block = description.slice(markerAt + CLARIFY_BLOCK_MARKER.length)
+  const out: ClarifyQA[] = []
+  let current: ClarifyQA | null = null
+  for (const line of block.split('\n')) {
+    const qMatch = line.match(/^- 问：(.*)$/)
+    if (qMatch) {
+      current = { question: qMatch[1].trim(), answer: '' }
+      out.push(current)
+      continue
+    }
+    const aMatch = line.match(/^\s+答：(.*)$/)
+    if (aMatch && current) current.answer = aMatch[1].trim()
+  }
+  return out
+}
+
+function mergeClarifyBlock(description: string, qa: ClarifyQA[]): string {
+  const base = description.split(CLARIFY_BLOCK_MARKER)[0].trimEnd()
+  // 旧块里的答案保留；同问题的新闻答以后者为准（支持回改后重新生成）
+  const mergedMap = new Map<string, ClarifyQA>()
+  for (const item of [...parseClarifyBlock(description), ...qa]) {
+    const key = clarifyQuestionKey(item.question)
+    if (!key) continue
+    mergedMap.set(key, item)
+  }
+  const merged = [...mergedMap.values()]
+  if (!merged.length) return description
+  const lines = merged.map((item) =>
+    `- 问：${item.question}\n  答：${item.answer || DEFAULT_CLARIFY_ANSWER}`)
+  return `${base}${CLARIFY_BLOCK_MARKER}` +
+    '以下信息已与用户确认，**优先级高于上方描述中的模糊表述**；' +
+    '若前后回答冲突，以靠后的回答为准：\n\n' +
+    lines.join('\n')
+}
+
+function buildSpecChatSummary(result: RefineSpecChatResult): string {
+  const parts: string[] = []
+  if (result.changed_nodes?.length) parts.push(`已修改：${result.changed_nodes.join('、')}`)
+  if (result.removed_nodes?.length) parts.push(`已移除：${result.removed_nodes.join('、')}`)
+  if (!result.changed) parts.push('本轮未修改文档')
+  if (result.note) parts.push(result.note)
+  return parts.join('\n') || '本轮未修改文档'
+}
 
 // 保存策略：手动保存（点击保存按钮或 Ctrl/Cmd+S）。
 // 不做自动保存，是因为工具代码改动会直接影响已发布的工具，
@@ -62,6 +160,28 @@ interface ToolEditorState {
   debugStream: string
   reasoningStream: string  // 模型思考过程（reasoning 事件累加）
   generationAbort: AbortController | null
+  // ── 生成前的需求澄清（按轮存储，最后一轮是当前可编辑轮）──
+  clarifyRounds: ClarifyRound[]
+  clarifyMaxRounds: number
+  /** 澄清请求的客户端兜底超时（后端配置 + 30s；默认 210s） */
+  clarifyTimeoutMs: number
+  /** 主调用 + JSON 重试均失败：需要用户选择重试或直接生成 */
+  clarifyFailed: boolean
+  /** 确认块对应的需求正文前缀；正文改了但前缀未变 → 旧答案仍有效 */
+  clarifyBase: string
+  /** 问题对应的 description 快照；description 变化后重新从第 1 轮开始 */
+  clarifyFor: string
+  isClarifying: boolean
+  clarifyError: string | null
+  /** 非错误的提示（如「旧确认记录已失效」） */
+  clarifyNotice: string
+  // ── 生成后的对话式纠偏 ──
+  specChatMessages: Array<{ role: 'user' | 'assistant'; content: string }>
+  isRefiningSpec: boolean
+  refineProgress: string
+  refineAbort: AbortController | null
+  /** 最近 5 版 MD，用于「撤销本次修改」 */
+  specUndo: string[]
 
   setDescription: (text: string) => void
   setReferenceCode: (code: string) => void
@@ -72,7 +192,29 @@ interface ToolEditorState {
   removeTag: (tag: string) => void
   setTestInput: (key: string, value: string) => void
   setSelectedMode: (mode: string) => void
+  setClarifyAnswer: (id: string, answer: string) => void
+  /** 点「生成 MD 文档」：重置轮次并请求第 1 轮澄清 */
   generateSpec: () => Promise<void>
+  /** 请求指定轮次的澄清；history 为此前所有轮次已确认的问答 */
+  requestClarify: (round: number, history: ClarifyQA[]) => Promise<void>
+  /** 读取后端澄清超时，设置客户端「超时 + 30s」兜底 */
+  loadClarifyTimeout: () => Promise<void>
+  /** 澄清失败后重试：保留已完成轮次，只重试失败的那一轮 */
+  retryClarify: () => Promise<void>
+  /** 确认当前轮：请求下一轮；已是最后一轮则直接生成 */
+  confirmClarifyRound: () => Promise<void>
+  /** 回改第 index 轮：清空后续轮次，重新可编辑 */
+  editClarifyRound: (index: number) => Promise<void>
+  /** 清空所有轮次，重新从第 1 轮开始 */
+  restartClarify: () => Promise<void>
+  /** 保留已答内容，跳过剩余轮次直接生成 */
+  skipClarify: () => Promise<void>
+  /** 实际调用 generate-spec；qa 为空时按当前轮次组装 */
+  runSpecGeneration: (qa?: ClarifyQA[]) => Promise<void>
+  /** 对话式纠偏：按用户自然语言修改整篇文档 */
+  sendSpecChat: (text: string) => Promise<void>
+  stopRefiningSpec: () => void
+  undoSpecChange: () => void
   generateCode: () => Promise<void>
   stopGeneration: () => void
   runTest: (files?: File[]) => Promise<void>
@@ -118,6 +260,10 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   editingToolId: null, editingToolName: '', baselineCode: '', baselineMd: '',
   baselineDescription: '', baselineReference: '',
   saveState: 'idle', saveError: null,
+  clarifyRounds: [], clarifyMaxRounds: 3, clarifyTimeoutMs: 210_000,
+  clarifyFailed: false,
+  clarifyBase: '', clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
+  specChatMessages: [], isRefiningSpec: false, refineProgress: '', refineAbort: null, specUndo: [],
 
   // 四个可编辑字段共用同一条脏标记刷新逻辑。
   // 放在 setter 里而不是要求每个调用方记得补一句 notifyEdit()：
@@ -133,6 +279,17 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   setStep: (step) => set({ step }),
   setTestInput: (key, value) => set((s) => ({ testInputs: { ...s.testInputs, [key]: value } })),
   setSelectedMode: (mode) => set({ selectedMode: mode }),
+  setClarifyAnswer: (id, answer) => set((s) => {
+    const rounds = s.clarifyRounds
+    if (!rounds.length) return {}
+    const last = rounds[rounds.length - 1]
+    return {
+      clarifyRounds: [
+        ...rounds.slice(0, -1),
+        { ...last, answers: { ...last.answers, [id]: answer } },
+      ],
+    }
+  }),
 
   // 手工微调代码后，让 AI 依据代码改动反向更新 MD 规范文档，
   // 实现「文档 → 代码 → 文档」的双向闭环。
@@ -305,6 +462,8 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     editingToolId: null, editingToolName: '', baselineCode: '', baselineMd: '',
     baselineDescription: '', baselineReference: '',
   saveState: 'idle', saveError: null,
+  clarifyRounds: [], clarifyMaxRounds: 3, clarifyBase: splitClarifyBlock(text).base, clarifyFailed: false, clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
+  specChatMessages: [], isRefiningSpec: false, refineProgress: '', refineAbort: null, specUndo: [],
   }),
 
   // 编辑已发布工具：保留现有 MD 与代码，直接从 step 2（审阅）开始，
@@ -335,6 +494,11 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
       isGenerating: false,
       isTesting: false,
       isAutoDebugging: false,
+      clarifyRounds: [], clarifyMaxRounds: 3,
+      clarifyBase: splitClarifyBlock(description || toolName).base,
+      clarifyFailed: false,
+      clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
+      specChatMessages: [], isRefiningSpec: false, refineProgress: '', refineAbort: null, specUndo: [],
     })
   },
 
@@ -347,23 +511,262 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     editingToolId: null, editingToolName: '', baselineCode: '', baselineMd: '',
   baselineDescription: '', baselineReference: '',
   saveState: 'idle', saveError: null,
+  clarifyRounds: [], clarifyMaxRounds: 3, clarifyBase: '', clarifyFailed: false, clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
+  specChatMessages: [], isRefiningSpec: false, refineProgress: '', refineAbort: null, specUndo: [],
   }),
 
+  /**
+   * 点「生成 MD 文档」：重置轮次并请求第 1 轮澄清。
+   * 有缺失信息 → 停在 Step1 逐轮问答；描述已足够具体 → 直接生成。
+   */
   generateSpec: async () => {
+    const s = get()
+    if (!s.description.trim() || s.isClarifying || s.isGenerating) return
+    const { base, hasBlock } = splitClarifyBlock(s.description)
+    if (hasBlock && base !== s.clarifyBase) {
+      // 用户在确认块之前改了需求 → 旧答案不再适用，先移除旧块再重新澄清
+      set({
+        description: base,
+        clarifyRounds: [], clarifyMaxRounds: 3,
+        clarifyBase: base, clarifyFor: base,
+        clarifyFailed: false,
+        clarifyError: null,
+        clarifyNotice: '需求描述已修改，旧的确认记录已失效，已重新澄清。',
+        error: null,
+      })
+    } else {
+      set({
+        clarifyRounds: [], clarifyMaxRounds: 3,
+        clarifyBase: base, clarifyFor: s.description,
+        clarifyFailed: false,
+        clarifyError: null, clarifyNotice: '', error: null,
+      })
+    }
+    await get().requestClarify(1, [])
+  },
+
+  loadClarifyTimeout: async () => {
+    try {
+      const cfg = await toolApi.getClarifyConfig()
+      const seconds = Number(cfg.timeout_seconds)
+      if (Number.isFinite(seconds) && seconds > 0) {
+        set({ clarifyTimeoutMs: Math.round(seconds * 1000) + 30_000 })
+      }
+    } catch {
+      // 读取失败沿用默认 210s，不影响澄清功能
+    }
+  },
+
+  requestClarify: async (round, history) => {
     const { description, referenceCode } = get()
-    if (!description.trim()) return
+    if (!description.trim() || get().isClarifying) return
 
     const abort = new AbortController()
-    set({ isGenerating: true, genStatus: '', error: null, generatedMd: '', reasoningStream: '', step: 2, generationAbort: abort })
+    let timedOut = false
+    const timer = window.setTimeout(() => {
+      timedOut = true
+      abort.abort()
+    }, get().clarifyTimeoutMs)
+    set({
+      isClarifying: true, clarifyError: null, clarifyFailed: false,
+      error: null,
+      generationAbort: abort,
+    })
+    try {
+      const result = await toolApi.clarifySpec(
+        description, referenceCode, history, round, abort.signal)
+      const questions = result.questions || []
+      const timeoutMessage = '澄清请求超时，请重试或直接生成文档。'
+      const failed = Boolean(result.clarify_failed || result.timed_out)
+      set({
+        isClarifying: false, generationAbort: null,
+        clarifyFor: description,
+        clarifyMaxRounds: result.max_rounds || get().clarifyMaxRounds,
+        clarifyFailed: failed,
+        clarifyError: failed
+          ? (result.timed_out
+              ? timeoutMessage
+              : '澄清模型暂时不可用，未能生成澄清问题。请重试或直接生成文档。')
+          : result.degraded
+            ? '澄清模型暂时不可用，已用通用问题兜底；可点「重试澄清」或直接生成文档。'
+            : null,
+      })
+      if (failed) return
+      if (questions.length > 0 && !result.capped) {
+        set((s) => ({
+          clarifyRounds: [...s.clarifyRounds, { questions, answers: {} }],
+        }))
+        return
+      }
+      await get().runSpecGeneration(history)
+    } catch (e) {
+      if (abort.signal.aborted) {
+        set({
+          isClarifying: false, generationAbort: null,
+          clarifyFailed: timedOut,
+          clarifyError: timedOut
+            ? '澄清请求超时，请重试或直接生成文档。'
+            : null,
+        })
+        return
+      }
+      // 澄清失败不再静默生成：显式告知并让用户选择重试/直接生成
+      set({
+        isClarifying: false, generationAbort: null,
+        clarifyFailed: true,
+        clarifyError: `需求澄清失败：${String(e)}`,
+      })
+    } finally {
+      window.clearTimeout(timer)
+    }
+  },
+
+  retryClarify: async () => {
+    const s = get()
+    if (s.isClarifying || s.isGenerating) return
+    if (s.clarifyFor !== s.description) {
+      await get().generateSpec()
+      return
+    }
+    const failed = s.clarifyFailed
+    set({ clarifyFailed: false, clarifyError: null })
+    const rounds = s.clarifyRounds
+    if (failed) {
+      // 失败轮没有进入 clarifyRounds：保留已完成轮次，重试下一轮
+      if (!rounds.length) {
+        await get().requestClarify(1, [])
+        return
+      }
+      const committed = [
+        ...rounds.slice(0, -1),
+        commitClarifyAnswers(rounds[rounds.length - 1]),
+      ]
+      set({ clarifyRounds: committed })
+      await get().requestClarify(
+        committed.length + 1, flattenClarifyRounds(committed))
+      return
+    }
+    // 有效 JSON 但漏问的兜底轮：重试当前这一轮，保留前面轮次
+    const historyRounds = rounds.length ? rounds.slice(0, -1) : []
+    set({ clarifyRounds: historyRounds })
+    await get().requestClarify(
+      Math.max(1, historyRounds.length + 1),
+      flattenClarifyRounds(historyRounds),
+    )
+  },
+
+  confirmClarifyRound: async () => {
+    const s = get()
+    if (s.isClarifying || s.isGenerating) return
+    if (s.clarifyFor !== s.description) {
+      await get().generateSpec()
+      return
+    }
+    const rounds = s.clarifyRounds
+    if (!rounds.length) {
+      await get().generateSpec()
+      return
+    }
+    // 未答问题落成「按最佳实践决定」，保证折叠摘要与最终需求一致
+    const committed = [
+      ...rounds.slice(0, -1),
+      commitClarifyAnswers(rounds[rounds.length - 1]),
+    ]
+    const qa = flattenClarifyRounds(committed)
+    set({ clarifyRounds: committed })
+    if (committed.length >= s.clarifyMaxRounds) {
+      await get().runSpecGeneration(qa)
+      return
+    }
+    await get().requestClarify(committed.length + 1, qa)
+  },
+
+  editClarifyRound: async (index) => {
+    const s = get()
+    if (s.isClarifying || s.isGenerating) return
+    if (index < 0 || index >= s.clarifyRounds.length - 1) return
+    const discard = s.clarifyRounds.length - 1 - index
+    const ok = await confirmDialog({
+      title: `修改第 ${index + 1} 轮回答？`,
+      description: `修改后会清空后续 ${discard} 轮已确认的问答，并重新检查。`,
+      confirmText: '修改并重新检查',
+    })
+    if (!ok) return
+    set({
+      clarifyRounds: s.clarifyRounds.slice(0, index + 1),
+      clarifyError: null,
+    })
+  },
+
+  restartClarify: async () => {
+    const s = get()
+    if (s.isClarifying || s.isGenerating) return
+    // 显式重新开始：旧确认块必须从描述里移除，否则后端仍会把它当成已确认
+    const { base } = splitClarifyBlock(s.description)
+    set({
+      description: base,
+      clarifyRounds: [], clarifyMaxRounds: 3,
+      clarifyBase: base, clarifyFor: base,
+      clarifyFailed: false,
+      clarifyError: null,
+      clarifyNotice: '已清空旧答案，重新开始澄清。',
+    })
+    await get().requestClarify(1, [])
+  },
+
+  skipClarify: async () => {
+    const s = get()
+    if (s.isClarifying || s.isGenerating) return
+    const rounds = s.clarifyRounds
+    const committed = rounds.length
+      ? [...rounds.slice(0, -1), commitClarifyAnswers(rounds[rounds.length - 1])]
+      : []
+    set({
+      clarifyRounds: committed,
+      clarifyFor: s.description,
+      clarifyFailed: false,
+      clarifyError: null,
+    })
+    await get().runSpecGeneration(flattenClarifyRounds(committed))
+  },
+
+  runSpecGeneration: async (qa) => {
+    if (get().isGenerating) return
+    const { description, referenceCode, clarifyRounds } = get()
+    if (!description.trim()) return
+    const flat = qa ?? flattenClarifyRounds(clarifyRounds)
+    const base = splitClarifyBlock(description).base
+    // 确认过的问答写进需求描述：保存/注册/下次编辑都自然带着这份记录
+    const merged = mergeClarifyBlock(description, flat)
+
+    const abort = new AbortController()
+    set({
+      isGenerating: true, isClarifying: false, genStatus: '', error: null,
+      // 澄清阶段的提示只属于 Step1；进入生成后必须清掉，不能漏到 Step2
+      clarifyError: null, clarifyNotice: '', clarifyFailed: false,
+      generatedMd: '', reasoningStream: '', step: 2, generationAbort: abort,
+      // 新文档：上一份文档的对话记录与撤销栈不再适用
+      specChatMessages: [], specUndo: [], isRefiningSpec: false,
+      refineAbort: null, refineProgress: '',
+    })
     try {
       const result = await toolApi.generateSpec(
-        description, referenceCode,
+        merged, referenceCode,
         (token) => set((s) => ({ generatedMd: s.generatedMd + token })),
         (token) => set((s) => ({ reasoningStream: s.reasoningStream + token })),
         abort.signal,
         (message) => set({ genStatus: message }),
       )
-      set({ generatedMd: result.spec_md, tags: result.tags || [], isGenerating: false, genStatus: '', generationAbort: null })
+      set({
+        generatedMd: result.spec_md, tags: result.tags || [],
+        isGenerating: false, genStatus: '', generationAbort: null,
+        clarifyBase: base,
+        ...(flat.length
+          ? { description: merged, clarifyFor: merged }
+          : {}),
+      })
+      // 需求描述被追加了澄清记录：已注册工具需要提示「未保存」。
+      if (flat.length && get().editingToolId) get().notifyEdit()
       // 文档生成后，后台预生成「人话摘要」。
       // 摘要需调用推理模型，实测约 30 秒——不能并入主流程（会让生成文档
       // 从 27 秒变成 57 秒，产生卡死感）。因此这里后台静默发起，
@@ -378,9 +781,88 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     }
   },
 
+  /** 对话式纠偏：整篇更新，done 后自动应用，旧版本进撤销栈 */
+  sendSpecChat: async (text) => {
+    const content = text.trim()
+    if (!content) return
+    const s = get()
+    if (!s.generatedMd.trim() || s.isRefiningSpec || s.isGenerating) return
+
+    const history = [...s.specChatMessages, { role: 'user' as const, content }]
+    const abort = new AbortController()
+    set({
+      specChatMessages: history, isRefiningSpec: true,
+      refineProgress: '', refineAbort: abort, error: null,
+    })
+    let received = 0
+    try {
+      const result = await toolApi.refineSpecChat(
+        {
+          toolId: s.editingToolId || DRAFT_TOOL_ID,
+          specMd: s.generatedMd,
+          messages: history,
+        },
+        (token) => {
+          received += token.length
+          set({ refineProgress: String(received) })
+        },
+        abort.signal,
+      )
+      const prevMd = s.generatedMd
+      const changed = Boolean(result.changed && result.updated_md)
+      set((cur) => ({
+        isRefiningSpec: false, refineAbort: null, refineProgress: '',
+        specChatMessages: [...cur.specChatMessages, {
+          role: 'assistant', content: buildSpecChatSummary(result),
+        }],
+        ...(changed
+          ? {
+              generatedMd: result.updated_md,
+              specUndo: [...cur.specUndo, prevMd].slice(-5),
+            }
+          : {}),
+      }))
+      if (changed) get().notifyEdit()
+    } catch (e) {
+      if (abort.signal.aborted) {
+        set({ isRefiningSpec: false, refineAbort: null, refineProgress: '' })
+        return
+      }
+      set((cur) => ({
+        isRefiningSpec: false, refineAbort: null, refineProgress: '',
+        specChatMessages: [...cur.specChatMessages, {
+          role: 'assistant', content: `本轮修改失败：${String(e)}`,
+        }],
+      }))
+    }
+  },
+
+  stopRefiningSpec: () => {
+    get().refineAbort?.abort()
+    set({ isRefiningSpec: false, refineAbort: null, refineProgress: '' })
+  },
+
+  undoSpecChange: () => {
+    const { specUndo } = get()
+    if (!specUndo.length) return
+    const prev = specUndo[specUndo.length - 1]
+    set((cur) => ({
+      specUndo: cur.specUndo.slice(0, -1),
+      generatedMd: prev,
+      specChatMessages: [...cur.specChatMessages, {
+        role: 'assistant', content: '已撤销上一步修改。',
+      }],
+    }))
+    get().notifyEdit()
+  },
+
   stopGeneration: () => {
     const { generationAbort } = get()
     generationAbort?.abort()
+    set({
+      isGenerating: false, isClarifying: false,
+      generationAbort: null, genStatus: '',
+    })
   },
 
   // 后台预生成摘要：不设置 isGenerating，避免阻塞界面交互
@@ -388,7 +870,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     const { generatedMd, editingToolId } = get()
     if (!generatedMd.trim()) return
     try {
-      await toolApi.getSpecOutline(editingToolId || '_draft_', generatedMd, true)
+      await toolApi.getSpecOutline(editingToolId || DRAFT_TOOL_ID, generatedMd, true)
     } catch {
       // 预生成失败无需打扰使用者：点开概览时可手动重试
     }

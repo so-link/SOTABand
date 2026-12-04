@@ -12,12 +12,9 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardBody } from '@/components/ui/card'
 
-/** 占位 toolId：新建工具尚未注册时使用。后端据此跳过注册项校验，
- *  概览与精化照常可用，但不能落盘（无注册项可写）。 */
-const DRAFT_TOOL_ID = '_draft_'
 import { useUIStore } from '@/stores/ui-store'
 import { useResourceStore } from '@/stores/resource-store'
-import { useToolEditorStore } from '@/stores/tool-editor-store'
+import { useToolEditorStore, DRAFT_TOOL_ID } from '@/stores/tool-editor-store'
 import { useTabIndent } from '@/hooks/use-tab-indent'
 import { useSaveShortcut } from '@/hooks/use-save-shortcut'
 import { useStickToBottom } from '@/hooks/use-stick-to-bottom'
@@ -242,7 +239,18 @@ export function ToolEditorView() {
 }
 
 function Step1() {
-  const { description, setDescription, referenceCode, setReferenceCode, generateSpec, isGenerating, error } = useToolEditorStore()
+  const {
+    description, setDescription, referenceCode, setReferenceCode,
+    generateSpec, confirmClarifyRound, editClarifyRound, skipClarify, restartClarify,
+    stopGeneration,
+    isGenerating, isClarifying, error,
+    clarifyRounds, clarifyMaxRounds, setClarifyAnswer, clarifyError,
+    clarifyNotice, clarifyFailed, retryClarify,
+  } = useToolEditorStore()
+  const currentRound = clarifyRounds.length
+    ? clarifyRounds[clarifyRounds.length - 1]
+    : null
+  const isLastRound = clarifyRounds.length >= clarifyMaxRounds
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const BASE = ''
   // 参考代码是 Python，用 4 空格缩进
@@ -270,6 +278,8 @@ function Step1() {
   const [tRange, setTRange] = useState({ start: 0, end: 0 })
 
   useEffect(() => {
+    // 读取后端澄清超时配置，前端按「配置 + 30s」设置兜底；失败沿用默认值
+    void useToolEditorStore.getState().loadClarifyTimeout()
     const TIMEOUT_MS = 10000
     // 统一的列表拉取：带超时与失败原因细分，失败走 onFail 而不是静默吞掉。
     // network：连不上（ECONNREFUSED）、超时——后端多半没起；
@@ -401,11 +411,192 @@ function Step1() {
             ))}
         </div>, document.body)}
       {error && <div className="flex items-center gap-1.5 mt-2 text-[13px] text-maia-danger"><XCircle className="h-3 w-3" />{error}</div>}
-      <div className="flex justify-end items-center mt-4">
-        <Button onClick={generateSpec} disabled={!description.trim() || isGenerating}>
-          {isGenerating ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />生成中...</> : <>生成 MD 文档<ArrowRight className="h-3.5 w-3.5" /></>}
-        </Button>
-      </div>
+      {clarifyError && !clarifyFailed && (
+        <div className="mt-2 flex items-center gap-2 text-[12px] text-amber-500">
+          <span>{clarifyError}</span>
+          <button
+            type="button"
+            onClick={() => void retryClarify()}
+            disabled={isClarifying || isGenerating}
+            className="text-maia-accent hover:underline disabled:opacity-40"
+          >
+            重试澄清
+          </button>
+        </div>
+      )}
+      {clarifyNotice && <div className="mt-2 text-[12px] text-maia-accent">{clarifyNotice}</div>}
+
+      {clarifyFailed && (
+        <div className="mt-4 rounded-lg border border-maia-danger/30 bg-maia-danger/5 p-3">
+          <div className="text-[13px] font-medium text-maia-text-heading">澄清没有成功</div>
+          <div className="mt-1 text-[12px] text-maia-text-muted">
+            {clarifyError || '澄清模型暂时不可用，未能生成澄清问题。'}
+          </div>
+          <div className="flex justify-end items-center gap-3 mt-3">
+            <Button
+              variant="outline"
+              onClick={() => void retryClarify()}
+              disabled={isClarifying || isGenerating}
+            >
+              重试澄清
+            </Button>
+            <Button
+              onClick={() => void skipClarify()}
+              disabled={isClarifying || isGenerating}
+            >
+              直接生成文档
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* 已完成轮次：折叠展示，可回改（回改会清空后续轮次） */}
+      {clarifyRounds.slice(0, -1).map((round, idx) => (
+        <details
+          key={idx}
+          className="mt-3 rounded-lg border border-maia-border bg-maia-bg/30"
+        >
+          <summary className="flex items-center justify-between px-3 py-2 cursor-pointer text-[12px] text-maia-text-secondary">
+            <span>第 {idx + 1} 轮已确认 {round.questions.length} 项（点击查看）</span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                void editClarifyRound(idx)
+              }}
+              className="text-maia-accent hover:underline"
+            >
+              修改
+            </button>
+          </summary>
+          <div className="px-3 pb-2 space-y-1.5 text-[12px] text-maia-text-muted">
+            {round.questions.map((q) => (
+              <div key={q.id}>
+                <span className="text-maia-text-secondary">问：{q.question}</span>
+                <div>答：{round.answers[q.id] || '由系统按最佳实践决定'}</div>
+              </div>
+            ))}
+          </div>
+        </details>
+      ))}
+
+      {currentRound && (
+        <div className="mt-4 rounded-lg border border-maia-accent/30 bg-maia-accent/5 p-3">
+          <div className="flex items-center gap-1.5 mb-2 text-[13px] font-medium text-maia-text-heading">
+            <Sparkles className="h-3.5 w-3.5 text-maia-accent" />
+            第 {clarifyRounds.length} 轮确认（共 {currentRound.questions.length} 项）
+            <span className="text-[12px] text-maia-text-muted font-normal">
+              最多 {clarifyMaxRounds} 轮；可留空由系统按最佳实践决定
+            </span>
+          </div>
+          <div className="space-y-3">
+            {currentRound.questions.map((q) => {
+              const answer = currentRound.answers[q.id] || ''
+              const isCustom = Boolean(answer) && !q.options.includes(answer)
+              const chip = (label: string, value: string) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => setClarifyAnswer(q.id, value)}
+                  disabled={isClarifying || isGenerating}
+                  className={`px-2 py-0.5 rounded-full border text-[12px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                    answer === value
+                      ? 'bg-maia-accent text-white border-maia-accent'
+                      : 'border-maia-border text-maia-text-secondary hover:border-maia-accent/50'
+                  }`}
+                >
+                  {label}
+                </button>
+              )
+              return (
+                <div key={q.id}>
+                  <div className="text-[13px] text-maia-text mb-1">{q.question}</div>
+                  {q.why && <div className="text-[12px] text-maia-text-muted mb-1">{q.why}</div>}
+                  <div className="flex flex-wrap gap-1.5">
+                    {q.options.map((opt) => chip(opt, opt))}
+                    {chip('按你的判断', '')}
+                  </div>
+                  {q.allowCustom && (
+                    <input
+                      value={isCustom ? answer : ''}
+                      onChange={(e) => setClarifyAnswer(q.id, e.target.value)}
+                      disabled={isClarifying || isGenerating}
+                      placeholder="或输入你的回答…"
+                      className="mt-1.5 w-full rounded border border-maia-border bg-maia-surface px-2 py-1 text-[12px] outline-none focus:border-maia-accent/40 placeholder:text-maia-text-muted disabled:opacity-60"
+                    />
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          <div className="flex justify-between items-center gap-3 mt-3">
+            <button
+              type="button"
+              onClick={() => void restartClarify()}
+              disabled={isGenerating || isClarifying}
+              title="清空已确认的问答，从第 1 轮重新澄清"
+              className="text-[12px] text-maia-text-muted hover:text-maia-text disabled:opacity-40"
+            >
+              清空旧答案，重新澄清
+            </button>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => void skipClarify()}
+                disabled={isGenerating || isClarifying}
+                className="text-[12px] text-maia-text-muted hover:text-maia-text disabled:opacity-40"
+              >
+                直接生成文档
+              </button>
+              <Button
+                onClick={() => void confirmClarifyRound()}
+                disabled={isGenerating || isClarifying}
+              >
+                {isClarifying
+                  ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />正在检查是否还有新问题…</>
+                  : isLastRound
+                    ? <>开始生成文档<ArrowRight className="h-3.5 w-3.5" /></>
+                    : <>确认，继续检查<ArrowRight className="h-3.5 w-3.5" /></>}
+              </Button>
+            </div>
+          </div>
+          {isClarifying && (
+            <div className="mt-2 flex items-center gap-2 text-[12px] text-maia-accent">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              正在结合你的回答检查是否还有新问题…
+              <button
+                type="button"
+                onClick={stopGeneration}
+                className="ml-auto text-maia-danger hover:underline"
+              >
+                中止
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {clarifyRounds.length === 0 && !clarifyFailed && (
+        <div className="flex justify-end items-center gap-2 mt-4">
+          {isClarifying && (
+            <button
+              type="button"
+              onClick={stopGeneration}
+              className="text-[12px] text-maia-danger hover:underline"
+            >
+              中止
+            </button>
+          )}
+          <Button onClick={generateSpec} disabled={!description.trim() || isGenerating || isClarifying}>
+            {isClarifying
+              ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />正在判断需求是否完整…</>
+              : isGenerating
+                ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />生成中...</>
+                : <>生成 MD 文档<ArrowRight className="h-3.5 w-3.5" /></>}
+          </Button>
+        </div>
+      )}
     </div>
   )
 }
@@ -660,9 +851,121 @@ function ReasoningPanel({ text, active }: { text: string; active: boolean }) {
   )
 }
 
+// ── 生成后的对话式纠偏面板 ──────────────────────────────────────
+function SpecChatPanel() {
+  const {
+    specChatMessages, isRefiningSpec, refineProgress, specUndo,
+    sendSpecChat, stopRefiningSpec, undoSpecChange, isGenerating,
+  } = useToolEditorStore()
+  const [open, setOpen] = useState(true)
+  const [text, setText] = useState('')
+  const endRef = useRef<HTMLDivElement>(null)
+  useStickToBottom(endRef, specChatMessages.length + refineProgress.length)
+
+  const busy = isRefiningSpec || isGenerating
+  const submit = () => {
+    const content = text.trim()
+    if (!content || busy) return
+    setText('')
+    void sendSpecChat(content)
+  }
+  const toggle = () => setOpen((v) => !v)
+
+  return (
+    <div className="mb-3 rounded-lg border border-maia-border">
+      <div className="flex items-center justify-between px-3 py-2 hover:bg-maia-bg/40">
+        <button
+          type="button"
+          onClick={toggle}
+          className="flex-1 flex items-center gap-1.5 text-left"
+        >
+          <Sparkles className="h-3.5 w-3.5 text-maia-accent" />
+          <span className="text-[13px] text-maia-text-secondary">和 AI 对话修改文档</span>
+          {isRefiningSpec && <Loader2 className="h-3 w-3 animate-spin text-maia-accent" />}
+        </button>
+        <div className="flex items-center gap-2">
+          {specUndo.length > 0 && (
+            <button
+              type="button"
+              onClick={undoSpecChange}
+              title="恢复为上一次对话修改前的文档"
+              className="text-[12px] text-maia-text-muted hover:text-maia-accent"
+            >
+              撤销本次修改
+            </button>
+          )}
+          <button type="button" onClick={toggle}>
+            {open
+              ? <ChevronDown className="h-3 w-3 text-maia-text-muted" />
+              : <ChevronRight className="h-3 w-3 text-maia-text-muted" />}
+          </button>
+        </div>
+      </div>
+
+      {open && (
+        <div className="px-3 pb-3 border-t border-maia-border">
+          <p className="text-[12px] text-maia-text-muted mt-2 mb-2">
+            直接说要改哪里，例如「把输出改成表格，列为 时间/数值」「默认值统一改成 4」。
+            修改会应用到上方文档，最终仍需点工具条上的「保存文档」落盘。
+          </p>
+          {specChatMessages.length > 0 && (
+            <div className="max-h-56 overflow-auto space-y-2 mb-2 pr-1">
+              {specChatMessages.map((m, i) => (
+                <div
+                  key={i}
+                  className={`max-w-[85%] rounded-lg px-3 py-2 text-[12px] whitespace-pre-wrap ${
+                    m.role === 'user'
+                      ? 'ml-auto bg-maia-accent/10 text-maia-text'
+                      : 'bg-maia-bg text-maia-text-secondary'
+                  }`}
+                >
+                  {m.content}
+                </div>
+              ))}
+              <div ref={endRef} />
+            </div>
+          )}
+          {isRefiningSpec && (
+            <div className="mb-2 flex items-center gap-1.5 text-[12px] text-maia-accent">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              正在按你的要求更新文档…{refineProgress ? `（已接收 ${refineProgress} 字）` : ''}
+              <button
+                type="button"
+                onClick={stopRefiningSpec}
+                className="ml-auto text-maia-danger hover:underline"
+              >
+                中止
+              </button>
+            </div>
+          )}
+          <div className="flex items-end gap-2">
+            <textarea
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault()
+                  submit()
+                }
+              }}
+              rows={2}
+              disabled={busy}
+              placeholder={isGenerating ? '文档生成完成后即可对话修改' : '描述要改哪里（Ctrl/Cmd+Enter 发送）'}
+              className="flex-1 rounded-lg border border-maia-border bg-maia-surface px-3 py-2 text-[12px] outline-none resize-none focus:border-maia-accent/40 placeholder:text-maia-text-muted disabled:opacity-60"
+            />
+            <Button size="sm" onClick={submit} disabled={!text.trim() || busy}>
+              发送
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function Step2() {
   const { generatedMd, setGeneratedMd, tags, addTag, removeTag, generateCode, stopGeneration, setStep, isGenerating, error,
-          reasoningStream, genStatus, editingToolId } = useToolEditorStore()
+          reasoningStream, genStatus, editingToolId, isRefiningSpec } = useToolEditorStore()
   const [editing, setEditing] = useState(false)
   const [newTag, setNewTag] = useState('')
   // Markdown 用 2 空格缩进
@@ -745,6 +1048,9 @@ function Step2() {
         )}
       </div>
 
+      {/* 生成后的对话式纠偏：比逐节点手动定位更适合「整体改」类需求 */}
+      {generatedMd.trim() && <SpecChatPanel />}
+
       {/* 概览层：人话要点 + 节点级精化。
           放在技术文档上方，让使用者先建立整体印象，再决定是否深入细节。
           只要有文档内容就显示——新建工具（尚未注册）同样需要看懂文档，
@@ -764,7 +1070,7 @@ function Step2() {
           onChange={handleMdChange}
           onKeyDown={onTabIndent}
           rows={18}
-          readOnly={isGenerating}
+          readOnly={isGenerating || isRefiningSpec}
           className="w-full rounded-lg border border-maia-border bg-maia-bg/50 px-4 py-3 text-[13px] font-mono outline-none resize-y focus:border-maia-accent/40"
           spellCheck={false}
         />
@@ -775,14 +1081,14 @@ function Step2() {
 
       {error && <div className="flex items-center gap-1.5 mt-2 text-[13px] text-maia-danger"><XCircle className="h-3 w-3" />{error}</div>}
       <div className="flex justify-between mt-4">
-        <Button variant="outline" onClick={() => setStep(1)} disabled={isGenerating}><ArrowLeft className="h-3.5 w-3.5" />返回修改需求</Button>
+        <Button variant="outline" onClick={() => setStep(1)} disabled={isGenerating || isRefiningSpec}><ArrowLeft className="h-3.5 w-3.5" />返回修改需求</Button>
         <div className="flex items-center gap-2">
           {isGenerating ? (
             <Button variant="outline" onClick={stopGeneration}>
               <XCircle className="h-3.5 w-3.5" />中止生成
             </Button>
           ) : (
-            <Button onClick={generateCode} disabled={!generatedMd.trim()}>
+            <Button onClick={generateCode} disabled={!generatedMd.trim() || isRefiningSpec}>
               生成代码和测试<ArrowRight className="h-3.5 w-3.5" />
             </Button>
           )}

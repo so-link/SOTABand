@@ -9,6 +9,35 @@ class GenerateToolSpecRequest(BaseModel):
     reference_code: str = ""  # 用户提供的参考代码
 
 
+class ClarifyQA(BaseModel):
+    """一轮澄清中已确认的问答"""
+    question: str = ""
+    answer: str = ""
+    dimension: str = ""
+
+
+class ClarifyToolSpecRequest(BaseModel):
+    """生成 MD 前的需求澄清：判断描述缺哪些关键信息（支持多轮）"""
+    description: str = ""
+    reference_code: str = ""
+    clarifications: list[ClarifyQA] = Field(default_factory=list)
+    round: int = 1
+
+
+class SpecChatMessage(BaseModel):
+    """规范文档对话纠偏中的一条消息（仅 user / assistant）"""
+    role: str = "user"
+    content: str = ""
+
+
+class RefineSpecChatRequest(BaseModel):
+    """按对话修改整篇 MD 规范文档"""
+    spec_md: str = Field(default="", alias="specMd")
+    messages: list[SpecChatMessage] = Field(default_factory=list)
+
+    model_config = {"populate_by_name": True}
+
+
 class GenerateToolCodeRequest(BaseModel):
     """MD → 工具代码 + 测试数据"""
     spec_md: str = Field(alias="specMd")
