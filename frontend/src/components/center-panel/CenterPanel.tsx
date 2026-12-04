@@ -14,6 +14,7 @@ import { ToolDetailView } from './ToolDetailView'
 import { ModelDetailView } from './ModelDetailView'
 import { DatasetEditorView } from './DatasetEditorView'
 import { RepositoryView } from './RepositoryView'
+import { OnlineMarketView } from './OnlineMarketView'
 import { DatasetRepositoryView } from './DatasetRepositoryView'
 import { SettingsView } from './SettingsView'
 import { AccountView } from './AccountView'
@@ -36,6 +37,7 @@ const TAB_CONFIG: Record<ActiveView, { label: string; icon: typeof MessageSquare
   'dataset-editor':{ label: '数据集',  icon: BarChart3 },
   'dataset-repository': { label: '数据集仓库', icon: Package },
   'repository':    { label: '工具仓库',    icon: Package },
+  'online-market': { label: '在线工具库', icon: Package },
   'cron-jobs':     { label: '定时任务',  icon: CalendarClock },
   settings:        { label: '设置',    icon: Settings },
   account:         { label: '账号',    icon: User },
@@ -309,6 +311,7 @@ function ViewRouter({ view }: { view: ActiveView }) {
     case 'dataset-editor': return <DatasetEditorView />
     case 'dataset-repository': return <DatasetRepositoryView />
     case 'repository': return <RepositoryView />
+    case 'online-market': return <OnlineMarketView />
     case 'cron-jobs': return <CronJobsView />
     case 'settings': return <SettingsView />
     case 'account': return <AccountView />

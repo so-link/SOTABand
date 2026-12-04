@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-03T03:17:21+00:00",
+  "generated_at": "2026-12-04T02:46:35+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 164,
+  "count": 167,
   "routes": [
     {
       "key": "GET /",
@@ -1030,6 +1030,36 @@
       ],
       "summary": "Test Connection",
       "operation_id": "test_connection_api_llm_test_connection_get"
+    },
+    {
+      "key": "GET /api/market/releases/{release_id}/download",
+      "method": "GET",
+      "path": "/api/market/releases/{release_id}/download",
+      "tags": [
+        "market"
+      ],
+      "summary": "Download Release",
+      "operation_id": "download_release_api_market_releases__release_id__download_get"
+    },
+    {
+      "key": "GET /api/market/tools",
+      "method": "GET",
+      "path": "/api/market/tools",
+      "tags": [
+        "market"
+      ],
+      "summary": "List Tools",
+      "operation_id": "list_tools_api_market_tools_get"
+    },
+    {
+      "key": "GET /api/market/tools/{tool_id}",
+      "method": "GET",
+      "path": "/api/market/tools/{tool_id}",
+      "tags": [
+        "market"
+      ],
+      "summary": "Tool Detail",
+      "operation_id": "tool_detail_api_market_tools__tool_id__get"
     },
     {
       "key": "POST /api/migrate/agent/import-upload",

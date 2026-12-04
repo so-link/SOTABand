@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03T03:17:21+00:00",
+  "generated_at": "2026-12-04T02:46:35+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -588,6 +588,36 @@
       "path": "/api/llm/test-connection",
       "tags": [
         "llm"
+      ]
+    },
+    "GET /api/market/releases/{release_id}/download": {
+      "mode": "ui-action",
+      "spec": "test_online_market.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/market/releases/{release_id}/download",
+      "tags": [
+        "market"
+      ]
+    },
+    "GET /api/market/tools": {
+      "mode": "ui-consume",
+      "spec": "test_online_market.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/market/tools",
+      "tags": [
+        "market"
+      ]
+    },
+    "GET /api/market/tools/{tool_id}": {
+      "mode": "ui-consume",
+      "spec": "test_online_market.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/market/tools/{tool_id}",
+      "tags": [
+        "market"
       ]
     },
     "GET /api/migrate/info": {
