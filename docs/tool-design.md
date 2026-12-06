@@ -191,10 +191,15 @@ created: {日期}
 `yolo-train` / `yolo-infer` 的训练与推理 CLI 跑在 `<项目根>/envs/yolo/` 这套
 独立环境里，依赖清单是 `scripts/yolo_requirements.txt`（GPU 版
 `yolo_requirements_gpu.txt`），由 `scripts/setup_yolo_env.py` 安装与校验。
-这些依赖**不写进工具自己的 requirements.txt**：工具 `.venv` 与主环境的
-numpy 版本和 ultralytics 的约束冲突：主环境固定 `numpy>=2`，而
-`ultralytics` / `torch` 的部分算子仍按 `numpy<2` 编译，装进同一环境会互相顶掉。
-实测记录留在本地日志（`logs/` 被 .gitignore 忽略），不随仓库分发，以本节结论为准。
+这些依赖**不写进工具自己的 requirements.txt**：两套环境的版本 pin 不能共存。
+工具 `.venv` 按各自 requirements 固定 `numpy==2.5.4`（例如
+`resources/tools/implementations/digit-recognition/requirements.txt`），而
+`scripts/yolo_requirements.txt` 把整套传递依赖 pin 死在
+`torch==2.4.1` / `torchvision==0.19.1` / `numpy==1.24.3` /
+`ultralytics==8.3.110`（`scripts/setup_yolo_env.py:55` 标注为本机实测可用组合）。
+此外该组合只能用 Python 3.11：`numpy 1.24.3` / `scipy 1.10.1` / `pandas 2.0.3`
+没有 cp312 wheel（`setup_yolo_env.py:64-65`、`docs/deploy.md` 的版本约束），
+而主项目 venv 允许 3.12。因此单独建 `<项目根>/envs/yolo` 是最低成本的隔离方式。
 
 平台侧 `scripts/check_tool_env.py` 把「工具 .venv 就绪」和「YOLO 环境就绪」
 分开报告：检查 `envs/yolo` 解释器是否存在，并用该解释器探测 CLI 实际 import
