@@ -8,7 +8,7 @@
     <out>/images/<name>.jpg      原图
     <out>/labels/<stem>.txt      YOLO 标签（空文件 = 未检出）
     <out>/data.yaml              nc + names
-  带框预览图写到 --preview-dir（数据集目录之外），不参与任何训练扫描。
+  带框预览图写到 --preview-dir（工作副本内 _previews/ 下，_ 前缀不参与训练扫描）。
 
 独立文件的好处：真实行号 traceback、无 f-string 转义、stdout 不被 ultralytics
 warning 污染、可单独调试。
@@ -178,10 +178,12 @@ def main() -> int:
     ap.add_argument("--relabel", default="missing", choices=("missing", "all"),
                     help="missing=只推没有标签的图（空标签文件视为已完成）；all=全部重推，旧标签备份")
     ap.add_argument("--result", default="", help="结构化结果 JSON 的写出路径")
+    ap.add_argument("--run-id", default="", help="本轮推理标识；写进 progress.json 供任务卡校验")
     args = ap.parse_args()
 
     result_path = Path(args.result) if args.result else None
     progress_path = Path(args.out) / "progress.json"
+    run_id = args.run_id
     started = time.time()
 
     def write_json(path: Path, obj: dict) -> None:
@@ -317,6 +319,7 @@ def main() -> int:
                     if i % 10 == 0 or i == len(imgs):
                         log(f"PROGRESS: {i}/{len(imgs)}")
                         write_json(progress_path, {
+                            "run_id": run_id,
                             "epoch": i, "total": len(imgs),
                             "message": f"推理中 {i}/{len(imgs)} 张",
                             "detail": [{"label": "成功", "value": result["ok"]},
@@ -339,11 +342,9 @@ def main() -> int:
 
     if result_path is not None:
         write_json(result_path, result)
-    # 运行期进度文件收进 _reports，避免留在数据集根目录
-    if progress_path.exists():
-        reports = Path(args.out) / "_reports"
-        reports.mkdir(parents=True, exist_ok=True)
-        progress_path.replace(reports / "infer_progress.json")
+    # 进度文件留在原地：metadata.progress_path 声明的就是 <out>/progress.json，
+    # 收尾搬走会让任务卡在 finalizing 阶段（status 仍 running、前端仍在轮询）
+    # 读不到帧。上一轮遗留的帧靠 run_id 判定，不靠搬走。
 
     # stdout 只输出一行 JSON（工具只解析这一行）
     print(json.dumps(result, ensure_ascii=False))

@@ -340,10 +340,11 @@ class TaskManager:
                     if run_id and file_run_id != run_id:
                         # 同一模型目录里上一轮训练遗留的进度，或同名并发任务写的帧，
                         # 都不属于本次任务；给明确文案，别让任务卡静默冻结在 0%。
+                        # 进度契约对训练/推理/标注/划分通用，文案不能写死业务词。
                         task["message"] = (
-                            "进度文件来自未升级的训练 CLI，本轮进度暂不可用"
+                            "进度文件来自未升级的任务 CLI，本轮进度暂不可用"
                             if not file_run_id else
-                            "进度文件属于另一次训练，本轮进度暂不可用")
+                            "进度文件属于另一次任务，本轮进度暂不可用")
                         return task
                     epoch, total = int(p["epoch"]), int(p["total"])
                     if total > 0:

@@ -353,6 +353,32 @@ def _model_path(model_name: str) -> str:
     raise RuntimeError(f"模型权重文件不可读: {mp}")
 
 
+def _work_copy_busy(work_id: str) -> str:
+    """同一工作副本是否已有推理任务在跑，返回占用它的任务 id（无则空串）。
+
+    两个推理任务共用 <work>/progress.json 与 _reports/infer_result.json：
+    进度帧的 run_id 互相不匹配，两张任务卡都读不到自己的进度，结果文件和
+    带框预览也会互相覆盖。按 kind + work_dataset_id 过滤，避免把同名训练
+    任务误判成占用；任务表读不出来时放行，不让平台状态挡住正常推理。
+    """
+    try:
+        from core.task.task_manager import TaskManager
+        from core.user_context import get_current_user_id
+
+        tasks = TaskManager().list_all(limit=200, owner=get_current_user_id())
+    except Exception:
+        return ""
+    for task in tasks:
+        if task.get("kind") != "yolo-inference":
+            continue
+        if task.get("status") not in ("queued", "running"):
+            continue
+        meta = task.get("metadata") or {}
+        if str(meta.get("work_dataset_id") or "") == work_id:
+            return str(task.get("id") or "")
+    return ""
+
+
 def _submit_infer(kwargs) -> dict:
     """校验参数并组装推理任务；真正跑批在任务队列里，避免 300 秒上限。"""
     dataset_id = str(kwargs.get("dataset_id", "") or "").strip()
@@ -392,9 +418,21 @@ def _submit_infer(kwargs) -> dict:
         return {"status": "failed", "message": f"模型/工作副本解析失败: {str(e)[:300]}",
                 "output_format": "text", "data": {}}
 
-    stamp = time.strftime("%Y%m%d%H%M%S")
+    # 同一工作副本的并发推理必须拦：见 _work_copy_busy 的说明。
+    busy = _work_copy_busy(work_id)
+    if busy:
+        msg = (f"工作副本 {work_id} 已有推理任务在跑（{busy}）。并发推理会共用 "
+               "progress.json 与 _reports/infer_result.json，两张任务卡的进度与产物"
+               "会互相覆盖。请等该任务结束后重试。")
+        return {"status": "failed", "message": msg, "output_format": "text",
+                "data": {"text": msg, "busy_task_id": busy}}
+
+    # 进度帧带本轮 run_id：同一工作副本重复推理会覆盖 progress.json，
+    # 任务卡按 run_id 判定这帧不属于本轮，不会把上一轮的完成度显示成本轮进度。
+    run_id = f"infer-{time.time_ns()}"
     # 带框预览放在工作副本内部，目录以 _ 开头，不会被训练扫描
-    preview_dir = work / "_previews" / ("infer_" + stamp)
+    # 秒级 stamp 会在同秒两次提交时碰撞；目录名没有下游按名反查，用 run_id 保证唯一。
+    preview_dir = work / "_previews" / ("infer_" + run_id)
     result_path = work / "_reports" / "infer_result.json"
     cli = str(Path(_tool_dir) / "detect_cli.py")
 
@@ -405,7 +443,8 @@ def _submit_infer(kwargs) -> dict:
                "--conf", str(conf), "--iou", str(iou), "--imgsz", str(imgsz),
                "--device", device, "--limit", str(limit),
                "--relabel", relabel,
-               "--result", str(result_path)]
+               "--result", str(result_path),
+               "--run-id", run_id]
     if class_map:
         command += ["--class-map", class_map]
 
@@ -421,6 +460,7 @@ def _submit_infer(kwargs) -> dict:
                      # --out 的 parent 推断 progress.json。显式声明真实路径，
                      # 不再依赖推断。
                      "progress_path": str(work / "progress.json"),
+                     "run_id": run_id,
                      "out_dir": str(work), "result_path": str(result_path),
                      "preview_dir": str(preview_dir), "model_name": model_name,
                      "conf": conf, "iou": iou, "imgsz": imgsz,

@@ -262,6 +262,7 @@ from resources.tools._yolo.datasets import (
     entry_of as _entry_of,
     register_work as _register_work,
     ensure_work_copy as _ensure_work_copy,
+    work_id_of as _work_id_of,
     shallow_images as _shallow_images,
     iter_images as _iter_images,
     within as _within,
@@ -269,48 +270,37 @@ from resources.tools._yolo.datasets import (
     scan_pairs as _scan_pairs,
 )
 import random
-import shutil
 
-IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"}
 WORK_SUFFIX = "--work"
 REPORTS_DIR = "_reports"
 SPLIT_NAMES = ("train", "valid", "test")
-
-# 同步划分的规模上限：超过就明确失败，别让 Agent 在 300s 处静默掐断。
-MAX_PREPARE_IMAGES = 5000
-MAX_PREPARE_BYTES = 2 * 1024 ** 3
-
-
-def _preflight_size(root: Path) -> tuple[int, int]:
-    """只读统计数据集图片数与图片总字节；内部 `_` 目录不算数据集内容。"""
-    images, total = 0, 0
-    for p in root.rglob("*"):
-        rel = p.relative_to(root)
-        if any(part.startswith("_") for part in rel.parts[:-1]):
-            continue
-        if p.is_file() and p.suffix.lower() in IMG_EXTS:
-            images += 1
-            try:
-                total += p.stat().st_size
-            except OSError:
-                pass
-    return images, total
-
-
-
 
 # ── 小工具 ──
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-
-
 def _write_json(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    """原子写 JSON。
+
+    走 core 的 ``write_json_atomic``：它同样是「同目录临时文件 + os.replace」，
+    但平台把这条写路径收在一处，工具里不再各自维护一份。
+    """
+    from core.resource.json_store import write_json_atomic
+
+    write_json_atomic(path, data)
+
+
+def _write_progress(path, payload: dict) -> None:
+    """进度帧写独立文件。
+
+    每帧都带 ``run_id``：划分产物落在工作副本的 ``_reports/`` 里，同一数据集
+    重复划分会覆盖上一轮的帧；任务卡按 run_id 判定这帧不属于本轮，
+    不会把上一轮的完成度显示成本轮进度。
+    """
+    if not path:
+        return
+    _write_json(Path(path), payload)
 
 
 def _unique_dst(dst: Path) -> Path:
@@ -607,122 +597,240 @@ def _class_instances(subset_dirs: dict) -> dict:
     return out
 
 
+def _tool_python() -> str:
+    """跑 CLI 的解释器：工具自己的 .venv 优先，否则当前解释器。"""
+    venv_py = Path(_tool_dir) / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    return str(venv_py) if venv_py.exists() else sys.executable
+
+
+def _work_marker_exists(entry: dict, src: Path) -> Path | None:
+    """副本已建好（有 ``meta/work.json``）时返回副本目录，否则 None。
+
+    同步阶段只读、不能建副本；但副本可能已被清洗剔除过图，按源统计会高估
+    数量与类别。marker 在就按副本扫，不在就按源扫（此时副本将等于源）。
+    """
+    src_id = str(entry.get("id") or src.name)
+    if src_id.endswith(WORK_SUFFIX):
+        return src
+    resp = _call_api("api-data-get", name=_work_id_of(src_id)) or {}
+    existed = resp.get("dataset") if isinstance(resp.get("dataset"), dict) else None
+    if not existed:
+        return None
+    work_path = _entry_path(existed)
+    return work_path if (work_path / "meta" / "work.json").is_file() else None
+
+
+def _submit_prepare(kwargs) -> dict:
+    """同步阶段：只读校验 + 组装任务信封。
+
+    这里不做任何写盘（不建副本、不体检、不移动文件），因此不会撞 Agent 的
+    300s 工具上限。留在这一步的只有「必须先问用户才能继续」的判断：ratios
+    合法性、names 是否够用。真正的划分在任务子进程里由 ``_run_prepare`` 做。
+    """
+    entry, src = _resolve_dataset(kwargs.get("dataset"))
+    ratios_raw = str(kwargs.get("ratios") or "")
+    _parse_ratios(ratios_raw)
+
+    raw_seed = kwargs.get("seed")
+    try:
+        seed = 42 if raw_seed is None or str(raw_seed).strip() == "" else int(raw_seed)
+    except (TypeError, ValueError):
+        seed = 42
+
+    scan_root = _work_marker_exists(entry, src) or src
+    pairs = _scan_pairs(scan_root)
+    if not pairs:
+        raise _CfgError("数据集里没有找到图片文件")
+    usable, skipped, invalid = _collect_usable(pairs)
+    if not usable:
+        raise _CfgError(
+            f"{len(pairs)} 张图片里没有可用的图标签对（无标签 {len(skipped)} 张，"
+            f"格式不合法 {len(invalid)} 张），请先完成标注或修正后再划分")
+    # 只为触发追问：names 缺类别时在这里 failed，Agent 能立刻向用户确认
+    _resolve_names(scan_root, kwargs.get("names"), _used_class_ids(usable))
+
+    cli = Path(_tool_dir) / "prepare_cli.py"
+    if not cli.exists():
+        raise _CfgError("缺少 prepare_cli.py，无法提交划分任务")
+
+    run_id = f"prepare-{time.time_ns()}"
+    # 秒级目录会被同秒两次提交共用，导致 progress.json / result.json 互相覆盖；
+    # 目录名本身没有下游按名反查，用 run_id 做唯一后缀。
+    out_dir = _out_dir("prepare_runs", f"{time.strftime('%Y%m%d%H%M%S')}-{run_id}")
+    result_path = out_dir / "result.json"
+    progress_path = out_dir / "progress.json"
+    command = [_tool_python(), str(cli),
+               "--dataset", str(entry.get("id") or kwargs.get("dataset")),
+               "--ratios", ratios_raw, "--seed", str(seed),
+               "--run-id", run_id,
+               "--progress", str(progress_path), "--result", str(result_path)]
+    names_raw = str(kwargs.get("names") or "").strip()
+    if names_raw:
+        command += ["--names", names_raw]
+
+    task_request = {
+        "name": f"划分 {entry.get('name') or entry.get('id')}",
+        "kind": "dataset-prepare",
+        "command": command,
+        "cwd": str(_USER_HOME),
+        "metadata": {"dataset_id": entry.get("id"), "out_dir": str(out_dir),
+                     "progress_path": str(progress_path),
+                     "result_path": str(result_path), "run_id": run_id,
+                     "progress_label": "划分中", "progress_unit": "对",
+                     "ratios": ratios_raw, "seed": seed},
+    }
+    return {"status": "success", "output_format": "task",
+            "message": "划分参数已校验，任务已提交，进度见任务卡片",
+            "data": {"task_request": task_request, "out_dir": str(out_dir),
+                     "text": "划分参数已校验，任务已提交，进度见任务卡片"}}
+
+
+def _run_prepare(kwargs) -> dict:
+    """异步阶段：建副本 → 只读体检 → 收回旧子集 → 划分 → 写 yaml 与报告。
+
+    由 ``prepare_cli.py`` 在任务子进程里调用，所有写盘都在这里。体检
+    ``blocked`` 时在移动任何文件之前失败，副本保持原样。
+    """
+    entry, src = _resolve_dataset(kwargs.get("dataset"))
+    ratios = _parse_ratios(kwargs.get("ratios"))
+    raw_seed = kwargs.get("seed")
+    try:
+        seed = 42 if raw_seed is None or str(raw_seed).strip() == "" else int(raw_seed)
+    except (TypeError, ValueError):
+        seed = 42
+    run_id = str(kwargs.get("run_id") or "")
+    progress_path = kwargs.get("_progress_path")
+    result_path = kwargs.get("_result_path")
+
+    def progress(**payload) -> None:
+        _write_progress(progress_path, {"run_id": run_id, **payload})
+
+    progress(epoch=0, total=1, progress_pct=0, message="准备中",
+             detail=[{"label": "阶段", "value": "准备工作副本"}])
+    work_entry, work = _ensure_work_copy(entry, src)
+
+    from resources.tools._vision.dataset_preflight import dump_report, run_checks
+
+    # 先只读体检：这一步之前不移动任何文件，失败即保持原样
+    progress(epoch=0, total=1, progress_pct=2, message="体检中",
+             detail=[{"label": "阶段", "value": "只读体检"}])
+    pairs = _scan_pairs(work)
+    if not pairs:
+        raise _CfgError("副本里没有找到图片文件")
+
+    usable, skipped, invalid = _collect_usable(pairs)
+    if not usable:
+        raise _CfgError(
+            f"{len(pairs)} 张图片里没有可用的图标签对（无标签 {len(skipped)} 张，"
+            f"格式不合法 {len(invalid)} 张），请先完成标注或修正后再划分")
+
+    names, names_source, name_warnings = _resolve_names(
+        work, kwargs.get("names"), _used_class_ids(usable))
+
+    check = run_checks(work, strict=False, names=names)
+    dump_report(check, work / REPORTS_DIR / "dataset_check.json")
+    if check["verdict"] == "blocked":
+        detail = "；".join(i["message"] for i in check["issues"]
+                          if i["level"] == "block")[:400]
+        raise _CfgError(f"体检不通过，未改动任何文件：{detail}")
+
+    progress(epoch=0, total=1, progress_pct=5, message="收回已有子集",
+             detail=[{"label": "阶段", "value": "收回 train/valid/test"}])
+    merged = _merge_back(work)
+    pairs = _scan_pairs(work)
+    usable, skipped, invalid = _collect_usable(pairs)
+    if not usable:
+        raise _CfgError("合并后没有可用的图标签对，请检查数据集结构")
+
+    random.Random(seed).shuffle(usable)
+    alloc, warnings = _alloc(len(usable), ratios)
+    warnings.extend(name_warnings)
+    warnings.extend(i["message"] for i in check["issues"] if i["level"] == "warn")
+
+    total_pairs = len(usable)
+    offset = 0
+    counts, label_counts = {}, {}
+    done = 0
+    for subset, n in alloc:
+        chunk = usable[offset:offset + n]
+        offset += n
+        for img, lbl in chunk:
+            _move_pair(img, lbl, work, subset)
+            done += 1
+            if done % 25 == 0 or done == total_pairs:
+                progress(epoch=done, total=total_pairs,
+                         progress_pct=round(5 + done * 92 / max(1, total_pairs), 1),
+                         message=f"划分中 {done}/{total_pairs} 对",
+                         detail=[{"label": "已移动", "value": f"{done}/{total_pairs}"},
+                                 {"label": "当前子集", "value": subset}])
+        counts[subset] = len(chunk)
+        label_counts[subset] = len(chunk)
+
+    subsets = [s for s, _ in alloc]
+    yaml_path = _write_data_yaml(work, names, subsets)
+    retired = _retire_cache(work)
+    instances = _class_instances({s: work / s / "labels" for s in subsets})
+
+    for cid in sorted(names, key=lambda x: int(x)):
+        train_n = instances.get("train", {}).get(str(cid), 0)
+        if train_n == 0:
+            warnings.append(f"类别 {cid}（{names[cid]}）在 train 中 0 个实例")
+    # 小数据集本来每份都少，只在总量够大时提示某个子集过小，避免刷屏
+    if len(usable) >= 50:
+        for subset in subsets:
+            if counts.get(subset, 0) < 10:
+                warnings.append(f"{subset} 只有 {counts.get(subset, 0)} 张，指标参考价值有限")
+
+    report = {"dataset": work_entry.get("id"), "data_path": str(work),
+              "ratios": {s: r for s, r in ratios}, "seed": seed,
+              "merged_before_split": merged, "counts": counts,
+              "skipped": skipped, "invalid": invalid, "class_instances": instances,
+              "names": {str(k): v for k, v in sorted(names.items())},
+              "names_source": names_source, "verdict": check["verdict"],
+              "check": check, "retired_cache": retired,
+              "nc": len(names), "warnings": warnings,
+              "generated_at": _now_iso()}
+    report_path = work / REPORTS_DIR / "split_report.json"
+    _write_json(report_path, report)
+
+    rows = [[s, counts.get(s, 0), label_counts.get(s, 0)] for s in subsets]
+    msg = (f"划分完成：共 {len(usable)} 对，"
+           + "、".join(f"{s} {counts[s]}" for s in subsets)
+           + (f"，跳过 {len(skipped)} 张无标签图" if skipped else "")
+           + (f"，排除 {len(invalid)} 张标签格式不合法" if invalid else "")
+           + (f"；{len(warnings)} 条告警，详见报告。" if warnings else "。"))
+
+    progress(epoch=total_pairs, total=total_pairs, progress_pct=99,
+             message="划分完成",
+             detail=[{"label": "子集", "value": "、".join(f"{s} {counts[s]}" for s in subsets)}])
+
+    result = {"status": "success",
+              "message": msg,
+              "output_format": "table",
+              "data": {"columns": ["子集", "图片", "标签"], "rows": rows,
+                       "text": msg,
+                       "dataset_id": work_entry.get("id"),
+                       "data_path": str(work),
+                       "yaml_path": str(yaml_path),
+                       "report_path": str(report_path),
+                       "names": {str(k): v for k, v in sorted(names.items())},
+                       "names_source": names_source,
+                       "counts": counts, "skipped": len(skipped),
+                       "invalid": len(invalid),
+                       "verdict": check["verdict"],
+                       "issues": [{"level": i["level"], "code": i["code"],
+                                   "message": i["message"]} for i in check["issues"]],
+                       "check_path": str(work / REPORTS_DIR / "dataset_check.json"),
+                       "retired_cache": retired,
+                       "warnings": warnings[:50]}}
+    if result_path:
+        _write_json(Path(result_path), result)
+    return result
+
+
 def execute(**kwargs) -> dict[str, Any]:
     try:
-        entry, src = _resolve_dataset(kwargs.get("dataset"))
-        images, total_bytes = _preflight_size(Path(src))
-        if images > MAX_PREPARE_IMAGES or total_bytes > MAX_PREPARE_BYTES:
-            raise _CfgError(
-                f"数据集 {images} 张 / {total_bytes / 1024 ** 3:.1f} GiB 超过单次同步划分上限"
-                f"（{MAX_PREPARE_IMAGES} 张 / {MAX_PREPARE_BYTES // 1024 ** 3} GiB）；"
-                "请先拆分成多个数据集再划分，避免撞上 Agent 的 300s 工具上限"
-            )
-        work_entry, work = _ensure_work_copy(entry, src)
-
-        ratios = _parse_ratios(kwargs.get("ratios"))
-        raw_seed = kwargs.get("seed")
-        try:
-            seed = 42 if raw_seed is None or str(raw_seed).strip() == "" else int(raw_seed)
-        except (TypeError, ValueError):
-            seed = 42
-
-        from resources.tools._vision.dataset_preflight import dump_report, run_checks
-
-        # 先只读体检：这一步之前不移动任何文件，失败即保持原样
-        pairs = _scan_pairs(work)
-        if not pairs:
-            raise _CfgError("副本里没有找到图片文件")
-
-        usable, skipped, invalid = _collect_usable(pairs)
-        if not usable:
-            raise _CfgError(
-                f"{len(pairs)} 张图片里没有可用的图标签对（无标签 {len(skipped)} 张，"
-                f"格式不合法 {len(invalid)} 张），请先完成标注或修正后再划分")
-
-        names, names_source, name_warnings = _resolve_names(
-            work, kwargs.get("names"), _used_class_ids(usable))
-
-        check = run_checks(work, strict=False, names=names)
-        dump_report(check, work / REPORTS_DIR / "dataset_check.json")
-        if check["verdict"] == "blocked":
-            detail = "；".join(i["message"] for i in check["issues"]
-                              if i["level"] == "block")[:400]
-            raise _CfgError(f"体检不通过，未改动任何文件：{detail}")
-
-        merged = _merge_back(work)
-        pairs = _scan_pairs(work)
-        usable, skipped, invalid = _collect_usable(pairs)
-        if not usable:
-            raise _CfgError("合并后没有可用的图标签对，请检查数据集结构")
-
-        random.Random(seed).shuffle(usable)
-        alloc, warnings = _alloc(len(usable), ratios)
-        warnings.extend(name_warnings)
-        warnings.extend(i["message"] for i in check["issues"] if i["level"] == "warn")
-
-        offset = 0
-        counts, label_counts = {}, {}
-        for subset, n in alloc:
-            chunk = usable[offset:offset + n]
-            offset += n
-            for img, lbl in chunk:
-                _move_pair(img, lbl, work, subset)
-            counts[subset] = len(chunk)
-            label_counts[subset] = len(chunk)
-
-        subsets = [s for s, _ in alloc]
-        yaml_path = _write_data_yaml(work, names, subsets)
-        retired = _retire_cache(work)
-        instances = _class_instances({s: work / s / "labels" for s in subsets})
-
-        for cid in sorted(names, key=lambda x: int(x)):
-            train_n = instances.get("train", {}).get(str(cid), 0)
-            if train_n == 0:
-                warnings.append(f"类别 {cid}（{names[cid]}）在 train 中 0 个实例")
-        # 小数据集本来每份都少，只在总量够大时提示某个子集过小，避免刷屏
-        if len(usable) >= 50:
-            for subset in subsets:
-                if counts.get(subset, 0) < 10:
-                    warnings.append(f"{subset} 只有 {counts.get(subset, 0)} 张，指标参考价值有限")
-
-        report = {"dataset": work_entry.get("id"), "data_path": str(work),
-                  "ratios": {s: r for s, r in ratios}, "seed": seed,
-                  "merged_before_split": merged, "counts": counts,
-                  "skipped": skipped, "invalid": invalid, "class_instances": instances,
-                  "names": {str(k): v for k, v in sorted(names.items())},
-                  "names_source": names_source, "verdict": check["verdict"],
-                  "check": check, "retired_cache": retired,
-                  "nc": len(names), "warnings": warnings,
-                  "generated_at": _now_iso()}
-        report_path = work / REPORTS_DIR / "split_report.json"
-        _write_json(report_path, report)
-
-        rows = [[s, counts.get(s, 0), label_counts.get(s, 0)] for s in subsets]
-        msg = (f"划分完成：共 {len(usable)} 对，"
-               + "、".join(f"{s} {counts[s]}" for s in subsets)
-               + (f"，跳过 {len(skipped)} 张无标签图" if skipped else "")
-               + (f"，排除 {len(invalid)} 张标签格式不合法" if invalid else "")
-               + (f"；{len(warnings)} 条告警，详见报告。" if warnings else "。"))
-
-        return {"status": "success",
-                "message": msg,
-                "output_format": "table",
-                "data": {"columns": ["子集", "图片", "标签"], "rows": rows,
-                         "text": msg,
-                         "dataset_id": work_entry.get("id"),
-                         "data_path": str(work),
-                         "yaml_path": str(yaml_path),
-                         "report_path": str(report_path),
-                         "names": {str(k): v for k, v in sorted(names.items())},
-                         "names_source": names_source,
-                         "counts": counts, "skipped": len(skipped),
-                         "invalid": len(invalid),
-                         "verdict": check["verdict"],
-                         "issues": [{"level": i["level"], "code": i["code"],
-                                     "message": i["message"]} for i in check["issues"]],
-                         "check_path": str(work / REPORTS_DIR / "dataset_check.json"),
-                         "retired_cache": retired,
-                         "warnings": warnings[:50]}}
+        return _submit_prepare(kwargs)
     except _CfgError as exc:
         return {"status": "failed", "message": str(exc), "output_format": "text",
                 "data": {"text": str(exc)}}

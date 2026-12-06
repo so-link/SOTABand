@@ -1,7 +1,10 @@
 """Composition root for workflow task handlers."""
 
 from core.task.handlers import register_task_handler
-from resources.workflows.dataset_task_handlers import DatasetAnnotateTaskHandler
+from resources.workflows.dataset_task_handlers import (
+    DatasetAnnotateTaskHandler,
+    DatasetPrepareTaskHandler,
+)
 from resources.workflows.hypoxemia.task_handler import (
     HypoxemiaDatasetTaskHandler,
     HypoxemiaTrainingTaskHandler,
@@ -20,3 +23,4 @@ register_task_handler("timeseries-data-processing", processing)
 register_task_handler("yolo-training", YoloTrainingTaskHandler())
 register_task_handler("yolo-inference", YoloInferenceTaskHandler())
 register_task_handler("dataset-annotate", DatasetAnnotateTaskHandler())
+register_task_handler("dataset-prepare", DatasetPrepareTaskHandler())

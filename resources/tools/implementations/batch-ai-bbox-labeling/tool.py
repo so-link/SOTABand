@@ -353,10 +353,14 @@ def _stamp() -> str:
 
 
 def _write_json(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    """原子写 JSON，走 core 的 ``write_json_atomic``。
+
+    它同样是「同目录临时文件 + os.replace」，但平台把这条写路径收在一处，
+    工具里不再各自维护一份（review 的 block 规则要求文件替换走 core API）。
+    """
+    from core.resource.json_store import write_json_atomic
+
+    write_json_atomic(path, data)
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -713,23 +717,26 @@ def _draw_preview(img_path: Path, boxes: list, classes: dict, out_dir: Path) -> 
     return str(out)
 
 
-def _write_progress(path, done: int, total: int, extra: dict = None) -> None:
+def _write_progress(path, done: int, total: int, extra: dict = None,
+                    run_id: str = "") -> None:
     """给任务卡用的进度文件（TaskManager 从命令里的 --out 推断同目录 progress.json）。"""
     if not path:
         return
     try:
         p = Path(str(path))
         p.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"epoch": int(done), "total": int(total),
+        # run_id 与本轮 metadata 对齐：任务卡据此忽略上一轮遗留的帧。
+        payload = {"run_id": run_id,
+                   "epoch": int(done), "total": int(total),
                    "message": f"标注中 {int(done)}/{int(total)} 张",
                    "detail": [{"label": "已标注", "value": f"{int(done)} 张"},
                               {"label": "剩余", "value": f"{max(0, int(total) - int(done))} 张"}],
                    "metrics": {"done": int(done), "total": int(total)}}
         if extra:
             payload.update(extra)
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, p)
+        from core.resource.json_store import write_json_atomic
+
+        write_json_atomic(p, payload)
     except Exception:
         pass
 
@@ -737,6 +744,7 @@ def _write_progress(path, done: int, total: int, extra: dict = None) -> None:
 def _run_label(kwargs) -> dict:
     started = time.monotonic()
     progress_path = kwargs.get("_progress_path")
+    run_id = str(kwargs.get("run_id") or "")
     entry, src = _resolve_dataset(kwargs.get("dataset"))
     work_entry, work = _ensure_work_copy(entry, src)
     work_id = work_entry.get("id")
@@ -799,7 +807,11 @@ def _run_label(kwargs) -> dict:
 
     # 预览图属于这份数据集，必须留在副本内部；用 _ 前缀让所有扫描自动跳过，
     # 既不脱离数据集，也不会被当成训练样本
-    preview_dir = work / "_previews" / _stamp()
+    # 目录名带本轮 run_id：与 out_dir / progress.json 同一套唯一后缀，同秒两次
+    # 提交不会共用预览目录（否则完成钩子的 glob("*.jpg") 会混入上一轮的图）。
+    # 旧 CLI / 同步调用没传 run_id 时用纳秒兜底，不退回到秒级目录。
+    run_suffix = run_id or f"local-{time.time_ns()}"
+    preview_dir = work / "_previews" / run_suffix
     preview_dir.mkdir(parents=True, exist_ok=True)
     previews = []
     stats = {"done": 0, "unknown": 0, "boxes": 0}
@@ -811,7 +823,7 @@ def _run_label(kwargs) -> dict:
         stats["done"] += 1
         stats["unknown"] += unknown
         stats["boxes"] += len(boxes)
-        _write_progress(progress_path, stats["done"], len(targets))
+        _write_progress(progress_path, stats["done"], len(targets), run_id=run_id)
         # 每张图都生成预览：本地画框不消耗 token，用户能逐张确认标注质量
         # 比省那点磁盘重要。空检测（无框）也生成一张无框图，便于发现漏检。
         try:
@@ -840,7 +852,7 @@ def _run_label(kwargs) -> dict:
             task.cancel()
         return len(not_done)
 
-    _write_progress(progress_path, 0, len(targets))
+    _write_progress(progress_path, 0, len(targets), run_id=run_id)
     deferred = _asyncio_run(_run_all())
 
     annotated = stats["done"]
@@ -866,7 +878,8 @@ def _run_label(kwargs) -> dict:
               "first_error": first_err[:300],
               "failures": failed[:20],
               "at": _now_iso()}
-    report_path = work / REPORTS_DIR / f"annotate_{_stamp()}.json"
+    # 报告与预览同后缀，按轮次可追溯；不用秒级 stamp，避免同秒提交互相覆盖。
+    report_path = work / REPORTS_DIR / f"{run_suffix}.json"
     _write_json(report_path, report)
 
     msg = (f"标注完成：计划 {len(targets)} 张，成功 {annotated}，失败 {len(failed)}"
@@ -910,7 +923,10 @@ def _submit_annotate_task(kwargs) -> dict:
         raise _CfgError("缺少 annotate_cli.py，无法提交标注任务")
 
     provider, model = _resolve_llm(kwargs)
-    out_dir = _out_dir("annotate_runs", _stamp())
+    run_id = f"annotate-{time.time_ns()}"
+    # 秒级目录会被同秒两次提交共用；目录名没有下游按名反查，用 run_id 保证唯一。
+    out_dir = _out_dir("annotate_runs", f"{_stamp()}-{run_id}")
+    progress_path = out_dir / "progress.json"
     command = [
         py, str(cli),
         "--dataset", str(entry.get("id") or kwargs.get("dataset")),
@@ -923,6 +939,7 @@ def _submit_annotate_task(kwargs) -> dict:
         "--concurrency", str(kwargs.get("concurrency") or 4),
         "--budget", str(kwargs.get("time_budget_sec") or 0),
         "--out", str(out_dir / "result.json"),
+        "--run-id", run_id,
     ]
     if provider:
         command += ["--provider", provider]
@@ -933,7 +950,11 @@ def _submit_annotate_task(kwargs) -> dict:
         "kind": "dataset-annotate",
         "command": command,
         "cwd": str(_USER_HOME),
+        # progress_path 与 CLI 的 <out>.parent/progress.json 是同一个文件：显式声明
+        # 让 TaskManager 不必靠 --out 推断；run_id 贯穿 command / metadata / CLI 进度帧
+        # 三层，任务卡据此忽略上一轮遗留的帧。
         "metadata": {"dataset_id": entry.get("id"), "out_dir": str(out_dir),
+                     "progress_path": str(progress_path), "run_id": run_id,
                      "progress_label": "标注中", "progress_unit": "张",
                      "relabel": relabel, "provider": provider, "model": model},
     }

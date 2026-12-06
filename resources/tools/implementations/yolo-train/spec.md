@@ -1,7 +1,7 @@
 ---
 id: yolo-train
 name: YOLO11训练
-version: 0.2.4
+version: 0.2.5
 type: script
 language: python
 status: active
@@ -150,3 +150,4 @@ python scripts/fetch_yolo11_weights.py
 | 0.2.2 | 2026-11-27 | 新增 workers 参数（默认 4）；批次进度补 batch_label 与明细；日志展示前剥离 ANSI 颜色码；补全 train_options 参数说明 |
 | 0.2.3 | 2026-11-27 | 兼容上传数据集：yaml 的绝对 path 失效时回退到数据集根；标签查找不再限制在根内；有 names 时类别 id 允许有空缺 |
 | 0.2.4 | 2026-11-27 | 训练前生成 data.resolved.yaml 修正 path；总进度改为「完成轮次 + 当前轮批次」的百分比；明细恢复指标值 |
+| 0.2.5 | 2026-12-04 | 提交前拦截同名并发训练：两个任务共用 `models/<name>/progress.json` 时 run_id 互相不匹配，两张任务卡都读不到自己的进度，`best.pt` 也会互相覆盖 |

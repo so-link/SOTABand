@@ -5217,7 +5217,7 @@
   {
     "id": "dataset-prepare",
     "name": "训练集准备",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "type": "script",
     "language": "python",
     "status": "active",
@@ -5269,7 +5269,7 @@
   {
     "id": "yolo-train",
     "name": "YOLO11训练",
-    "version": "0.2.4",
+    "version": "0.2.5",
     "type": "script",
     "language": "python",
     "status": "active",

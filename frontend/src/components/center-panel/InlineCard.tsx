@@ -64,7 +64,7 @@ export function InlineCard({ card, messageId }: InlineCardProps) {
     case 'platform-result':
       return <PlatformResultCard title={title} summary={summary} data={data} />
     case 'task-progress':
-      return <TaskProgressCard title={title} summary={summary} data={data} />
+      return <TaskProgressCard title={title} summary={summary} data={data} cardId={card.id} />
     default:
       // 未知类型退化成通用结果卡：工具自报的 card_type 不在上面这组闭集里时，
       // 直接 return null 会让整张结果卡在对话里消失，用户连「执行完成」都看不到。
@@ -275,7 +275,9 @@ const TASK_STATUS_LABEL: Record<LongTaskState['status'], string> = {
  * 后端为 `/api/task-jobs/*`（core.task 的独立 worker 子进程），
  * 与 `/api/task/*` 的 Agent 执行历史是两套语义，不要混用。
  */
-function TaskProgressCard({ title, summary, data }: { title: string; summary: string; data: Record<string, unknown> }) {
+function TaskProgressCard({ title, summary, data, cardId }: {
+  title: string; summary: string; data: Record<string, unknown>; cardId?: string
+}) {
   const initialTask = data.task as LongTaskState | undefined
   const taskId = String(data.task_id || initialTask?.id || '')
   const [task, setTask] = useState<LongTaskState | null>(initialTask || null)
@@ -310,6 +312,17 @@ function TaskProgressCard({ title, summary, data }: { title: string; summary: st
       if (timer) window.clearTimeout(timer)
     }
   }, [taskId])
+
+  // 长任务终态回写：轮询与「停止」两条路径都汇聚到 task，统一在此落地。
+  // 用 getState() 非订阅调用，避免订阅每个流式 chunk 都会变的 messages；
+  // data.taskTerminal 幂等判断防止写入触发重渲染后再写一次。
+  useEffect(() => {
+    const st = task?.status
+    if (!cardId || !st) return
+    if (st !== 'completed' && st !== 'failed' && st !== 'cancelled') return
+    if (data.taskTerminal === st) return
+    useChatStore.getState().setTaskTerminal(cardId, st)
+  }, [cardId, task?.status, data.taskTerminal])
 
   const stopTask = async () => {
     if (!taskId) return
@@ -368,7 +381,7 @@ function TaskProgressCard({ title, summary, data }: { title: string; summary: st
             <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono text-maia-text-secondary">
               {task.progress_detail.map((row, i) => (
                 <span key={`${row.label}-${i}`}>
-                  {row.label} {typeof row.value === 'number' ? row.value.toFixed(4) : String(row.value)}
+                  {row.label} {typeof row.value === 'number' ? (Number.isInteger(row.value) ? String(row.value) : row.value.toFixed(4)) : String(row.value)}
                 </span>
               ))}
             </div>
@@ -435,7 +448,7 @@ function TaskProgressCard({ title, summary, data }: { title: string; summary: st
               {metricEntries.length ? (
                 <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono text-maia-text-secondary">
                   {metricEntries.map(([k, v]) => (
-                    <span key={k}>{k}: {typeof v === 'number' ? v.toFixed(4) : String(v)}</span>
+                    <span key={k}>{k}: {typeof v === 'number' ? (Number.isInteger(v) ? String(v) : v.toFixed(4)) : String(v)}</span>
                   ))}
                 </div>
               ) : null}

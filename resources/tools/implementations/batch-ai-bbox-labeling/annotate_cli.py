@@ -6,7 +6,9 @@
 
 契约：
 - stdout 只输出最后一行 JSON（日志随便打，任务层会写进 task.log）
-- 进度写 <out> 同目录的 progress.json（TaskManager 按命令里的 --out 推断）
+- 进度写 <out> 同目录的 progress.json（与 metadata.progress_path 一致；
+  TaskManager 也可按命令里的 --out 推断到同一路径）
+- 每帧带 --run-id 给的本轮标识，任务卡据此忽略上一轮遗留的帧
 - 结果写 --out 指定的文件
 """
 from __future__ import annotations
@@ -38,6 +40,7 @@ def main() -> int:
     ap.add_argument("--concurrency", default="4")
     ap.add_argument("--budget", default="240")
     ap.add_argument("--out", required=True, help="结果 JSON 路径")
+    ap.add_argument("--run-id", default="", help="本轮标注标识；写进 progress.json 供任务卡校验")
     args = ap.parse_args()
 
     out_path = Path(args.out)
@@ -71,6 +74,7 @@ def main() -> int:
             "concurrency": args.concurrency,
             "time_budget_sec": args.budget,
             "_progress_path": str(out_path.parent / "progress.json"),
+            "run_id": args.run_id,
         })
     except Exception as exc:  # noqa: BLE001 - 任务层只看退出码与 result.json
         result = {"status": "failed", "message": f"标注执行异常: {exc}", "data": {}}

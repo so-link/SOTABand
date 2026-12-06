@@ -44,9 +44,9 @@ created: 2026-11-27
 | data.out_dir | string | 工作副本目录绝对路径 |
 | data.image_count | int | 源图片总数 |
 
-工作副本结构：`images/` + `labels/` + `data.yaml` + `_previews/<stamp>/` + `_backup/labels/<stamp>/`（relabel=all 时）+ `_reports/` + `meta/work.json`。源数据集只读。
+工作副本结构：`images/` + `labels/` + `data.yaml` + `_previews/infer_<run_id>/` + `_reports/` + `meta/work.json`。源数据集只读。
 
-任务完成后由 `yolo-inference` handler 回传：成功张数、未检出张数、失败张数、框总数、首张预览图。工作副本已在工具侧注册，handler 不重复注册。
+任务完成后由 `yolo-inference` handler 回传：成功张数、未检出张数、失败张数、框总数、首张预览图。默认复用工具侧已注册的工作副本条目，不重复登记；只有显式给了 `output_dataset` 新名字时才登记一条新数据集，登记前查重，名字已被占用则自动加 task 后缀，避免 `api-data-get` 因同名返回 ambiguous。产物登记失败会留日志并在卡片标题标注「部分产物未登记」，不会静默显示空图。
 
 ## 4. 依赖环境
 
@@ -82,8 +82,8 @@ python scripts/setup_yolo_env.py
 2. `_ensure_work_copy(dataset_id)`：源只读，硬链/复制图片与旧标签到 `<源id>--work`，从源 yaml 读 names 写入副本 data.yaml，注册工作副本数据集（`meta/work.json` 幂等标记）。
 3. CLI 按 `relabel` 选目标：`missing` 只推无 `.txt` 的图（空 txt 视为已完成的合法「未检出」）；`all` 全推并先备份旧标签到 `_backup/labels/<stamp>/`。
 4. CLI 在工作副本内原地推理（source==out 不回写图片），原子写标签；names 优先副本已有 data.yaml。
-5. 任务执行中：CLI 每 10 张写一次 `progress.json`，任务卡实时渲染。
-6. 任务结束后：CLI 写 `_reports/infer_result.json`（含 relabel/backup_dir），handler 回传计数与预览图（工作副本已在工具侧注册，不重复注册）。
+5. 任务执行中：CLI 每 10 张写一次 `progress.json`（每帧带本轮 `run_id`），任务卡按 `run_id` 忽略上一轮遗留的帧。
+6. 任务结束后：CLI 写 `_reports/infer_result.json`，`progress.json` 保留在工作副本根目录不再搬走（finalizing 阶段仍在轮询）；handler 回传计数与预览图（默认复用工作副本条目，显式命名时才新登记）。
 
 ### 5.2 错误处理
 
@@ -92,6 +92,14 @@ python scripts/setup_yolo_env.py
 - YOLO 环境缺失 → failed，提示环境路径。
 - 单张推理失败 → 记入 `failures`，继续处理其余图片。
 - 全部失败 → 任务失败，`result.json` 保留首个原因。
+
+### 5.3 进度与并发契约
+
+- metadata 显式声明 `progress_path`（工作副本根目录），与 CLI 写入位置一致；`run_id` 由命令 `--run-id` 传给 CLI，每帧进度都带上它。
+- 提交前按 `kind=yolo-inference` + `work_dataset_id` 检查同一工作副本是否已有推理任务在跑，避免两个任务共用 `progress.json` 与 `_reports/infer_result.json`。
+- 预览目录按本轮 `run_id` 命名；`progress.json` 收尾不搬走，finalizing 阶段仍能读到进度。
+- 完成态产物区走通用协议 `result_title` / `result_metrics` / `result_panels`；旧业务字段 `yolo_infer_*` / `infer_preview_path` 仅为兼容保留。
+- 同一工作副本重复推理或进度帧 `run_id` 不匹配时，提示为通用文案，不写死「训练」。
 
 ## 6. 版本历史
 

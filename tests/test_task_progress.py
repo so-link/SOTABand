@@ -158,6 +158,48 @@ def test_yolo_infer_declares_progress_path():
     pytest.fail("没找到推理任务的 metadata 字典（out_dir 键）")
 
 
+def test_yolo_infer_declares_run_id():
+    """推理任务的 metadata 必须带 run_id，否则陈旧帧校验对它完全失效。
+
+    同一工作副本重复推理会覆盖 ``progress.json``；没有 run_id 时
+    ``TaskManager`` 只能采用上一轮遗留的帧。写入端锁住，删掉那行就红。
+    """
+    import ast
+    import io
+    from pathlib import Path
+
+    tool_py = (Path(__file__).resolve().parents[1]
+               / "resources" / "tools" / "implementations" / "yolo-infer" / "tool.py")
+    tree = ast.parse(io.open(tool_py, "r", encoding="utf-8").read())
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        keys = [k.value for k in node.keys if isinstance(k, ast.Constant)]
+        if "out_dir" in keys:
+            assert "run_id" in keys, "推理任务的 metadata 丢了 run_id"
+            return
+    pytest.fail("没找到推理任务的 metadata 字典（out_dir 键）")
+
+
+def test_detect_cli_writes_run_id_and_keeps_progress_in_place():
+    """detect_cli 的进度帧必须带 run_id，且收尾不能把 progress.json 搬走。
+
+    搬走会让 metadata.progress_path 指向的文件在 finalizing 阶段消失——
+    那个窗口 status 仍是 running、前端仍在轮询，进度会冻结在最后一帧。
+    """
+    from pathlib import Path
+
+    cli_py = (Path(__file__).resolve().parents[1]
+              / "resources" / "tools" / "implementations" / "yolo-infer" / "detect_cli.py")
+    src = cli_py.read_text(encoding="utf-8")
+
+    assert '"--run-id"' in src, "detect_cli 没声明 --run-id"
+    assert '"run_id": run_id' in src, "进度帧没带 run_id"
+    assert "infer_progress.json" not in src, (
+        "收尾仍在把 progress.json 搬进 _reports，与 metadata.progress_path 不一致")
+
+
 def test_outside_progress_path_is_ignored(tm, tmp_path, monkeypatch):
     """metadata 由工具控制；指向用户目录外的 JSON 不能被读进任务卡。"""
     from core.task import task_manager as tmod
@@ -231,7 +273,7 @@ def test_other_run_id_gives_clear_message(tm, tmp_path):
                          "run_id": "new-run"}, "progress": 0}
     got = tm._with_live_progress(task)
     assert got["progress"] == 0
-    assert "另一次训练" in got["message"]
+    assert "另一次任务" in got["message"]
 
 
 def test_non_string_progress_path_does_not_raise(tm, tmp_path):

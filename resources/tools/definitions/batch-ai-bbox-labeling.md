@@ -75,7 +75,7 @@ updated: 2026-12-03
 | annotated / failed | int | 本次成功写入的图片数与失败数 |
 | unknown_class_boxes | int | 模型给出的框里类别不在类别表中的数量 |
 | backup_dir | string | `relabel=all` 时旧标签的备份目录 |
-| preview_dir | string | 带框预览目录（在数据集之外） |
+| preview_dir | string | 带框预览目录（工作副本内 `_previews/<run_id>/`） |
 | report_path | string | 本次标注记录 |
 | image_path | string | 首张带框预览图（仅 label） |
 
@@ -85,9 +85,9 @@ updated: 2026-12-03
 <USER_HOME>/data/datasets/<源id>--work/
 ├── images/                     # 不动
 ├── labels/                     # 原地写入/覆盖
-├── _previews/<时间戳>/         # 带框预览图，留在数据集内部
+├── _previews/<run_id>/         # 带框预览图，留在数据集内部
 ├── _backup/labels/<时间戳>/    # 仅 relabel=all 时产生
-└── _reports/annotate_<时间戳>.json
+└── _reports/<run_id>.json
 
 所有 `_` 开头的目录都会被扫描跳过，所以预览图既跟着数据集走，也不会被当成训练样本。
 ```
@@ -113,7 +113,7 @@ updated: 2026-12-03
    - 确定范围：`relabel=missing` 只处理没有标签的图；`relabel=all` 处理全部图，并把**本次要处理的那批图**的旧标签移到 `_backup/labels/<时间戳>/`。
    - 逐张调用视觉模型出框；提示词里逐类枚举，模型只能从给定类别里选。
    - 标签原子写入（临时文件 + `os.replace`）。
-   - 带框预览最多保留 20 张，写到用户目录 `data/previews/`，不进数据集。
+   - 每张成功标注的图都生成带框预览，写到工作副本 `_previews/<run_id>/`（`_` 前缀目录会被所有扫描跳过）。
 5. 写标注记录，返回统计。
 
 ### 5.2 错误处理
@@ -129,6 +129,13 @@ updated: 2026-12-03
 
 - `limit` 默认 100：一次只处理 N 张，下次调用自动跳过已标注的（`relabel=missing` 天然幂等）。
 - `relabel=all` 分批时每批都会重新取全部图片的前 N 张，建议一次给足 `limit`。
+
+### 5.4 进度与并发契约
+
+- 任务 metadata 显式声明 `progress_path`（`annotate_runs/<秒>-<run_id>/progress.json`），与 CLI 写入位置一致；`run_id` 由命令 `--run-id` 传给 CLI，每帧进度都带上它，任务卡据此忽略上一轮遗留的帧。
+- 预览目录 `_previews/<run_id>/` 与报告 `_reports/<run_id>.json` 用同一后缀，同秒两次提交不会互相覆盖；完成钩子从 `result.json` 的 `preview_dir` 取预览，不按固定目录名查找。
+- 完成态产物区走通用协议 `result_title` / `result_panels`；产物登记失败会留日志并在卡片标题标注「部分产物未登记」。
+- 进度帧 `run_id` 不匹配时提示为通用文案（「进度文件属于另一次任务」），不写死业务词。
 
 ## 6. 版本历史
 

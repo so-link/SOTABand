@@ -580,6 +580,33 @@ def _model_path(model_name: str) -> str:
     raise RuntimeError(f"模型权重文件不可读: {mp}")
 
 
+def _model_name_busy(model_name: str) -> str:
+    """同名模型是否已有任务在跑，返回占用它的任务 id（无则空串）。
+
+    两个任务同时训同一个 ``output_model_name`` 会共用
+    ``models/<name>/progress.json``：两边的 run_id 互相不匹配，两张任务卡都读不到
+    自己的进度（都显示「进度文件属于另一次训练」），``result.json`` / ``best.pt``
+    也会互相覆盖。所以提交前必须拦。
+
+    查不到任务表就返回空串放行——平台状态读失败不该挡住正常训练。
+    历史任务没有 owner 字段，会被 ``_owned_by`` 过滤掉，不会误判成占用。
+    """
+    try:
+        from core.task.task_manager import TaskManager
+        from core.user_context import get_current_user_id
+
+        tasks = TaskManager().list_all(limit=200, owner=get_current_user_id())
+    except Exception:
+        return ""
+    for task in tasks:
+        if task.get("status") not in ("queued", "running"):
+            continue
+        meta = task.get("metadata") or {}
+        if str(meta.get("model_name") or "") == model_name:
+            return str(task.get("id") or "")
+    return ""
+
+
 def _submit_train(kwargs, warm: bool) -> dict:
     import json as _json
     dataset_id = str(kwargs.get("dataset_id", "") or "").strip()
@@ -649,10 +676,21 @@ def _submit_train(kwargs, warm: bool) -> dict:
         out_model = str(Path(_USER_HOME) / "models" / out_name / "best.pt")
         model_dir = Path(out_model).parent
         model_dir.mkdir(parents=True, exist_ok=True)
+
+        # 同名并发训练必须拦：见 _model_name_busy 的说明。
+        busy = _model_name_busy(out_name)
+        if busy:
+            msg = (f"模型名 {out_name} 已有训练任务在跑（{busy}）。同名并发训练会共用 "
+                   f"models/{out_name}/progress.json 与 best.pt，两张任务卡的 run_id 互相"
+                   "不匹配、都读不到自己的进度，产物也会互相覆盖。请换一个 output_model_name，"
+                   "或等该任务结束后重试。")
+            return {"status": "failed", "message": msg, "output_format": "text",
+                    "data": {"text": msg, "busy_task_id": busy}}
+
         # 同名模型二次训练：上一轮遗留的 progress.json 会在 ultralytics 导入和
         # 模型加载的几十秒里被任务卡读走，显示上一轮的完成度（可能是 99%）。
         # 改为给本轮进度打 run_id，由 TaskManager 校验后忽略旧文件；直接删会
-        # 删掉同名并发任务正在写的进度。
+        # 删掉同名并发任务正在写的进度（并发已由上面的 _model_name_busy 拦住）。
         run_id = f"train-{time.time_ns()}"
 
         # Ultralytics 只认 data.yaml 里的 path。上传数据集的 path 常残留原机器

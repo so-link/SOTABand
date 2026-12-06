@@ -6,10 +6,29 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from core.user_paths import user_home
+
+logger = logging.getLogger(__name__)
+
+
+def _register_artifacts(artifacts: dict[str, Any], task_id: str) -> None:
+    """登记产物路径并注入 file_id。
+
+    失败不能静默：任务仍是 completed，但前端会过滤掉没有 file_id 的 panel，
+    用户看到的就是「完成却没有图」。留日志并在标题上写明，别让空图无迹可循。
+    """
+    try:
+        from core.user_files import register_result_paths
+
+        register_result_paths(artifacts, kind="tool")
+    except Exception as exc:  # noqa: BLE001 - 登记失败不影响任务完成
+        logger.warning("产物登记失败 task=%s: %s", task_id, exc)
+        artifacts["result_title"] = (
+            f"{artifacts.get('result_title') or '任务产物'}（部分产物未登记）")
 
 
 class YoloTrainingTaskHandler:
@@ -23,12 +42,15 @@ class YoloTrainingTaskHandler:
         model_name = str(metadata.get("model_name", "") or "yolo-model")
         # 提交任务时 metadata 里带了 result_path（models/<name>/result.json），
         # 直接用它；早先按 data/yolo_tasks/<task_id>/ 找的那条路径没有生产者。
-        result_path = Path(str(metadata.get("result_path") or ""))
-        if not result_path.is_file():
+        # 空值不能退化成 Path(".")：它相对 worker 的 cwd（项目根）判定 exists()，
+        # 会把「没找到」误判成「找到了」，再 read_text() 抛 IsADirectoryError。
+        raw_result = str(metadata.get("result_path") or "").strip()
+        result_path = Path(raw_result) if raw_result else None
+        if result_path is None or not result_path.is_file():
             # 兜底：旧任务或 metadata 缺字段时按模型名找
             candidates = list((Path(user_home()) / "models").glob(f"**/{model_name}/result.json"))
-            result_path = candidates[0] if candidates else result_path
-        if not result_path.exists():
+            result_path = candidates[0] if candidates else None
+        if result_path is None:
             return {"yolo_status": "no_result", "model_name": model_name}
 
         try:
@@ -93,11 +115,8 @@ class YoloTrainingTaskHandler:
             if path
         ]
         # 注入 file_id（训练图在 USER_HOME 下）；失败不影响任务完成，仅图不显示。
-        try:
-            from core.user_files import register_result_paths
-            register_result_paths(artifacts, kind="tool")
-        except Exception:
-            pass
+        # 登记失败会留日志并在卡片标题上提示，见 _register_artifacts。
+        _register_artifacts(artifacts, task_id)
         return artifacts
 
     def on_failure(self, task: dict[str, Any], task_id: str) -> None:
@@ -116,9 +135,10 @@ class YoloInferenceTaskHandler:
     def on_success(self, task: dict[str, Any], task_id: str) -> dict[str, Any]:
         metadata = task.get("metadata", {}) or {}
         out_dir = str(metadata.get("out_dir", "") or "")
-        result_path = Path(str(metadata.get("result_path", "") or ""))
+        raw_result = str(metadata.get("result_path", "") or "").strip()
+        result_path = Path(raw_result) if raw_result else None
         data: dict[str, Any] = {}
-        if result_path.is_file():
+        if result_path is not None and result_path.is_file():
             try:
                 data = json.loads(result_path.read_text(encoding="utf-8"))
             except Exception:
@@ -132,17 +152,30 @@ class YoloInferenceTaskHandler:
         work_id = str(metadata.get("work_dataset_id") or "")
         out_name = str(metadata.get("output_dataset") or "")
         ds_id = work_id
+        final_name = out_name
         if (out_name and out_name != work_id
                 and out_dir and Path(out_dir).is_dir() and int(data.get("ok", 0) or 0) > 0):
             try:
                 from core.api import get_api
+                # 注册表不校验 name 唯一；同名条目会让 api-data-get 直接 ambiguous。
+                # 冲突时给本次产物名加 task 后缀，既不顶掉旧条目，也不制造歧义。
+                try:
+                    occupied = get_api("api-data-get").call(name=out_name) or {}
+                    if (isinstance(occupied.get("dataset"), dict)
+                            or str(occupied.get("error") or "") == "ambiguous"):
+                        final_name = f"{out_name}-{task_id[-6:]}"
+                        logger.warning("数据集名称 %s 已存在，本次改用 %s",
+                                       out_name, final_name)
+                except Exception as exc:  # noqa: BLE001 - 查重失败不阻断登记
+                    logger.warning("数据集重名检查失败，按原名继续 task=%s: %s", task_id, exc)
                 total_size = sum(f.stat().st_size for f in Path(out_dir).rglob("*") if f.is_file())
                 reg = get_api("api-data-register").call(
                     id=f"yolo_infer_{task_id}",
-                    name=out_name,
+                    name=final_name,
                     raw_md=(f"YOLO11 推理产出；成功 {data.get('ok', 0)} 张，"
                             f"未检出 {data.get('empty', 0)} 张，失败 {data.get('fail', 0)} 张，"
                             f"共 {data.get('boxes', 0)} 个框；"
+                            f"用户指定名称 {out_name}；"
                             f"来源数据集 {metadata.get('source_dataset_id', '')}；task {task_id}"),
                     data_path=out_dir,
                     file_count=int(data.get("ok", 0) or 0),
@@ -150,8 +183,8 @@ class YoloInferenceTaskHandler:
                     formats=["jpg", "txt", "yaml"],
                 ) or {}
                 ds_id = str(reg.get("dataset_id", "") or "") or ds_id
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - 登记失败不影响任务完成
+                logger.warning("推理产物登记失败 task=%s: %s", task_id, exc)
 
         artifacts: dict[str, Any] = {
             "yolo_infer_status": data.get("status") or ("ok" if data.get("ok") else "unknown"),
@@ -161,22 +194,26 @@ class YoloInferenceTaskHandler:
             "yolo_infer_boxes": data.get("boxes", 0),
             "yolo_infer_elapsed_sec": data.get("elapsed_sec", 0),
             "yolo_infer_dataset_id": ds_id,
-            "yolo_infer_dataset_name": out_name or work_id,
+            "yolo_infer_dataset_name": final_name or work_id,
             "yolo_infer_dir": out_dir,
             # 首张带框图走标准 *_path → *_id 注入，卡片直接渲染
             "infer_preview_path": data.get("preview", ""),
         }
         # 完成态产物区走通用协议（同训练：只写 *_path 时前端产物区为空）
         artifacts["result_title"] = "推理预览"
+        # 指标区同理：前端只读 result_metrics，只写 yolo_infer_* 时指标区恒空。
+        # 与训练一致只放标量，避免前端渲染成 [object Object]。
+        artifacts["result_metrics"] = {
+            label: data[key]
+            for label, key in (("成功", "ok"), ("未检出", "empty"),
+                               ("失败", "fail"), ("框数", "boxes"))
+            if isinstance(data.get(key), (int, float, str, bool))
+        }
         preview = str(data.get("preview", "") or "")
         artifacts["result_panels"] = (
             [{"label": "带框预览", "image_path": preview}] if preview else []
         )
-        try:
-            from core.user_files import register_result_paths
-            register_result_paths(artifacts, kind="tool")
-        except Exception:
-            pass
+        _register_artifacts(artifacts, task_id)
         return artifacts
 
     def on_failure(self, task: dict[str, Any], task_id: str) -> None:

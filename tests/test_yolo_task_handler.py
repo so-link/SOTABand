@@ -146,3 +146,89 @@ def test_train_cli_json_write_is_atomic(tmp_path):
     module.write_json(target, {"epoch": 1, "total": 10})
     assert json.loads(target.read_text(encoding="utf-8"))["epoch"] == 1
     assert not list(tmp_path.glob("*.tmp"))
+
+
+# ── 推理指标区：前端只读 result_metrics，只写 yolo_infer_* 时指标区恒空 ──
+
+def test_inference_exposes_result_metrics(handlers):
+    mod, home = handlers
+    work = home / "data" / "datasets" / "ds--work"
+    work.mkdir(parents=True)
+    result = work / "r.json"
+    result.write_text(json.dumps({
+        "status": "ok", "ok": 7, "empty": 2, "fail": 1, "boxes": 23,
+        "nested": {"a": 1},
+    }), encoding="utf-8")
+
+    art = mod.YoloInferenceTaskHandler().on_success({
+        "metadata": {"work_dataset_id": "ds--work", "out_dir": str(work),
+                     "result_path": str(result)},
+    }, "t7")
+
+    assert art["result_metrics"] == {"成功": 7, "未检出": 2, "失败": 1, "框数": 23}
+
+
+def test_inference_metrics_skip_non_scalar(handlers):
+    """非标量不进指标区，否则前端渲染成 [object Object]。"""
+    mod, home = handlers
+    work = home / "data" / "datasets" / "ds2--work"
+    work.mkdir(parents=True)
+    result = work / "r.json"
+    result.write_text(json.dumps({
+        "status": "ok", "ok": 3, "boxes": {"a": 1}, "fail": None,
+    }), encoding="utf-8")
+
+    art = mod.YoloInferenceTaskHandler().on_success({
+        "metadata": {"work_dataset_id": "ds2--work", "out_dir": str(work),
+                     "result_path": str(result)},
+    }, "t8")
+
+    assert art["result_metrics"] == {"成功": 3}
+
+
+# ── metadata 缺 result_path：不能退化成 Path(".") 相对 worker cwd 判定 ──
+
+def test_training_missing_result_path_returns_no_result(handlers):
+    """缺字段且按模型名 glob 落空 → no_result，不能是 bad_result。
+
+    Path("") 会退化成 Path(".")：exists() 相对 worker cwd（项目根）为真，
+    接着 read_text() 抛 IsADirectoryError 被 except 吞掉，返回 bad_result。
+    """
+    mod, _home = handlers
+
+    art = mod.YoloTrainingTaskHandler().on_success(
+        {"metadata": {"model_name": "no-such-model"}}, "t9")
+
+    assert art == {"yolo_status": "no_result", "model_name": "no-such-model"}
+
+
+def test_training_missing_result_path_does_not_read_cwd(handlers, monkeypatch):
+    """worker cwd 下恰好有 result.json 时也不能被读走。"""
+    mod, home = handlers
+    monkeypatch.chdir(home)
+    (home / "result.json").write_text(json.dumps({
+        "status": "ok", "model_path": "", "metrics": {"CWD_MARK": "LEAK"},
+        "plots": {},
+    }), encoding="utf-8")
+
+    art = mod.YoloTrainingTaskHandler().on_success(
+        {"metadata": {"model_name": "m"}}, "t10")
+
+    assert art["yolo_status"] == "no_result"
+    assert "CWD_MARK" not in json.dumps(art, ensure_ascii=False)
+
+
+def test_inference_missing_result_path_does_not_read_cwd(handlers, monkeypatch):
+    mod, home = handlers
+    monkeypatch.chdir(home)
+    (home / "result.json").write_text(json.dumps({
+        "status": "ok", "ok": 99, "boxes": 999, "preview": "CWD_LEAK.jpg",
+    }), encoding="utf-8")
+
+    art = mod.YoloInferenceTaskHandler().on_success(
+        {"metadata": {"work_dataset_id": "ds", "out_dir": ""}}, "t11")
+
+    assert art["yolo_infer_ok"] == 0
+    assert art["result_metrics"] == {}
+    assert art["result_panels"] == []
+    assert "CWD_LEAK" not in json.dumps(art, ensure_ascii=False)

@@ -1,7 +1,7 @@
 ---
 id: dataset-prepare
 name: 训练集准备
-version: 0.4.0
+version: 0.5.0
 type: script
 language: python
 status: active
@@ -41,8 +41,8 @@ created: 2026-11-26
 |------|------|------|
 | status | string | `success` 或 `failed` |
 | message | string | 各子集数量、跳过数量、告警数量 |
-| output_format | string | `table` |
-| data | dict | 详见 3.2 |
+| output_format | string | `task`（划分是长任务，同步阶段只做只读校验并提交任务信封） |
+| data | dict | 含 `task_request`（任务信封）与 `out_dir`；划分结果在任务完成后由 `prepare_runs/<秒>-<run_id>/result.json` 提供，结构见 3.2 |
 
 ### 3.2 data 字段
 
@@ -109,19 +109,32 @@ names:
 
 ### 5.1 执行流程
 
+划分是**长任务**：工具进程（同步）只做「必须先问用户才能继续」的只读校验并提交任务信封，真正的写盘全部在任务子进程（`prepare_cli.py`）里完成，因此不会撞 Agent 的 300s 工具上限。
+
+**同步阶段（只读，零写盘）**
+
 1. 解析 `dataset`：名称 / id / 绝对路径，均按当前用户归属过滤；取不到即 failed，不猜。
-2. 定位工作副本 `<源id>--work`：不存在则创建（只拷 `images/` 与 `labels/`，同盘优先硬链接、失败回退复制，写完 `meta/work.json` 才视为完成），随后注册为独立数据集。
-3. **只读阶段开始**（此后任何失败都不改文件）：扫描并配对（跳过所有 `_` 开头目录）：图片与同 stem 的标签。
-4. 校验每个标签：必须 5 列、类别为非负整数、坐标在 `[0,1]`、宽高大于 0；再只读打开图片头部，0 字节或损坏的排除。不合格的整对排除并在报告里列出 stem 与原因；没有配套标签的图片跳过并计数。
-5. 统计可用标签里实际用到的类别 id，必须能连续成 `0..N-1`；再按「参数 `names` → `data.yaml` 的 `names`」取值。取不到就 failed，消息里写明缺哪几个 id 及示例写法，等用户确认类别名后再调一次。
-6. 跑只读体检：yaml 是否存在/可解析、`nc` 与 `names` 是否一致、`train`/`val` 路径是否存在、子集是否为空、同一张图是否跨子集重复（同名或同 inode）、孤儿标签、失效缓存。报告写 `_reports/dataset_check.json`。
-7. 体检 `blocked` → failed，消息带首个阻断原因，**文件保持原样**；`warn` → 继续，告警并入报告。
-8. **只读阶段结束**：若已存在 `train/valid/test` 目录，把其中的图片与标签全部收回 `images/`、`labels/`（同名冲突加 `__N` 序号）。
-9. 重新扫描配对，用 `seed` 打乱，按用户给定比例分配数量；保证 `train` 与 `valid` 各至少 1 对，总数等于可用对数。
-10. 逐对移动图片与标签到对应子集目录（图与标签必须成对移动，不会出现图走标签留）。
-11. 写出 `data.yaml`：`path` 指向副本绝对路径，键为 `train` / `val` / `test`（目录名保持 `valid`），`nc` 取类别数，`names` 为确认后的类别表。
-12. 把残留的 `*.cache` 改名为 `*.cache.stale` 作废（不删除），避免 Ultralytics 读到旧的标注缓存。
-13. 统计每个子集的类别实例数，写 `_reports/split_report.json`（含体检结论与排除清单）。
+2. 校验 `ratios` 段数与取值；解析 `seed`。
+3. 判定统计范围：工作副本已建好（`meta/work.json` 存在）就按副本统计，否则按源数据集统计——副本可能已被清洗剔除过图，按源统计会高估数量与类别。
+4. 扫描并配对（跳过所有 `_` 开头目录），校验标签与图片头部，统计实际用到的类别 id，按「参数 `names` → `data.yaml` 的 `names`」取值。**取不到就同步 failed**，消息里写明缺哪几个 id 及示例写法，等用户确认类别名后再调一次。
+5. 组装任务信封（`kind=dataset-prepare`）返回，`metadata` 带 `progress_path` / `result_path` / `run_id`；`command` 用工具自己的 `.venv` 解释器跑 `prepare_cli.py`。
+
+**异步阶段（任务子进程，全部写盘）**
+
+6. 定位工作副本 `<源id>--work`：不存在则创建（只拷 `images/` 与 `labels/`，同盘优先硬链接、失败回退复制，写完 `meta/work.json` 才视为完成），随后注册为独立数据集。
+7. **只读阶段开始**（此后任何失败都不改文件）：扫描并配对（跳过所有 `_` 开头目录）：图片与同 stem 的标签。
+8. 校验每个标签：必须 5 列、类别为非负整数、坐标在 `[0,1]`、宽高大于 0；再只读打开图片头部，0 字节或损坏的排除。不合格的整对排除并在报告里列出 stem 与原因；没有配套标签的图片跳过并计数。
+9. 统计可用标签里实际用到的类别 id，必须能连续成 `0..N-1`；再按「参数 `names` → `data.yaml` 的 `names`」取值。
+10. 跑只读体检：yaml 是否存在/可解析、`nc` 与 `names` 是否一致、`train`/`val` 路径是否存在、子集是否为空、同一张图是否跨子集重复（同名或同 inode）、孤儿标签、失效缓存。报告写 `_reports/dataset_check.json`。
+11. 体检 `blocked` → failed，消息带首个阻断原因，**文件保持原样**；`warn` → 继续，告警并入报告。
+12. **只读阶段结束**：若已存在 `train/valid/test` 目录，把其中的图片与标签全部收回 `images/`、`labels/`（同名冲突加 `__N` 序号）。
+13. 重新扫描配对，用 `seed` 打乱，按用户给定比例分配数量；保证 `train` 与 `valid` 各至少 1 对，总数等于可用对数。
+14. 逐对移动图片与标签到对应子集目录（图与标签必须成对移动，不会出现图走标签留）；每 25 对写一帧进度到 `progress.json`，每帧带本轮 `run_id`。
+15. 写出 `data.yaml`：`path` 指向副本绝对路径，键为 `train` / `val` / `test`（目录名保持 `valid`），`nc` 取类别数，`names` 为确认后的类别表。
+16. 把残留的 `*.cache` 改名为 `*.cache.stale` 作废（不删除），避免 Ultralytics 读到旧的标注缓存。
+17. 统计每个子集的类别实例数，写 `_reports/split_report.json`（含体检结论与排除清单），并把结果写进任务的 `result.json`。
+
+任务完成钩子（`kind=dataset-prepare`）读 `result.json`，把子集计数压成 `result_metrics` 供任务卡产物区渲染。
 
 ### 5.2 错误处理
 
@@ -149,3 +162,4 @@ names:
 | 0.2.0 | 2026-11-26 | `ratios` 改必填（强制先问比例）；新增 `names` 与类别名缺失时的追问；划分前校验标签行格式；只处理通过审核的样本 |
 | 0.3.0 | 2026-11-27 | 改名 dataset-prepare；yaml 的验证集键改为 Ultralytics 认可的 `val`；计划合并数据集体检（结构、泄漏、标签格式） |
 | 0.4.0 | 2026-11-27 | 合并数据集体检（yaml/子集/泄漏/孤儿标签/损坏图片/缓存）；体检先于任何文件操作，blocked 时不动文件；坏图与坏标签排除；缓存改名作废 |
+| 0.5.0 | 2026-12-04 | 长任务化：同步阶段只做只读校验并提交任务信封（`output_format` 由 `table` 改为 `task`），建副本/体检/划分全部移到 `prepare_cli.py`；新增 `dataset-prepare` 完成钩子回传 `result_metrics`；进度帧带 `run_id`；移除同步规模上限（原 5000 张 / 2GiB 预检） |

@@ -192,7 +192,9 @@ created: {日期}
 独立环境里，依赖清单是 `scripts/yolo_requirements.txt`（GPU 版
 `yolo_requirements_gpu.txt`），由 `scripts/setup_yolo_env.py` 安装与校验。
 这些依赖**不写进工具自己的 requirements.txt**：工具 `.venv` 与主环境的
-numpy 版本和 ultralytics 的约束冲突（见 `logs/yolo-env-dependency-report.md`）。
+numpy 版本和 ultralytics 的约束冲突：主环境固定 `numpy>=2`，而
+`ultralytics` / `torch` 的部分算子仍按 `numpy<2` 编译，装进同一环境会互相顶掉。
+实测记录留在本地日志（`logs/` 被 .gitignore 忽略），不随仓库分发，以本节结论为准。
 
 平台侧 `scripts/check_tool_env.py` 把「工具 .venv 就绪」和「YOLO 环境就绪」
 分开报告：检查 `envs/yolo` 解释器是否存在，并用该解释器探测 CLI 实际 import

@@ -39,6 +39,17 @@ def norm(p) -> str:
     return os.path.normcase(os.path.normpath(str(p)))
 
 
+def norm_resolved(p) -> str:
+    """绝对路径按真实位置归一：软链接、挂载别名、.. 拼写都归到同一处。
+
+    resolve() 会触碰文件系统；失败时退回纯词法归一，不让路径校验把任务卡死。
+    """
+    try:
+        return os.path.normcase(os.path.normpath(str(Path(str(p)).resolve())))
+    except (OSError, ValueError, RuntimeError):
+        return norm(p)
+
+
 def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -87,12 +98,14 @@ def resolve_dataset(value: str) -> tuple:
 
     cand = Path(raw)
     if cand.is_absolute():
-        target = norm(cand)
+        target = norm_resolved(cand)
         for e in list_datasets():
-            if norm(entry_path(e)) == target:
-                p = entry_path(e)
-                if p.is_dir():
-                    return e, p
+            ep = entry_path(e)
+            # 老条目的相对 data_path 仍按原词法比对，避免按当前 cwd 误解析到别处。
+            candidate = norm_resolved(ep) if ep.is_absolute() else norm(ep)
+            if candidate == target:
+                if ep.is_dir():
+                    return e, ep
         raise CfgError(f"该路径未注册为数据集，或不属于当前用户: {raw}")
 
     raise CfgError(str(resp.get("message") or f"未找到数据集: {raw}"))
