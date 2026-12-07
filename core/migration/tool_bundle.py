@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
@@ -35,6 +36,46 @@ from pathlib import Path, PureWindowsPath
 
 from core.resource import paths
 from core.resource.registry.tool_registry import ToolRegistry
+
+
+def _check_shared_libs(code: str, rel: str) -> None:
+    """包内 .py 引用的平台共享库必须在目标实例存在，否则拒绝导入。
+
+    resources 被 code_scan 当作平台模块，check_undeclared_imports 不会告警；
+    单工具包又不携带这些库，缺库时导入「成功」、第一次执行才炸。
+    只认真实的 import 节点：注释、字符串、文档里提到模块名不该拦住合法包。
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return
+    refs: set[tuple[str, str | None]] = set()
+    for node in ast.walk(tree):
+        names: list[str] = []
+        if isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module]
+        elif isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        for name in names:
+            parts = name.split(".")
+            if len(parts) >= 3 and parts[:2] == ["resources", "tools"] and parts[2].startswith("_"):
+                refs.add((parts[2], parts[3] if len(parts) > 3 else None))
+    if not refs:
+        return
+    tools_root = Path(__file__).resolve().parents[2] / "resources" / "tools"
+    missing = []
+    for lib, sub in sorted(refs):
+        base = tools_root / lib
+        if not base.is_dir():
+            missing.append(lib)
+        elif sub and not (base / f"{sub}.py").is_file() and not (base / sub).is_dir():
+            missing.append(f"{lib}.{sub}")
+    if missing:
+        raise ValueError(
+            f"迁移包 {rel} 依赖平台共享库 {', '.join(missing)}，"
+            "但当前实例不存在；单工具包不含共享库，请升级到同版本平台"
+        )
+
 
 BUNDLE_FORMAT = "sotaband-tool-bundle"
 BUNDLE_VERSION = 1
@@ -209,7 +250,23 @@ def _build_bundle(
     include_assets: bool,
     out_path: Path | None = None,
 ) -> tuple[bytes, str, dict]:
-    """构建迁移包字节；out_path 非空时同时写盘。返回 (字节, 文件名, 摘要)。"""
+    """构建迁移包字节；out_path 非空时同时写盘。返回 (字节, 文件名, 摘要)。
+
+    包只包含**单个工具自带的文件**：``implementations/<id>/**`` 与
+    ``definitions/<id>.md``。平台级共享库（``resources/tools/_vision``、
+    ``_academic``、``_yolo`` …）不随包分发——工具对它们的 import 走项目根，
+    目标实例必须自带同版本仓库。
+
+    因此单工具包的兼容承诺只覆盖「同一版本平台的不同资源根」，**不支持导出到
+    旧版本实例**。那边缺共享库，工具会在**执行时**报 ModuleNotFoundError；
+    而导入阶段只做 AST 静态审查、不执行代码，所以导入会「成功」，问题要等到
+    第一次真跑才暴露。
+
+    要把共享库打进来，得同时改三处：导入端 ``_safe_member_path`` 的路径白名单、
+    解压目标（私有根 ``tools/_*``）、以及 ``resources/tools`` 的包加载
+    （当前 ``__path__`` 不含私有根，文件解出来也 import 不到）。收益不抵这三处
+    的风险，故保持现状，边界在文档里说清。
+    """
     tool_id = (tool_id or "").strip()
     if not _ID_RE.match(tool_id):
         raise ValueError(f"非法的工具 id: {tool_id!r}")
@@ -502,6 +559,11 @@ def import_tool(
                 )
             for _mod in check_undeclared_imports(_code, _req_text or None):
                 import_warnings.append(f"{rel}: import {_mod} 未在依赖清单声明")
+
+            # 平台共享库不随单工具包分发，且 check_undeclared_imports 把
+            # resources 当平台模块静默放行；缺库时若不在这里拦住，导入会
+            # 「成功」，第一次执行才 ModuleNotFoundError。
+            _check_shared_libs(_code, rel)
 
         stamp = _stamp()
         backups: list[str] = []

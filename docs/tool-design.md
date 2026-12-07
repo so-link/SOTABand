@@ -175,6 +175,43 @@ created: {日期}
 | `table` | `{"columns":[...], "rows":[[...]]}` | 渲染表格 |
 | `file` | `{"file_path":"/path/to/result.csv"}` | 下载链接 |
 
+### 3.3 长任务型返回（平台扩展）
+
+部分工具不直接产出可视化结果，而是返回「任务请求」，由
+`core/workflow/execution.py::submit_task_result` 转成平台长任务（卡片类型
+`task-progress`）。这类返回沿用四键结构，`output_format` 取 `task`：
+
+| 字段 | 值 | 说明 |
+|---|---|---|
+| `output_format` | `task` | 仅用于「工具 → 长任务」转换，不属于 3.2 的可视化输出格式 |
+| `data.task_request` | dict | `name` / `kind` / `command` / `cwd` / `metadata` |
+| `card_type` | `task-progress` | 平台转换后附加，工具侧可不写 |
+
+3.1 表格列的是可视化输出格式，`task` 是平台协议扩展，不参与渲染。
+`text` / `image` / `table` / `file` 与 `data` 键的对应关系不变；失败返回同样
+要按 `output_format` 带齐 `data` 的必需键（例如 `text → {"text": ...}`）。
+
+### 3.4 专用运行环境（不进工具 requirements.txt）
+
+`yolo-train` / `yolo-infer` 的训练与推理 CLI 跑在 `<项目根>/envs/yolo/` 这套
+独立环境里，依赖清单是 `scripts/yolo_requirements.txt`（GPU 版
+`yolo_requirements_gpu.txt`），由 `scripts/setup_yolo_env.py` 安装与校验。
+这些依赖**不写进工具自己的 requirements.txt**：两套环境的版本 pin 不能共存。
+工具 `.venv` 按各自 requirements 固定 `numpy==2.5.4`（例如
+`resources/tools/implementations/digit-recognition/requirements.txt`），而
+`scripts/yolo_requirements.txt` 把整套传递依赖 pin 死在
+`torch==2.4.1` / `torchvision==0.19.1` / `numpy==1.24.3` /
+`ultralytics==8.3.110`（`scripts/setup_yolo_env.py:55` 标注为本机实测可用组合）。
+此外该组合只能用 Python 3.11：`numpy 1.24.3` / `scipy 1.10.1` / `pandas 2.0.3`
+没有 cp312 wheel（`setup_yolo_env.py:64-65`、`docs/deploy.md` 的版本约束），
+而主项目 venv 允许 3.12。因此单独建 `<项目根>/envs/yolo` 是最低成本的隔离方式。
+
+平台侧 `scripts/check_tool_env.py` 把「工具 .venv 就绪」和「YOLO 环境就绪」
+分开报告：检查 `envs/yolo` 解释器是否存在，并用该解释器探测 CLI 实际 import
+的包（`yolo_health()`）；缺环境或缺包时给出 `setup_yolo_env.py` 的提示，不再
+统一宣布「所有工具运行环境就绪」。工具侧另有 `_yolo_python()` 的存在性检查，
+提交长任务前就会失败并给出同样提示。
+
 ## 4. 依赖环境
 | 依赖 | 版本 | 用途 |
 |------|------|------|

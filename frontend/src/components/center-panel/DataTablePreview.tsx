@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react'
 import { Loader2, Table2 } from 'lucide-react'
 import { TableView } from './TableView'
+import { filePathOf } from '@/lib/preview-file-tree'
+import { PreviewWithSidebar } from './PreviewWithSidebar'
 
 const BASE_URL = ''
 /** 服务端一次读取的最大行数，兼顾分页与倒序查看 */
@@ -25,7 +27,7 @@ interface DataTablePreviewProps {
  * 数据集表格预览：CSV / Excel / Parquet 统一走后端 /table 接口，
  * 保证不同格式的中栏布局完全一致；表格展示复用 TableView。
  */
-export function DataTablePreview({ datasetId, tableFiles, activeIndex }: DataTablePreviewProps) {
+export function DataTablePreview({ datasetId, tableFiles, activeIndex, onActiveChange }: DataTablePreviewProps) {
   const [data, setData] = useState<TablePayload | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -83,23 +85,34 @@ export function DataTablePreview({ datasetId, tableFiles, activeIndex }: DataTab
 
   const { headers, rows, truncated } = data
 
-  // 与「我的文件」CSV 预览同款无框样式：直接渲染 TableView，不套 Card
+  // 与「我的文件」CSV 预览同款无框样式：直接渲染 TableView，不套 Card。
+  // 右侧同目录表格列表：与图片/文本一致，多表格时可直接点选切换
   return (
-    <TableView
-      headers={headers}
-      rows={rows}
-      heading={
-        <>
-          <Table2 className="h-3.5 w-3.5 text-maia-success shrink-0" />
-          <span className="text-[13px] font-medium text-maia-text-secondary shrink-0">表格预览</span>
-          <span className="text-[12px] text-maia-text-muted shrink-0">
-            {rows.length} 条记录{truncated ? `（最多预览 ${ROW_LIMIT} 条）` : ''}
-          </span>
-          <span className="text-[12px] text-maia-text-muted truncate min-w-0" title={activeDesc || activeName}>
-            {activeDesc ? `${activeName} · ${activeDesc}` : activeName}
-          </span>
-        </>
-      }
-    />
+    <PreviewWithSidebar
+      stretch={false}
+      files={tableFiles}
+      activePath={activeFile ? filePathOf(activeFile) : ''}
+      onSelect={(p) => {
+        const i = tableFiles.findIndex((f) => filePathOf(f) === p)
+        if (i >= 0) onActiveChange?.(i)
+      }}
+    >
+      <TableView
+        headers={headers}
+        rows={rows}
+        heading={
+          <>
+            <Table2 className="h-3.5 w-3.5 text-maia-success shrink-0" />
+            <span className="text-[13px] font-medium text-maia-text-secondary shrink-0">表格预览</span>
+            <span className="text-[12px] text-maia-text-muted shrink-0">
+              {rows.length} 条记录{truncated ? `（最多预览 ${ROW_LIMIT} 条）` : ''}
+            </span>
+            <span className="text-[12px] text-maia-text-muted truncate min-w-0" title={activeDesc || activeName}>
+              {activeDesc ? `${activeName} · ${activeDesc}` : activeName}
+            </span>
+          </>
+        }
+      />
+    </PreviewWithSidebar>
   )
 }

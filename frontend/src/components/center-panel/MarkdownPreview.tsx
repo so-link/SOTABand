@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react'
 import { Loader2, FileText, ChevronLeft, ChevronRight } from 'lucide-react'
 import { Card, CardBody } from '@/components/ui/card'
 import { datasetFileUrl } from '@/types/workspace'
+import { filePathOf } from '@/lib/preview-file-tree'
+import { PreviewWithSidebar } from './PreviewWithSidebar'
 
 /** 轻量 Markdown → HTML 渲染器（零依赖） */
 function renderMarkdown(md: string): string {
@@ -91,81 +93,103 @@ function renderMarkdown(md: string): string {
 
 interface MarkdownPreviewProps {
   datasetId: string
+  /** 当前目录下的 Markdown 文件（由中栏按目录过滤后传入） */
   mdFiles: Array<Record<string, unknown>>
-  /** 初始展示的文件下标（配合 key 重挂载切换文件） */
-  initialIndex?: number
+  /** 当前预览的文件在 mdFiles 中的下标（受控，由右侧文件列表驱动） */
+  activeIndex?: number
+  onActiveChange?: (idx: number) => void
 }
 
-export function MarkdownPreview({ datasetId, mdFiles, initialIndex = 0 }: MarkdownPreviewProps) {
+export function MarkdownPreview({ datasetId, mdFiles, activeIndex = 0, onActiveChange }: MarkdownPreviewProps) {
   const [html, setHtml] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  const [currentIndex, setCurrentIndex] = useState(0)
 
-  const currentFile = mdFiles[currentIndex]
-  const hasPrev = currentIndex > 0
-  const hasNext = currentIndex < mdFiles.length - 1
-
-  const loadFile = (index: number) => {
-    setCurrentIndex(index)
-    setLoading(true)
-    setHtml(null)
-    const file = mdFiles[index]
-    if (!file) return
-    const relPath = (file.path as string) || (file.name as string)
-    if (!relPath) { setLoading(false); return }
-    fetch(datasetFileUrl(datasetId, relPath))
-      .then(r => r.text())
-      .then(text => { setHtml(renderMarkdown(text)); setLoading(false) })
-      .catch(() => setLoading(false))
-  }
+  const index = Math.min(Math.max(0, activeIndex), Math.max(0, mdFiles.length - 1))
+  const currentFile = mdFiles[index]
+  // 以相对路径作为加载依赖：mdFiles 是每次渲染新创建的数组（filter 产物），
+  // 放进依赖会导致无限重取
+  const currentPath = currentFile ? filePathOf(currentFile) : ''
+  const currentName = (currentFile?.name as string) || currentPath
+  const hasPrev = index > 0
+  const hasNext = index < mdFiles.length - 1
 
   useEffect(() => {
-    if (mdFiles.length > 0) loadFile(Math.min(initialIndex, mdFiles.length - 1))
-  }, [])
+    if (!currentPath) return
+    let cancelled = false
+    setLoading(true)
+    setHtml(null)
+    fetch(datasetFileUrl(datasetId, currentPath))
+      .then((r) => r.text())
+      .then((text) => {
+        if (!cancelled) {
+          setHtml(renderMarkdown(text))
+          setLoading(false)
+        }
+      })
+      .catch(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
+  }, [datasetId, currentPath])
 
   if (mdFiles.length === 0) return null
 
   return (
     <Card className="border-maia-border">
       <CardBody>
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-1.5">
-            <FileText className="h-3.5 w-3.5 text-maia-accent" />
-            <span className="text-[13px] font-medium text-maia-text-secondary">
-              {currentFile?.name as string}
-            </span>
-            <span className="text-[12px] text-maia-text-muted">({currentIndex + 1}/{mdFiles.length})</span>
-          </div>
-          {mdFiles.length > 1 && (
-            <div className="flex items-center gap-1.5">
-              <button
-                onClick={() => hasPrev && loadFile(currentIndex - 1)}
-                disabled={!hasPrev}
-                className="flex items-center gap-1 px-2 h-6 rounded border border-maia-border hover:bg-maia-bg disabled:opacity-30 disabled:cursor-not-allowed text-[12px] text-maia-text-secondary"
-                title="上一篇"
-              >
-                <ChevronLeft className="h-3 w-3" />上一篇
-              </button>
-              <button
-                onClick={() => hasNext && loadFile(currentIndex + 1)}
-                disabled={!hasNext}
-                className="flex items-center gap-1 px-2 h-6 rounded border border-maia-border hover:bg-maia-bg disabled:opacity-30 disabled:cursor-not-allowed text-[12px] text-maia-text-secondary"
-                title="下一篇"
-              >
-                下一篇<ChevronRight className="h-3 w-3" />
-              </button>
+        {/* 与图片预览同构：左侧内容、右侧同目录文件列表，列表在卡片内部 */}
+        <PreviewWithSidebar
+          files={mdFiles}
+          activePath={currentPath}
+          onSelect={(p) => {
+            const i = mdFiles.findIndex((f) => filePathOf(f) === p)
+            if (i >= 0) onActiveChange?.(i)
+          }}
+        >
+          <div className="flex flex-col">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <FileText className="h-3.5 w-3.5 text-maia-accent shrink-0" />
+                <span className="text-[13px] font-medium text-maia-text-secondary truncate">
+                  {currentName}
+                </span>
+                <span className="text-[12px] text-maia-text-muted shrink-0">({index + 1}/{mdFiles.length})</span>
+              </div>
+              {mdFiles.length > 1 && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    onClick={() => hasPrev && onActiveChange?.(index - 1)}
+                    disabled={!hasPrev}
+                    className="flex items-center gap-1 px-2 h-6 rounded border border-maia-border hover:bg-maia-bg disabled:opacity-30 disabled:cursor-not-allowed text-[12px] text-maia-text-secondary"
+                    title="上一篇"
+                  >
+                    <ChevronLeft className="h-3 w-3" />上一篇
+                  </button>
+                  <button
+                    onClick={() => hasNext && onActiveChange?.(index + 1)}
+                    disabled={!hasNext}
+                    className="flex items-center gap-1 px-2 h-6 rounded border border-maia-border hover:bg-maia-bg disabled:opacity-30 disabled:cursor-not-allowed text-[12px] text-maia-text-secondary"
+                    title="下一篇"
+                  >
+                    下一篇<ChevronRight className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
             </div>
-          )}
-        </div>
-        {loading ? (
-          <div className="flex items-center justify-center py-8">
-            <Loader2 className="h-5 w-5 animate-spin text-maia-text-muted" />
+            {loading ? (
+              <div className="flex items-center justify-center py-8">
+                <Loader2 className="h-5 w-5 animate-spin text-maia-text-muted" />
+              </div>
+            ) : html === null ? (
+              <div className="text-[12px] text-maia-text-muted py-4 text-center">无法加载文件</div>
+            ) : html.trim() === '' ? (
+              // 空文件曾被当成"加载失败"（html 为 '' 是 falsy）
+              <div className="flex items-center justify-center py-8 text-[12px] text-maia-text-muted">
+                文件内容为空
+              </div>
+            ) : (
+              <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }} />
+            )}
           </div>
-        ) : html ? (
-          <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }} />
-        ) : (
-          <div className="text-[12px] text-maia-text-muted py-4 text-center">无法加载文件</div>
-        )}
+        </PreviewWithSidebar>
       </CardBody>
     </Card>
   )

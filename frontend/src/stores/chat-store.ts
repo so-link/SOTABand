@@ -61,6 +61,8 @@ interface ChatState {
   resolvePlatformOp: (messageId: string, cardId: string, action: 'confirm' | 'cancel') => Promise<void>
   /** 工具选择/执行确认卡：点选后回写 selected 标记，按钮即刻失效防止重复选择 */
   markCardSelected: (messageId: string, cardId: string, label: string) => void
+  /** 长任务终态：写进 task-progress 卡 data，由 markExecCardStatus 统一回灌确认卡 */
+  setTaskTerminal: (cardId: string, status: 'completed' | 'failed' | 'cancelled') => void
 }
 
 /** 生成会话唯一 ID（浏览器无 crypto.randomUUID 时退化为时间戳 + 随机数） */
@@ -103,30 +105,40 @@ function markExecCardStatus(messages: Message[]): Message[] {
   for (const m of messages) {
     for (const c of m.cards || []) {
       const d = c.data as Record<string, unknown>
-      if (c.type !== 'result-summary') continue
-      const target = String(d?.target_card_id || '')
-      if (!target) continue
+      // 任何带 target_card_id 的卡都是确认卡的回灌目标，不能按 type 白名单过滤：
+      // card_type 由工具自报（agent.py 透传 tool_result.card_type），dataset-summary /
+      // evaluation-result 这类类型同样带 target_card_id，被白名单跳过就永远停在
+      // 「待确认」，而执行其实早已发生。任务卡（task-progress）也在这条路径上。
+      if (!d?.target_card_id) continue
+      const target = String(d.target_card_id)
       const res = (d.result as Record<string, unknown>) || null
       const hasError = d.error !== undefined && d.error !== null && d.error !== ''
-      statusByTarget.set(target,
-        (hasError || (!!res && typeof res.status === 'string' && res.status !== 'success'))
-          ? 'failed' : 'executed')
+      // 长任务终态由 TaskProgressCard 轮询后写进 data.taskTerminal：任务提交成功
+      // 不等于执行成功，失败/取消时确认卡不能停在「已执行」。failed 只升级不降级，
+      // 同一 target 上后到的结果卡不能把 failed 冲回 executed。
+      const terminal = d.taskTerminal
+      const st: 'executed' | 'failed' =
+        (terminal === 'failed' || terminal === 'cancelled' || hasError ||
+          (!!res && typeof res.status === 'string' && res.status !== 'success'))
+          ? 'failed' : 'executed'
+      if (st === 'failed' || !statusByTarget.has(target)) statusByTarget.set(target, st)
     }
   }
   if (statusByTarget.size === 0) return messages
   let changed = false
   const out = messages.map((m) => {
     if (!m.cards?.some((c) => statusByTarget.has(c.id))) return m
+    let touched = false
+    const cards = m.cards.map((c) => {
+      const st = statusByTarget.get(c.id)
+      // 值没变就返回原卡：流式 chunk 每次都会重算，重建对象会让整列卡片重渲染。
+      if (!st || c.type !== 'tool-confirm' || c.data.exec_status === st) return c
+      touched = true
+      return { ...c, data: { ...c.data, exec_status: st } }
+    })
+    if (!touched) return m
     changed = true
-    return {
-      ...m,
-      cards: m.cards.map((c) => {
-        const st = statusByTarget.get(c.id)
-        return st && c.type === 'tool-confirm'
-          ? { ...c, data: { ...c.data, exec_status: st } }
-          : c
-      }),
-    }
+    return { ...m, cards }
   })
   return changed ? out : messages
 }
@@ -564,6 +576,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }))
   },
 
+  // 按 cardId 全局定位而非 messageId：Agent 详情页的卡片不传 messageId，
+  // 且那些卡片不在 chat store 里，找不到时是安全的 no-op。
+  setTaskTerminal: (cardId, status) => {
+    if (!cardId) return
+    set((s) => {
+      let touched = false
+      const patched = s.messages.map((m) => {
+        if (!m.cards?.some((c) => c.id === cardId)) return m
+        touched = true
+        return {
+          ...m,
+          cards: m.cards.map((c) => c.id === cardId
+            ? { ...c, data: { ...c.data, taskTerminal: status } } : c),
+        }
+      })
+      if (!touched) return s
+      // 同一次 set 里回灌确认卡：markExecCardStatus 会读刚写入的 taskTerminal，
+      // 后续流式 chunk 重算时结论一致，不会把失败态冲回「已执行」。
+      return { messages: markExecCardStatus(patched) }
+    })
+  },
+
   sendMessage: async () => {
     const { inputText, attachedFiles, pathRefs } = get()
     if (!inputText.trim() && attachedFiles.length === 0 && pathRefs.length === 0) return
@@ -676,16 +710,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
         }
         set((s) => ({
-          messages: markExecCardStatus(s.messages.map((m) =>
-            m.id === agentMsgId
-              ? {
-                  ...m,
-                  content: chunk.content,
-                  cards: chunk.cards || m.cards,
-                  steps: chunk.steps || m.steps,
-                }
-              : m
-          )),
+          messages: markExecCardStatus(s.messages.map((m) => {
+            if (m.id !== agentMsgId) return m
+            // done 帧回带的 cards 是后端原始快照，不含前端轮询后写入的运行时字段。
+            // 按 id 把 taskTerminal 并回去：否则快速失败的长任务会被这一帧冲成
+            // 「已执行」，组件随后虽能自愈，但会多一次闪烁与整列重渲染。
+            const cards = chunk.cards
+              ? chunk.cards.map((c) => {
+                  const terminal = m.cards?.find((p) => p.id === c.id)?.data?.taskTerminal
+                  return terminal ? { ...c, data: { ...c.data, taskTerminal: terminal } } : c
+                })
+              : m.cards
+            return { ...m, content: chunk.content, cards, steps: chunk.steps || m.steps }
+          })),
         }))
       }
     } catch (e) {

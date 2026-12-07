@@ -3,13 +3,16 @@
 SOTABand 一键安装 / 启动脚本（Windows / macOS / Linux）
 
 用法:
-    python scripts/serve.py setup             # 仅安装环境（venv + Python 依赖 + 工具依赖 + 前端依赖）
+    python scripts/serve.py setup             # 仅安装环境（venv + Python 依赖 + 工具依赖 + 前端依赖
+                                              #   + 出厂资源播种 + YOLO 环境）
     python scripts/serve.py dev               # 开发模式：安装(缺什么装什么) + 热更新前后端
     python scripts/serve.py start             # 部署模式：安装 + 构建前端 + 预览模式前后端（无热更新，暴露面小）
     python scripts/serve.py stop              # 停止由本脚本启动且仍在运行的服务
 
 可选参数:
     --skip-tools        跳过工具依赖检查（scripts/check_tool_env.py，首次较慢，含 torch 等大包）
+    --skip-yolo         跳过 YOLO 训练环境（yolo-train / yolo-infer 将不可用）
+    --yolo-gpu          YOLO 环境装 GPU 版 torch（默认 CPU 版）
     --rebuild-frontend  强制重新构建前端（仅 start）
     --mirror <url>      pip/uv 统一镜像源 URL（如 https://pypi.tuna.tsinghua.edu.cn/simple）
 
@@ -32,6 +35,15 @@ ROOT = Path(__file__).resolve().parent.parent
 VENV = ROOT / "venv"
 RUN_DIR = ROOT / ".run"
 IS_WIN = os.name == "nt"
+
+# Windows 控制台默认 GBK，编不了 ⚠ 这类字符；输出被重定向到文件时同样如此。
+# print 抛 UnicodeEncodeError 会直接打断安装流程（曾把「工具依赖检查失败」的
+# 提示变成崩溃）。与 app/main.py 同一处理：切 UTF-8，编不出的字符降级替换。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
 
 
 def info(msg: str):
@@ -197,6 +209,91 @@ def step_frontend_build(rebuild: bool):
         ok("前端已构建（如需重建加 --rebuild-frontend）")
 
 
+def step_seed(py: Path):
+    """播种出厂资源：resources/ → SB-USER/100/（工具 / Agent / 数据集）。
+
+    运行期资源解析只认 [私有根, 系统根]，resources/ 不参与读取。少了这一步
+    平台照样能启动，但工具仓库和数据集全是空的，界面上看不出原因。
+    脚本本身幂等，已导入的条目会跳过。
+    """
+    info("播种出厂资源（工具 / Agent / 数据集 → 系统用户目录）...")
+    code = run([py, "scripts/seed_system_resources.py"], cwd=ROOT,
+               check=False, quiet=True)
+    if code != 0:
+        info("⚠ 资源播种未完成，可手动重试: python scripts/seed_system_resources.py")
+    else:
+        ok("出厂资源就绪")
+
+
+def step_yolo(gpu: bool, mirror: str, skip: bool, gpu_source: str = "mirror"):
+    """创建 YOLO 训练专用环境 envs/yolo（默认 CPU 版 torch）。
+
+    GPU 版含 CUDA 运行时，装完约 5 GB；CPU 版不装这些库，小一个量级。
+    只服务 yolo-train / yolo-infer，--skip-yolo 跳过时其余功能不受影响。
+    该环境要求 Python 3.11，版本不符时脚本 fail-fast，这里降级为提示，
+    不让整个安装流程中断。
+    """
+    if skip:
+        info("已跳过 YOLO 环境（--skip-yolo）：训练/推理工具不可用")
+        return
+    # 环境已存在就一律不动：这里按默认参数重装会把已有的 GPU 版静默换成
+    # CPU 版（曾实际发生）。切换变体是显式操作，不经一键安装。
+    yolo_py = ROOT / "envs" / "yolo" / ("Scripts/python.exe" if IS_WIN else "bin/python")
+    if yolo_py.exists():
+        info("YOLO 环境已存在，跳过安装（切换 CPU/GPU 版请手动 --recreate 重建）")
+        step_yolo_weights()
+        return
+    hint = "含 CUDA 运行时，约 5 GB" if gpu else "不含 CUDA 库，1 GB 以内"
+    info(f"准备 YOLO 训练环境（{'GPU/cu128' if gpu else 'CPU'} 版 torch，{hint}）...")
+    cmd = [sys.executable, "scripts/setup_yolo_env.py"]
+    if gpu:
+        cmd.append("--gpu")
+        if gpu_source != "mirror":
+            # 默认走镜像（实测 16 MB/s），只有显式要求时才切官方源
+            cmd += ["--gpu-source", gpu_source]
+    if mirror:
+        cmd += ["--mirror", mirror]
+    code = run(cmd, cwd=ROOT, check=False)
+    if code != 0:
+        info("⚠ YOLO 环境未就绪（不影响其他功能；该环境要求 Python 3.11）。手动重试: "
+             + " ".join(str(c) for c in cmd))
+    else:
+        ok(f"YOLO 环境就绪（{'GPU' if gpu else 'CPU'}）")
+        step_yolo_weights()
+
+
+def step_yolo_weights():
+    """补齐 YOLO 预训练权重（*.pt 不进 git，新机器必须单独拉）。
+
+    失败不阻塞安装：训练工具运行时会再尝试一次，并给出可操作的补救方式。
+    权重就位后同步一份到 envs/yolo/assets —— ultralytics 的 AMP check 按
+    cwd 找 yolo11n.pt，那一步不联网。
+    """
+    weight = ROOT / "resources" / "models" / "pretrained" / "yolo11n.pt"
+    py = ROOT / "envs" / "yolo" / ("Scripts/python.exe" if IS_WIN else "bin/python")
+    if weight.exists():
+        ok(f"预训练权重已存在: {weight.name}")
+    elif not py.exists():
+        info("⚠ 跳过权重下载：YOLO 环境不可用")
+        return
+    else:
+        info("下载预训练权重 yolo11n.pt ...")
+        if run([py, "scripts/fetch_yolo11_weights.py"], cwd=ROOT, check=False) != 0:
+            info("⚠ 权重下载失败（不影响其他功能）。训练工具运行时会再次尝试；"
+                 f"也可手动重试: {py} scripts/fetch_yolo11_weights.py")
+            return
+        ok("预训练权重就绪")
+
+    assets = ROOT / "envs" / "yolo" / "assets"
+    try:
+        assets.mkdir(parents=True, exist_ok=True)
+        dst = assets / weight.name
+        if not dst.exists() or dst.stat().st_size != weight.stat().st_size:
+            shutil.copy2(weight, dst)
+    except Exception as exc:  # noqa: BLE001 - 预置失败不影响主流程
+        info(f"⚠ 权重预置到 assets 失败: {exc}")
+
+
 # ── 启动 ─────────────────────────────────────────────────────
 
 def spawn(cmd, cwd, log_path: Path, env) -> subprocess.Popen:
@@ -246,7 +343,8 @@ def stop_managed():
     pidfile.unlink(missing_ok=True)
 
 
-def serve(mode: str, skip_tools: bool, rebuild_frontend: bool, mirror: str | None):
+def serve(mode: str, skip_tools: bool, rebuild_frontend: bool, mirror: str | None,
+          yolo_gpu: bool = False, skip_yolo: bool = False, yolo_source: str = "mirror"):
     env_cfg = load_dotenv()
     if not (ROOT / ".env").exists():
         if (ROOT / ".env.example").exists():
@@ -261,7 +359,11 @@ def serve(mode: str, skip_tools: bool, rebuild_frontend: bool, mirror: str | Non
 
     py = step_venv()
     step_pip_config(py, mirror)
+    # 先播种再装工具依赖：check_tool_env 扫的是运行期资源根（SB-USER/100），
+    # 首次部署时根里还没有工具，先装等于空跑一场。
+    step_seed(py)
     step_python_deps(py, skip_tools, mirror)
+    step_yolo(yolo_gpu, mirror or "", skip_yolo, yolo_source)
     if mode == "start":
         step_frontend_build(rebuild_frontend)
     else:
@@ -335,6 +437,13 @@ def main():
     ap.add_argument("--skip-tools", action="store_true", help="跳过工具依赖检查")
     ap.add_argument("--rebuild-frontend", action="store_true", help="强制重新构建前端（start）")
     ap.add_argument("--mirror", help="pip/uv 统一镜像源 URL（写入 venv pip.conf，并经 UV_DEFAULT_INDEX 传导到 uv）")
+    ap.add_argument("--yolo-gpu", action="store_true",
+                    help="YOLO 环境装 GPU 版 torch（默认 CPU 版）")
+    ap.add_argument("--yolo-source", choices=["mirror", "official"], default="mirror",
+                    help="YOLO GPU 轮子下载源：mirror=阿里云镜像（默认，约 16 MB/s）；"
+                         "official=download.pytorch.org（海外网络或镜像缺版本时用）")
+    ap.add_argument("--skip-yolo", action="store_true",
+                    help="跳过 YOLO 环境（训练/推理工具将不可用）")
     a = ap.parse_args()
 
     if a.mirror:
@@ -347,11 +456,15 @@ def main():
     elif a.command == "setup":
         py = step_venv()
         step_pip_config(py, a.mirror)
+        step_seed(py)
         step_python_deps(py, a.skip_tools, a.mirror)
+        step_yolo(a.yolo_gpu, a.mirror or "", a.skip_yolo, a.yolo_source)
         step_frontend_build(False)
         ok("环境安装完成。下一步: python scripts/serve.py dev（开发）或 start（部署）")
     else:
-        serve(a.command, a.skip_tools, a.rebuild_frontend, a.mirror)
+        serve(a.command, a.skip_tools, a.rebuild_frontend, a.mirror,
+              yolo_gpu=a.yolo_gpu, skip_yolo=a.skip_yolo,
+              yolo_source=a.yolo_source)
 
 
 if __name__ == "__main__":

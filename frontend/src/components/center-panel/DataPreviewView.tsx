@@ -13,6 +13,8 @@ import { TextPreview } from './TextPreview'
 import { datasetFileUrl } from '@/types/workspace'
 import { authedUrl } from '@/services/api/auth'
 import { MediaPreviewModal } from '@/components/ui/media-preview-modal'
+import { filePathOf } from '@/lib/preview-file-tree'
+import { PreviewWithSidebar } from './PreviewWithSidebar'
 import type { DataResource } from '@/types/resources'
 
 const BASE_URL = ''
@@ -43,12 +45,13 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
   const [pageSize, setPageSize] = useState(16)
   // 当前预览的 CSV / Markdown 下标存在共享 store 中：
   // 右栏「数据集文件」列表点选文件即可切换中栏预览。
-  const activeCsv = useResourceStore((s) => s.activeCsvIndex)
-  const activeMd = useResourceStore((s) => s.activeMdIndex)
-  const activeText = useResourceStore((s) => s.activeTextIndex)
-  const setActiveCsv = useResourceStore((s) => s.setActiveCsvIndex)
-  const setActiveMd = useResourceStore((s) => s.setActiveMdIndex)
-  const setActiveText = useResourceStore((s) => s.setActiveTextIndex)
+  // 中栏展示哪个目录、哪个文件，全部由右栏驱动（右栏是唯一导航入口）
+  const previewDir = useResourceStore((s) => s.previewDir)
+  const activeImagePath = useResourceStore((s) => s.activeImagePath)
+  const activeCsvPath = useResourceStore((s) => s.activeCsvPath)
+  const activeMdPath = useResourceStore((s) => s.activeMdPath)
+  const activeTextPath = useResourceStore((s) => s.activeTextPath)
+  const setActivePath = useResourceStore((s) => s.setActivePath)
   const setPreviewFiles = useResourceStore((s) => s.setPreviewFiles)
   // MD 文档（说明文档 / spec）默认收起，只显示数据预览，与工具详情一致
   const [showDoc, setShowDoc] = useState(false)
@@ -58,6 +61,8 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
   useEffect(() => {
     if (!dataset) return
     setPage(1)
+    // 换数据集时关掉图片模态框，避免下标停在上一个数据集的图片上
+    setPreviewImage(-1)
     // 先清空上一数据集的文件清单，避免右栏短暂显示旧数据集的文件
     setPreviewFiles(dataset.id, [])
     setLoading(true)
@@ -142,11 +147,28 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
   const files = (detail?.files as Array<Record<string, unknown>>) || []
   const specMd = (detail?.spec_md as string) || ''
 
-  const imageFiles = files.filter(isImageFile)
+  // 中栏只展示右栏当前选中的目录。按**前缀**过滤而不是直接父目录：
+  // 点 train/ 时要能同时看到 train/images/*.jpg 与 train/labels/*.txt，
+  // 否则 train/ 下只有子目录、没有直属文件，点进去会是空的。
+  // previewDir 为空（根）时不过滤，保持全量视图。
+  // 四类文件都从 dirFiles 派生，选中项用相对路径在该子集里定位：
+  // 用下标会在「全量」和「当前目录子集」两套数组间错位。
+  const dirPrefix = previewDir ? `${previewDir}/` : ''
+  const dirFiles = dirPrefix ? files.filter((f) => filePathOf(f).startsWith(dirPrefix)) : files
+  const imageFiles = dirFiles.filter(isImageFile)
   // 可表格化的格式统一走后端 /table 接口，中栏表格布局对各类格式保持一致
-  const tableFiles = files.filter(f => ['csv', 'tsv', 'xlsx', 'xls', 'parquet', 'pq'].includes(((f.format as string) || '').toLowerCase()))
-  const mdFiles = files.filter(f => ((f.format as string) || '').toLowerCase() === 'md')
-  const textFiles = files.filter(f => ['json', 'jsonl', 'txt'].includes(((f.format as string) || '').toLowerCase()))
+  const tableFiles = dirFiles.filter(f => ['csv', 'tsv', 'xlsx', 'xls', 'parquet', 'pq'].includes(((f.format as string) || '').toLowerCase()))
+  const mdFiles = dirFiles.filter(f => ((f.format as string) || '').toLowerCase() === 'md')
+  const textFiles = dirFiles.filter(f => ['json', 'jsonl', 'txt'].includes(((f.format as string) || '').toLowerCase()))
+
+  /** 路径 → 该子集下标；切换目录后原选中项不在本目录时退回第一个 */
+  const indexOfPath = (list: Array<Record<string, unknown>>, path: string) => {
+    const i = list.findIndex((f) => filePathOf(f) === path)
+    return i >= 0 ? i : 0
+  }
+  const csvIdx = indexOfPath(tableFiles, activeCsvPath)
+  const mdIdx = indexOfPath(mdFiles, activeMdPath)
+  const textIdx = indexOfPath(textFiles, activeTextPath)
 
   // 分页
   const totalPages = Math.max(1, Math.ceil(imageFiles.length / pageSize))
@@ -204,11 +226,30 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
       <div className="flex-1 min-h-0 overflow-auto">
         {/* 单栏宽度与工具详情（max-w-2xl）对齐；表格预览不在此列，见下方满宽区块。
             empty:hidden：纯表格数据集时本容器无子节点，不留空白高度 */}
-        <div className="p-4 max-w-2xl mx-auto space-y-4 w-full empty:hidden">
-        {/* Image gallery */}
+        <div className="p-4 max-w-4xl mx-auto space-y-4 w-full empty:hidden">
+        {/* 当前目录没有任何文件：明确提示，否则整块空白 */}
+        {dirFiles.length === 0 && (
+          <div className="text-center py-10 text-[12px] text-maia-text-muted">
+            {previewDir ? `「${previewDir}」下没有文件` : '这个数据集没有文件'}
+          </div>
+        )}
+
+        {/* Image gallery。目录结构只在右栏展示，中栏不重复列目录：
+            两边都能点选文件会造成「中栏显示 A、右栏选中 B」的错位 */}
         {imageFiles.length > 0 && (
           <Card className="border-maia-border">
             <CardBody>
+              <PreviewWithSidebar
+                files={imageFiles}
+                activePath={activeImagePath}
+                onSelect={(p) => {
+                  // 只选中 + 翻到该图所在页，不直接弹窗：否则模态框会盖住列表，
+                  // 用户看不到"当前选中哪一项"
+                  const i = imageFiles.findIndex((f) => filePathOf(f) === p)
+                  if (i >= 0) setPage(Math.floor(i / pageSize) + 1)
+                  setActivePath('image', p)
+                }}
+              >
               <div className="flex items-center justify-between mb-3">
                 <div className="flex items-center gap-1.5">
                   <Image className="h-3.5 w-3.5 text-amber-400" />
@@ -220,7 +261,7 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
                   <span className="text-[12px] text-maia-text-muted">每页</span>
                   <select
                     value={pageSize}
-                    onChange={e => { setPageSize(Number(e.target.value)); setPage(1) }}
+                    onChange={e => { setPageSize(Number(e.target.value)); setPage(1); setActivePath('image', '') }}
                     className="h-6 rounded border border-maia-border bg-maia-bg text-[12px] text-maia-text px-1 outline-none focus:border-maia-accent/40"
                   >
                     {PAGE_SIZE_OPTIONS.map(n => (
@@ -232,7 +273,8 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
                       size="sm" variant="outline"
                       className="h-6 w-6 p-0"
                       disabled={safePage <= 1}
-                      onClick={() => setPage(p => Math.max(1, p - 1))}
+                      // 翻页后原来选中的图不在当前页，清掉选中避免"高亮消失但状态还在"
+                      onClick={() => { setPage(p => Math.max(1, p - 1)); setActivePath('image', '') }}
                     >
                       <ChevronLeft className="h-3 w-3" />
                     </Button>
@@ -243,7 +285,7 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
                       size="sm" variant="outline"
                       className="h-6 w-6 p-0"
                       disabled={safePage >= totalPages}
-                      onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                      onClick={() => { setPage(p => Math.min(totalPages, p + 1)); setActivePath('image', '') }}
                     >
                       <ChevronRight className="h-3 w-3" />
                     </Button>
@@ -253,15 +295,21 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
 
               <div className="grid grid-cols-4 gap-2">
                 {pageImages.map((img, i) => {
-                  const imgRel = (img.path as string) || (img.name as string)
+                  // 统一走 preview-file-tree 的路径归一：Windows 后端返回的 path
+                  // 可能带反斜杠，直接拼 URL 会编码成 %5C
+                  const imgRel = filePathOf(img)
                   // <img> 原生请求：追加 ?auth_token= 供多用户模式鉴权
                   const imgUrl = imgRel ? authedUrl(datasetFileUrl(dataset.id, imgRel)) : ''
                   const globalIdx = (safePage - 1) * pageSize + i
                   return (
                     <div
-                      key={i}
-                      className="aspect-square rounded border border-maia-border bg-maia-bg overflow-hidden group cursor-pointer hover:border-maia-accent/40 transition-colors"
-                      title="点击放大预览"
+                      key={imgRel || i}
+                      className={`aspect-square rounded border overflow-hidden group cursor-pointer hover:border-maia-accent/40 transition-colors ${
+                        imgRel === activeImagePath
+                          ? 'border-maia-accent ring-1 ring-maia-accent bg-maia-bg'
+                          : 'border-maia-border bg-maia-bg'
+                      }`}
+                      title={`点击放大预览 · ${imgRel}`}
                       onClick={() => {
                         if (imgUrl) setPreviewImage(globalIdx)
                       }}
@@ -271,7 +319,7 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
                           <img
                             data-testid="data-preview-image"
                             src={imgUrl}
-                            alt={img.name as string}
+                            alt={imgRel}
                             className="max-w-full max-h-full object-contain"
                             loading="lazy"
                             onError={(e) => {
@@ -297,13 +345,22 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
                   )
                 })}
               </div>
+              </PreviewWithSidebar>
             </CardBody>
           </Card>
         )}
 
         {/* Markdown 文档：展开时位于预览表格上方，与工具详情（文档在上、代码在下）对齐 */}
         {showDoc && mdFiles.length > 0 && (
-          <MarkdownPreview key={activeMd} datasetId={dataset.id} mdFiles={mdFiles} initialIndex={activeMd} />
+          <MarkdownPreview
+            datasetId={dataset.id}
+            mdFiles={mdFiles}
+            activeIndex={mdIdx}
+            onActiveChange={(i) => {
+              const f = mdFiles[i]
+              if (f) setActivePath('md', filePathOf(f))
+            }}
+          />
         )}
 
         {showDoc && specMd && (
@@ -322,14 +379,31 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
             不受上方文档区 max-w-2xl 单栏约束；上下留 p-6 同款边距 */}
         {tableFiles.length > 0 && (
           <div className="p-6 max-w-5xl mx-auto w-full">
-            <DataTablePreview datasetId={dataset.id} tableFiles={tableFiles} activeIndex={activeCsv} onActiveChange={setActiveCsv} />
+            <DataTablePreview
+              datasetId={dataset.id}
+              tableFiles={tableFiles}
+              activeIndex={csvIdx}
+              onActiveChange={(i) => {
+                const f = tableFiles[i]
+                if (f) setActivePath('csv', filePathOf(f))
+              }}
+            />
           </div>
         )}
 
-        {/* JSON / TXT 纯文本预览 */}
+        {/* JSON / TXT 纯文本预览。
+            不再用 pt-0：该目录没有图片/MD 时文本块就是第一块，pt-0 会顶到边 */}
         {textFiles.length > 0 && (
-          <div className="p-4 pt-0 max-w-2xl mx-auto w-full">
-            <TextPreview key={`text:${activeText}`} datasetId={dataset.id} textFiles={textFiles} initialIndex={activeText} />
+          <div className="p-4 max-w-4xl mx-auto w-full">
+            <TextPreview
+              datasetId={dataset.id}
+              textFiles={textFiles}
+              activeIndex={textIdx}
+              onActiveChange={(i) => {
+                const f = textFiles[i]
+                if (f) setActivePath('text', filePathOf(f))
+              }}
+            />
           </div>
         )}
       </div>
@@ -339,11 +413,16 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
       {previewImage >= 0 && imageFiles.length > 0 && (
         <MediaPreviewModal
           items={imageFiles.map((img) => {
-            const rel = (img.path as string) || (img.name as string)
-            return { url: rel ? authedUrl(datasetFileUrl(dataset.id, rel)) : '', name: (img.name as string) || '' }
+            const rel = filePathOf(img)
+            return { url: rel ? authedUrl(datasetFileUrl(dataset.id, rel)) : '', name: rel }
           })}
           index={Math.min(previewImage, imageFiles.length - 1)}
-          onIndexChange={setPreviewImage}
+          onIndexChange={(i) => {
+            setPreviewImage(i)
+            // 模态框翻页同步右栏/网格的选中态，避免"看的是第 5 张、右边高亮第 1 张"
+            const f = imageFiles[i]
+            if (f) setActivePath('image', filePathOf(f))
+          }}
           onClose={() => setPreviewImage(-1)}
         />
       )}

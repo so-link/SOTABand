@@ -12,7 +12,7 @@ import os
 import re
 import shutil
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
@@ -25,6 +25,67 @@ router = APIRouter()
 # 上传子目录名：只允许单层字母/数字/._-（如 2026-10-31、dataset_1759...），
 # 拒绝 "/" 与 ".."——否则 subdir 可把上传文件写到任意绝对路径。
 _UPLOAD_SUBDIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+# ── 文件夹上传：批次内的文件相对路径 ──
+# 「上传文件夹」时浏览器给出 webkitRelativePath（如 mydata/images/a.jpg），
+# 后端按它还原目录结构。这个字符串来自客户端，不能信，必须逐段校验。
+_REL_PATH_MAX_LEN = 1024
+_REL_PATH_MAX_PARTS = 32
+_REL_SEGMENT_MAX = 255
+# Windows 文件名禁用字符 + 控制字符
+_REL_PATH_BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
+# Windows 保留设备名：CON / NUL / COM1 … 在 NTFS 上创建会失败或行为异常
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL", "CLOCK$",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def _safe_rel_path(raw: str) -> str:
+    """校验并归一化「批次内的文件相对路径」。
+
+    接受形如 ``mydata/images/a.jpg`` 的 POSIX 分隔路径，返回同样形态。
+    非法一律 400，不做"尽力修复"——修复过的路径更容易写出预期之外的位置。
+
+    挡掉的写法（都有对应的绕过手法，缺一条就是路径穿越）：
+    - 反斜杠：Windows 分隔符，``a\\..\\..\\x`` 在只检查 "/" 的实现里会漏
+    - 盘符：``E:/x`` 在 Windows 上被 Path 当作绝对路径，直接跳到 E 盘
+    - 前导 "/"：绝对路径
+    - ".." / "." / 空段：``a//b`` 这类会被某些路径函数压缩，结果和预期不一致
+    - Windows 禁用字符与控制字符
+    """
+    s = (raw or "").strip()
+    if not s:
+        raise HTTPException(400, "文件相对路径为空")
+    if len(s) > _REL_PATH_MAX_LEN:
+        raise HTTPException(400, "文件相对路径过长")
+    if "\\" in s:
+        raise HTTPException(400, "文件相对路径不能含反斜杠")
+    # 盘符必须在归一化前判断：PureWindowsPath 才认 "E:/x"
+    if PureWindowsPath(s).drive:
+        raise HTTPException(400, "文件相对路径不能含盘符")
+    if s.startswith("/"):
+        raise HTTPException(400, "文件相对路径不能是绝对路径")
+
+    parts = s.split("/")
+    if len(parts) > _REL_PATH_MAX_PARTS:
+        raise HTTPException(400, "文件相对路径层级过深")
+    for part in parts:
+        if not part or part in (".", ".."):
+            raise HTTPException(400, f"文件相对路径含非法片段: {part!r}")
+        if _REL_PATH_BAD_CHARS.search(part):
+            raise HTTPException(400, f"文件名含非法字符: {part!r}")
+        if len(part) > _REL_SEGMENT_MAX:
+            raise HTTPException(400, f"文件名过长（>{_REL_SEGMENT_MAX} 字符）: {part[:20]}…")
+        # Windows 会把结尾的点和空格静默去掉，导致两个不同名字落到同一文件
+        if part.rstrip(" .") != part:
+            raise HTTPException(400, f"文件名不能以点或空格结尾: {part!r}")
+        # 保留设备名对扩展名同样生效（CON.txt 也是 CON）
+        stem = part.split(".")[0].strip().upper()
+        if stem in _WIN_RESERVED_NAMES:
+            raise HTTPException(400, f"文件名是 Windows 保留名: {part!r}")
+    return "/".join(parts)
 
 
 # 上传文件存储根目录（用户目录：USER_HOME/uploads，每用户隔离）
@@ -103,11 +164,19 @@ async def save_workspace_tree(payload: WorkspaceTreePayload):
 
 
 @router.post("/upload")
-async def upload_file(file: UploadFile = File(...), subdir: str = Form("")):
+async def upload_file(
+    file: UploadFile = File(...),
+    subdir: str = Form(""),
+    rel_path: str = Form(""),
+):
     """上传文件：保存到当前用户 uploads/ 并登记，返回 file_id。
 
     响应里不再有 filePath——浏览器拿到路径就等于拿到越权素材，
     后续一切访问都以 fileId 为凭证。
+
+    ``rel_path`` 仅用于「上传文件夹」：浏览器给的批次内相对路径
+    （形如 ``mydata/images/a.jpg``），用于还原目录结构。缺省时行为与
+    以前完全一致（按 basename 平铺），工作区上传那条链路不受影响。
     """
     if not file.filename:
         raise HTTPException(400, "文件名不能为空")
@@ -119,11 +188,25 @@ async def upload_file(file: UploadFile = File(...), subdir: str = Form("")):
     if not _UPLOAD_SUBDIR_RE.fullmatch(dir_name):
         raise HTTPException(400, "子目录名非法：只允许字母、数字、点、下划线、连字符")
     dest_dir = _upload_root() / dir_name
-    dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # 同名文件直接覆盖：保留原名，且 user_files.register 幂等——
-    # 同路径已登记则复用原 file_id（旧引用不会失效）
-    dest_path = dest_dir / safe_name
+    if rel_path.strip():
+        # 文件夹上传：保留批次内的目录结构
+        rel = _safe_rel_path(rel_path)
+        dest_path = dest_dir / rel
+        # 兜底复核：段校验之外再按真实路径确认没跑出 dest_dir。
+        # 必须在 mkdir 之前——先建目录再校验的话，校验失败时目录已经落盘了。
+        try:
+            dest_path.resolve().relative_to(dest_dir.resolve())
+        except ValueError:
+            raise HTTPException(400, "文件相对路径越界")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        # 同名文件直接覆盖：保留原名，且 user_files.register 幂等——
+        # 同路径已登记则复用原 file_id（旧引用不会失效）
+        dest_path = dest_dir / safe_name
+
     with open(dest_path, "wb") as f:
         shutil.copyfileobj(file.file, f)
 
@@ -135,6 +218,8 @@ async def upload_file(file: UploadFile = File(...), subdir: str = Form("")):
         "fileName": rec["name"],
         "fileSize": rec["size"],
         "format": fmt,
+        # 批次内相对路径（uploads/ 之后的部分），前端展示与调试用
+        "relPath": rec["rel_path"],
         "uploadedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 

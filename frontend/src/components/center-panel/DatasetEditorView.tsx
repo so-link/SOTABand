@@ -46,6 +46,15 @@ export function DatasetEditorView() {
 function Step1() {
   const { files, description, setDescription, uploadFile, removeFile, setFileDescription, generateSpec, isGenerating, error } = useDatasetEditorStore()
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const dirInputRef = useRef<HTMLInputElement>(null)
+
+  // <input type="file"> 的「选文件」和「选文件夹」互斥：
+  // 一旦带上 webkitdirectory，对话框就只能选目录、选不了单个文件。
+  // 所以用两个隐藏 input 共用一个上传区，而不是要求用户理解两种模式。
+  // webkitdirectory 在 @types/react 里没有声明，只能在 ref 上赋值。
+  useEffect(() => {
+    if (dirInputRef.current) dirInputRef.current.webkitdirectory = true
+  }, [])
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files
@@ -56,19 +65,42 @@ function Step1() {
     e.target.value = ''
   }
 
+  const handleDirUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files
+    if (!fileList?.length) return
+    // webkitRelativePath 形如 mydata/images/a.jpg，首段是用户选中的文件夹名。
+    // 保留首段：分两次上传两个文件夹时不会互相覆盖。
+    for (const f of Array.from(fileList)) {
+      await uploadFile(f, f.webkitRelativePath || f.name)
+    }
+    e.target.value = ''
+  }
+
   return (
     <div className="max-w-2xl mx-auto">
       <h3 className="text-lg font-semibold text-maia-text-heading mb-2">Step 1: 上传文件 & 描述数据集</h3>
 
-      {/* Upload area */}
+      {/* Upload area：一个区域，两种选法。两个隐藏 input 是因为浏览器不允许
+          同一个选择器既选文件又选文件夹 */}
       <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleUpload} />
+      <input ref={dirInputRef} type="file" multiple className="hidden" onChange={handleDirUpload} />
       <div
         onClick={() => fileInputRef.current?.click()}
         className="border-2 border-dashed border-maia-border rounded-lg p-6 text-center cursor-pointer hover:border-maia-accent/40 hover:bg-maia-accent-light/20 transition-colors mb-4"
       >
         <Upload className="h-6 w-6 text-maia-text-muted mx-auto mb-1" />
-        <p className="text-sm text-maia-text-secondary">点击上传文件（支持多选）</p>
+        <p className="text-sm text-maia-text-secondary">点击选择文件（支持多选）</p>
         <p className="text-[12px] text-maia-text-muted mt-1">图片、表格、文本、EDF 等格式</p>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            dirInputRef.current?.click()
+          }}
+          className="mt-2 text-[12px] text-maia-accent hover:underline"
+        >
+          或者选择整个文件夹（保留目录结构）
+        </button>
       </div>
 
       {/* Uploaded files with descriptions */}
@@ -81,7 +113,13 @@ function Step1() {
                 <div className="flex items-start gap-3">
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-1.5 mb-1">
-                      <span className="text-[13px] font-medium text-maia-text truncate">{f.fileName}</span>
+                      {/* 上传文件夹时同名文件会来自不同子目录，用相对路径做悬停提示 */}
+                      <span
+                        className="text-[13px] font-medium text-maia-text truncate"
+                        title={f.relPath || f.fileName}
+                      >
+                        {f.fileName}
+                      </span>
                       <Badge variant="default" className="text-[11px]">{f.format.toUpperCase()}</Badge>
                       <span className="text-[12px] text-maia-text-muted">{f.fileSize > 1024 ? `${(f.fileSize / 1024).toFixed(0)}KB` : `${f.fileSize}B`}</span>
                     </div>
