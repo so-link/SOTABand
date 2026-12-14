@@ -485,7 +485,14 @@ export const toolApi = {
     toolId: string
     nodeId: string
     feedback: string
-    specMd?: string
+    /**
+     * 当前文档全文，必填。
+     *
+     * 新建工具（占位 toolId）没有落盘副本，后端无从读取，缺了只能报
+     * 「缺少 spec_md」；已注册工具传上来的也应是屏幕上这份，而非磁盘旧版，
+     * 否则精化结果会把未保存的编辑覆盖掉。设为必填让漏传在编译期暴露。
+     */
+    specMd: string
     save?: boolean
     signal?: AbortSignal
   }, onToken?: (t: string) => void): Promise<RefineResult> {
@@ -495,7 +502,7 @@ export const toolApi = {
       body: JSON.stringify({
         node_id: params.nodeId,
         feedback: params.feedback,
-        spec_md: params.specMd || '',
+        spec_md: params.specMd,
         save: params.save ?? false,
       }),
       signal: params.signal,

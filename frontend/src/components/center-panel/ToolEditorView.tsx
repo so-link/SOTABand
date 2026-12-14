@@ -638,29 +638,34 @@ function OutlineSection({
   useEffect(() => {
     if (!outline || cachedFor === md) return
     let cancelled = false
-    ;(async () => {
-      try {
-        const { toolApi } = await import('@/services/api/tool')
-        const [res, tbl] = await Promise.all([
-          toolApi.getSpecOutline(toolId, md, false),
-          toolApi.getSpecTable(toolId, md).catch(() => ({
-            has_table: false, header: [], rows: [], align: [],
-          })),
-        ])
-        if (cancelled) return
-        setOutline(res)
-        setTable(tbl)
-        setCachedFor(md)
-        // 摘要是按旧文档内容生成的，不能沿用：本次刷新用的是
-        // with_summary=false，节点里的摘要会是空的，这里同步把标记复位，
-        // 让使用者按需重新生成（后端按内容哈希缓存，没改过的文档直接命中）。
-        setSummaryLoaded(false)
-      } catch {
-        // 刷新失败就收起面板，比停在一份与当前文档不符的旧节点树上更安全
-        if (!cancelled) { setOutline(null); setOpen(false) }
-      }
-    })()
-    return () => { cancelled = true }
+    // 编辑文档时 md 每敲一键就变一次：立刻解析等于每次按键都打一组请求
+    // （结构 + 表格），紧随其后的「自动带入摘要」还会调一次模型。
+    // 等使用者停手 500ms 再刷新一次即可。
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const { toolApi } = await import('@/services/api/tool')
+          const [res, tbl] = await Promise.all([
+            toolApi.getSpecOutline(toolId, md, false),
+            toolApi.getSpecTable(toolId, md).catch(() => ({
+              has_table: false, header: [], rows: [], align: [],
+            })),
+          ])
+          if (cancelled) return
+          setOutline(res)
+          setTable(tbl)
+          setCachedFor(md)
+          // 摘要是按旧文档内容生成的，不能沿用：本次刷新用的是
+          // with_summary=false，节点里的摘要会是空的，这里同步把标记复位，
+          // 让使用者按需重新生成（后端按内容哈希缓存，没改过的文档直接命中）。
+          setSummaryLoaded(false)
+        } catch {
+          // 刷新失败就收起面板，比停在一份与当前文档不符的旧节点树上更安全
+          if (!cancelled) { setOutline(null); setOpen(false) }
+        }
+      })()
+    }, 500)
+    return () => { cancelled = true; window.clearTimeout(timer) }
   }, [md, outline, cachedFor, toolId])
 
   // 默认只加载结构（约 1ms，秒开）。
@@ -800,6 +805,7 @@ function OutlineSection({
           <SpecOutlineView
             outline={outline}
             toolId={toolId}
+            md={md}
             /* 同上：应用精化结果后由 effect 就地刷新节点树，不再收起面板 */
             onApply={onApply}
           />
@@ -1053,9 +1059,11 @@ function Step2() {
 
       {/* 概览层：人话要点 + 节点级精化。
           放在技术文档上方，让使用者先建立整体印象，再决定是否深入细节。
-          只要有文档内容就显示——新建工具（尚未注册）同样需要看懂文档，
-          此时用占位 id，精化照常可用，只是不能落盘。 */}
-      {generatedMd.trim() && (
+          必须等文档生成完成后才挂载：生成中文档每个 token 都在变，一旦挂载
+          就会按 md 反复重解析并自动调 with_summary=true，等于每 token 打一次
+          模型。与上面的对话面板同时机可用（都以 isGenerating 为准）。
+          新建工具（尚未注册）同样可用，此时用占位 id，精化不能落盘。 */}
+      {!isGenerating && generatedMd.trim() && (
         <OutlineSection
           toolId={editingToolId || DRAFT_TOOL_ID}
           md={generatedMd}
@@ -1066,6 +1074,7 @@ function Step2() {
       {showEditor && (
         <textarea
           ref={mdRef}
+          data-testid="tool-editor-md"
           value={generatedMd}
           onChange={handleMdChange}
           onKeyDown={onTabIndent}
