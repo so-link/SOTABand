@@ -98,6 +98,14 @@ UI_ROUTES: dict[str, tuple[str, str]] = {
     "POST /api/task-jobs/{task_id}/cancel": ("ui-action", "test_08_files_tasks.py"),
     # 工具编辑器公共只读
     "GET /api/apis/list": ("ui-consume", "test_05_tool_agent_detail.py"),
+    # 工具规格：前置多轮澄清与生成后对话式纠偏
+    "GET /api/tool/clarify-config": ("api", "test_19_spec_clarify_chat.py"),
+    "POST /api/tool/clarify-spec": ("ui-action", "test_19_spec_clarify_chat.py"),
+    "POST /api/tool/{tool_id}/refine-spec-chat": ("ui-action", "test_19_spec_clarify_chat.py"),
+    # 节点精化：SSE 由详情页「这段有问题」驱动；结构/表格解析渲染要点概览
+    "POST /api/tool/{tool_id}/refine-spec-node-stream": ("ui-action", "test_18_spec_refine_sse.py"),
+    "POST /api/tool/{tool_id}/spec-outline": ("ui-consume", "test_18_spec_refine_sse.py"),
+    "POST /api/tool/{tool_id}/spec-table": ("ui-consume", "test_18_spec_refine_sse.py"),
 }
 
 
@@ -149,8 +157,8 @@ EXCLUDED_REASONS: dict[str, str] = {
     "POST /api/tool/{tool_id}/install-deps": "会执行 pip 安装，改变环境",
     "POST /api/tool/{tool_id}/modify-and-debug": "会调用 LLM 改写并启动自动调试",
     "POST /api/tool/{tool_id}/modify-code": "会调用 LLM 改写工具代码",
-    "POST /api/tool/{tool_id}/refine-spec-node": "会调用 LLM 精化规范节点",
-    "POST /api/tool/{tool_id}/refine-spec-node-stream": "会调用 LLM 精化规范节点（SSE）",
+    # 非流式节点精化：前端只调用 SSE 版本，本端点无调用点
+    "POST /api/tool/{tool_id}/refine-spec-node": "前端只调用 SSE 版本，非流式端点无调用点",
     "POST /api/tool/{tool_id}/sync-spec-from-code": "会调用 LLM 改写规范",
     "POST /api/tool/test": "沙箱代码执行需要额外输入/依赖，静态冒烟已覆盖注册链路",
     "POST /api/tool/upload-test-file": "仅为沙箱测试上传文件，独立端到端价值低",
@@ -225,7 +233,9 @@ def main() -> int:
             entry["reason"] = EXCLUDED_REASONS[key]
             entry["spec"] = ""
             continue
-        if key in matched and entry.get("mode") in (None, "", "uncovered", "api"):
+        if key in matched and entry.get("mode") in (None, "", "uncovered", "api", "excluded"):
+            # 已从 EXCLUDED_REASONS 移除的历史排除项（mode=excluded）必须能重新归类，
+            # 否则「功能已可测、理由已过期」的条目会永远停在 excluded。
             mode, spec = UI_ROUTES.get(key, ("api", "test_09_routes_api_read.py"))
             entry["mode"] = mode
             entry["spec"] = spec

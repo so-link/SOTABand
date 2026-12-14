@@ -69,6 +69,7 @@ class S:
     spec_refine_input = "spec-refine-input"
     spec_refine_submit = "spec-refine-submit"
     spec_refine_result = "spec-refine-result"
+    tool_editor_md = "tool-editor-md"
     repository_root = "tool-repository"
     repository_count = "tool-repository-count"
     dataset_repository_root = "dataset-repository"
