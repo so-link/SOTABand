@@ -9,6 +9,14 @@ import { NODE_TYPE_META } from '@/types/spec-outline'
 interface Props {
   outline: SpecOutline
   toolId: string
+  /**
+   * 节点树对应的当前文档全文。
+   *
+   * 精化接口不发整篇文档就无法定位节点：已注册工具后端能读磁盘副本，
+   * 新建工具（占位 toolId）根本没有落盘文件，只能靠这里带上。
+   * 必填而非可选，是为了漏传时编译期就报错，而不是运行时收到 400。
+   */
+  md: string
   onApply?: (updatedMd: string, newOutline: SpecOutline) => void
 }
 
@@ -106,7 +114,7 @@ function previewOf(node: SpecNode): string {
  * 使用者发现某段不对时，可点「这段有问题」直接针对该节点提意见，
  * 系统会只重写这一段 —— 而不是重新生成整篇文档。
  */
-export function SpecOutlineView({ outline, toolId, onApply }: Props) {
+export function SpecOutlineView({ outline, toolId, md, onApply }: Props) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [refiningId, setRefiningId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState('')
@@ -150,7 +158,7 @@ export function SpecOutlineView({ outline, toolId, onApply }: Props) {
       // 流式：思考阶段有计时器，生成阶段实时显示内容，
       // 避免长时间无反馈被误认为卡住
       const res = await toolApi.refineSpecNodeStream(
-        { toolId, nodeId: node.id, feedback: text, save: false },
+        { toolId, nodeId: node.id, feedback: text, specMd: md, save: false },
         (t) => setStreamText((s) => s + t),
       )
       setResult(res)

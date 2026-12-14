@@ -2,19 +2,19 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前基线：**2026-11-30，本地 main worktree（HEAD `8fff1c3`，含 V5 派生版本线 / V6 业务流程图）**。
+> 当前基线：**2026-12-14，HEAD `c8c3b03` + 本地未提交的规格精化改动（specMd 必填 / 概览防抖 / 生成中不挂载概览）**。
 
 ## 0. 当前基线
 
 | 项 | 结果 |
 |---|---|
-| 浏览器/API 用例 | **43 通过 / 0 失败 / 0 跳过** |
-| 路由覆盖 | **162 操作：113 / 113 应覆盖（100%）**；49 条显式排除（均有理由），未匹配请求 0 |
-| 工具静态冒烟 | **54 / 54 通过** |
+| 浏览器/API 用例 | **51 通过 / 0 失败 / 0 跳过** |
+| 路由覆盖 | **168 操作：120 / 120 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
+| 工具静态冒烟 | **58 / 58 通过** |
 | 工具执行回归（fast） | **4 通过 / 0 失败**（按需，不阻断） |
-| 生产锚点改动 | 25 处（测试锚点），全部为 `data-testid` |
-| 前端类型检查 | `tsc -b` 19 个既有错误；本轮改动文件 0 新增 |
-| 耗时 | 浏览器约 34 秒；含播种/启动/门禁约 1 分钟 |
+| 生产锚点改动 | 26 处（测试锚点），全部为 `data-testid` |
+| 前端类型检查 | `tsc -b` 17 个既有错误；本轮改动文件 0 新增 |
+| 耗时 | 浏览器约 42 秒；含播种/启动/门禁约 55 秒 |
 
 ## 1. 快速开始
 
@@ -48,7 +48,7 @@ python -m venv venv
 
 每次运行创建 `.runtime/e2e/<run-id>/`：
 
-- `SB-USER/`：临时 `SOTABAND_HOME`；先执行 `scripts/seed_system_resources.py`，把出厂资源播种到 `SB-USER/100/`（54 工具 / 3 Agent / 3 数据集）。
+- `SB-USER/`：临时 `SOTABAND_HOME`；先执行 `scripts/seed_system_resources.py`，把出厂资源播种到 `SB-USER/100/`（58 工具 / 3 Agent / 4 数据集）。
 - `SB-USER/<uid>/uploads/e2e-fixture/`：确定性数据集（PNG / CSV / Markdown + spec_md），由 `prepare_fixtures.py` 注册为 `e2e-dataset`。
 - `SB-USER/_platform/auth/users.json`：临时用户表。
 - `logs/`：fake LLM、后端、前端、pytest、播种日志。
@@ -89,7 +89,7 @@ run_e2e.py
 ├─ prepare_fixtures.py (root 建普通用户 + e2e-dataset)
 ├─ pytest tests/e2e -m "e2e and not e2e_live" --run-e2e
 ├─ route_inventory / classify_manifest / coverage_report
-├─ tool_regression (54 静态 + 按需执行)
+├─ tool_regression (58 静态 + 按需执行)
 └─ summary.md / junit.xml / coverage.* / tools.* / screenshots
 ```
 
@@ -140,7 +140,7 @@ expect_api_consumed(
 
 ### 4.3 路由台账
 
-- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（162 操作；含 V4 的 8 条版本路由，V5/V6 的 fork/flow 路由与新增的 2 条 fork-base）。
+- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（168 操作；含 V4 版本路由、V5/V6 的 fork/flow 路由、在线工具市场、工具规格澄清与对话式纠偏）。
 - 台账：`tests/e2e/coverage-manifest.json`；模式 `ui-consume` / `ui-action` / `api` / `excluded`。
 - 运行期记录：浏览器 `page.on("request")` + API 客户端 + 播种/夹具脚本。
 - 门禁：存在 `uncovered` 或未匹配 `/api/**` 请求即失败。
@@ -167,19 +167,20 @@ expect_api_consumed(
 | `15_dataset_lookup.py` | 平台 `get_dataset_info` 按 id 命中、未知 id 明确失败 |
 | `16_business_flow.py` | V6 业务流程图接口（步骤/输入输出/异常/调用）与代码流程图（AST 结构、无调用降级、404）；工具/Agent 详情页流程图页签打开、再次点击收起、与代码页签互斥 |
 | `17_fork_sync.py` | V5 fork 三方差异（base/upstream/local）、空/不存在文件校验、本地+上游同时改的冲突与 force 覆盖、Agent 派生线（fork-sync 400/skipped、公共层不落血缘）、强制覆盖二次确认、unknown 归因与重建基准、discard 还原、详情页「上游差异」面板 |
-| `18_spec_refine_sse.py` | 85f3978：编辑器 Step2 文档节点精化 SSE，必须收到 `done` 并渲染「改前/改后」，不得出现「流意外结束」 |
+| `18_spec_refine_sse.py` | 85f3978：编辑器 Step2 文档节点精化 SSE，必须收到 `done` 并渲染「改前/改后」，不得出现「流意外结束」；请求必须携带当前文档全文（`spec_md`） |
+| `19_spec_clarify_chat.py` | 生成前多轮澄清（`clarify-config` 契约、第 1 轮问题渲染、第 2 轮请求带回答案与轮次）；生成后对话式纠偏（`refine-spec-chat` done 后整篇写回、改动说明不入文档）；文档编辑后要点概览按防抖刷新 |
 | `test_chat_new_session_agent_start.py` | **live** 用例（真实 LLM/天气 Agent），默认排除 |
 
 ## 6. 工具回归
 
-- 静态冒烟：全部 54 个工具，`/api/tool/list` + `/api/tool/{id}` 检查字段、code、spec_md。
+- 静态冒烟：全部 58 个工具，`/api/tool/list` + `/api/tool/{id}` 检查字段、code、spec_md。
 - 执行回归：默认不跑；`--tools` / `--tool-profile fast` 触发，失败只进 `tools.md`，不改变主套件退出码。
 - 当前 fast：`calculate-circle-area`、`calc-square`、`test-greeting`、`helloword`（4/4 通过）。
 - 重工具（训练/下载/GPU/外网/模型权重）在清单中标 `excluded` 并写原因。
 
 ## 7. 生产代码锚点改动
 
-结构化清单：`tests/e2e/production-changes.json`（25 处）。
+结构化清单：`tests/e2e/production-changes.json`（26 处）。
 
 | 文件 | 锚点/改动 |
 |---|---|
@@ -201,6 +202,7 @@ expect_api_consumed(
 | `center-panel/VersionHistoryView.tsx` | `{prefix}-version-pin-{seq}`；加载/错误态由 `loading`/`error` props 驱动 |
 | `center-panel/ForkDiffPanel.tsx` | `{testId}-rebuild-base`（工具/Agent 共用差异面板） |
 | `center-panel/SpecOutlineView.tsx` | `spec-refine-input/submit/result` |
+| `center-panel/ToolEditorView.tsx` | Step2 文档编辑框 `tool-editor-md`（断言纠偏结果写回、文档编辑后概览刷新） |
 | `center-panel/RepositoryView.tsx` | `tool-repository`、count、search、card |
 | `center-panel/DatasetRepositoryView.tsx` | `dataset-repository` |
 | `center-panel/SettingsView.tsx` | `settings-view`（两种权限分支） |
@@ -230,7 +232,7 @@ expect_api_consumed(
 
 ## 9. 已知限制
 
-- `tsc -b` 仍有 19 个既有类型错误，`npm run build` 会失败；E2E 默认使用 Vite dev，不修这些错误（本轮新增锚点文件无新增错误）。
+- `tsc -b` 仍有 17 个既有类型错误，`npm run build` 会失败；E2E 默认使用 Vite dev，不修这些错误（本轮新增锚点文件无新增错误）。
 - `pytest -q -m unit` 在本机为 218 通过 / 1 失败：`test_symlink_escape_rejected` 需要 Windows 符号链接特权（`WinError 1314`），属于环境限制，与 E2E 改造无关。
 - `test_chat_new_session_agent_start.py` 依赖真实 LLM/外网，默认排除；需真实环境时单独运行：
   `.\venv\Scripts\python.exe -m pytest tests/e2e/test_chat_new_session_agent_start.py -q --run-e2e -m e2e_live`。
@@ -241,7 +243,7 @@ expect_api_consumed(
 - **V5 Agent 派生线（2026-11-30 已修复并回归）**：旧实现把 `forked_from` 写进公共层 registry，私有层没有条目，导致 `fork-sync` 被公共层闸门判 403、徽章也不显示「我的副本」。修复后 `AgentRegistry.update` 只写私有层（系统身份的私有根即系统根），并对旧副本提供 `_heal_legacy_fork` 收敛；`test_17_fork_sync.py` 断言 `forked=true`、公共条目无 `forked_from`、空 files=400、不存在文件=skipped，并有新增单测覆盖。
 - **`/api/{tool|agent}/{id}/flowchart` 目前仅 API 覆盖**：前端 `FlowchartPanel.tsx` 与 `toolApi.flowchart` / `agentApi.flowchart` 无调用点（详情页展示的是 `BusinessFlowPanel`），因此按 `api` 模式登记，不做 DOM 对账。
 - 文档节点精化用例依赖编辑器链路（详情 → 编辑 → Step2 → 文档要点概览）；若后续编辑器信息架构调整，需同步更新 `test_18_spec_refine_sse.py` 的导航步骤（断言核心不变：必须渲染「改后」）。
-- 49 条路由显式排除，主要类别：Agent 生成/运行时控制、工具 LLM 生成/自动调试/装依赖、迁移包导入、模型注册、数据目录扫描/归属改写、全局 LLM 配置写、cron 真实触发、工具沙箱执行。每条原因见 `coverage-manifest.json`。
+- 48 条路由显式排除，主要类别：Agent 生成/运行时控制、工具 LLM 生成/自动调试/装依赖、迁移包导入、模型注册、数据目录扫描/归属改写、全局 LLM 配置写、cron 真实触发、工具沙箱执行。每条原因见 `coverage-manifest.json`。
 - 未验证 UI 视觉回归、跨浏览器、移动端。
 
 ## 10. 报告与产物
@@ -271,3 +273,20 @@ expect_api_consumed(
 - 新增路由 `POST /api/{tool|agent}/{id}/fork-base` 已纳入台账（162 操作 / 113 应覆盖）。
 - 删除工具是「取消注册、不删盘」，同 id 复用会继承版本库；`test_13` 的 UI 用例改用独立工具 id，避免跨用例污染。
 - unknown 场景由测试临时删除 `SB-USER/<uid>/fork-base/tools/<id>` 模拟 V5 之前的旧副本，只影响临时 `SOTABAND_HOME`。
+
+## 12. 2026-12-14 全量回归（含本地未提交改动）
+
+| 项 | 验证方式 | 结果 |
+|---|---|---|
+| 工具规格前置澄清 `clarify-spec` / `clarify-config` | `test_19`：Step1 首轮问题渲染 → 选答案 → 第 2 轮请求体断言 `round=2`、`clarifications[0].answer` 与轮次 1 问题文本；`clarify-config` 断言 `timeout_seconds>=10`，并确认 Step1 挂载时 UI 真的发起该请求 | 通过 |
+| 生成后对话式纠偏 `refine-spec-chat` | `test_19`：请求体携带当前文档全文（不含指令 token）→ 断言「已修改：功能概述」→ 文档编辑框写回 `返回固定值 42。`，且 `改动说明` 注释不入文档 | 通过 |
+| 本地改动：节点精化必须带 `spec_md`（新建工具无落盘副本） | `test_18`：详情 → 编辑 → 要点概览 → 这段有问题 → SSE 必须收到 `done` 并渲染「改前/改后」 | 通过 |
+| 本地改动：文档编辑后要点概览 500ms 防抖刷新 | `test_19`：展开概览记录「N 个段落」→ 编辑文档追加新章节 → 断言段落在防抖后增加（面板不再被清空/收起） | 通过 |
+| 本地改动：生成中不挂载概览（避免逐 token 重解析/调模型） | 由 `test_18` 的编辑态挂载路径与 `test_19` 的概览刷新路径共同覆盖；生成期挂载未单独断言 | 覆盖（生成期挂载无直接断言） |
+
+补充：
+
+- 台账修正：`POST /api/tool/{tool_id}/refine-spec-node-stream` 一直被 `test_18` 端到端驱动，却因历史排除清单停留在 `excluded`；本轮移出排除并标为 `ui-action`。`classify_manifest.py` 现在允许 `excluded` 条目在移出清单后重新归类，避免「理由过期」永久静默。
+- `spec-outline` / `spec-table` 从默认 `api` 改为 `ui-consume`（由 `test_18` 的要点概览消费）。
+- 假 LLM 新增确定性规则：`E2E_CLARIFY_PROBE`（第 1 轮问题）、`后者覆盖前者`（仅第 2 轮用户内容包含该短语）、`E2E_SPEC_CHAT_PROBE`（整篇纠偏后的完整文档）。
+- 本机 `tsc -b` 为 17 个既有错误（基线由 19 降至 17），本轮改动文件 0 新增。

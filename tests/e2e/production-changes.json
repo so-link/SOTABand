@@ -151,6 +151,12 @@
       "change": "抽取工具/Agent 共用差异面板，新增 {testId}-rebuild-base",
       "intent": "断言上游差异归因、强制覆盖二次确认与重建对比基准",
       "impact": "新增 data-testid；unknown 展示当前差异并提供强制覆盖/重建基准，upstream_added 提供同步入口"
+    },
+    {
+      "file": "frontend/src/components/center-panel/ToolEditorView.tsx",
+      "change": "Step2 文档编辑框新增 data-testid=tool-editor-md",
+      "intent": "断言对话式纠偏结果写回当前文档、文档编辑后要点概览刷新",
+      "impact": "仅新增 DOM 属性；无状态/事件/请求/样式变化"
     }
   ],
   "test_infrastructure": [

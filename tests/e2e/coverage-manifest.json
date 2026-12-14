@@ -693,8 +693,8 @@
       ]
     },
     "GET /api/tool/clarify-config": {
-      "mode": "uncovered",
-      "spec": "",
+      "mode": "api",
+      "spec": "test_19_spec_clarify_chat.py",
       "reason": "",
       "method": "GET",
       "path": "/api/tool/clarify-config",
@@ -1336,8 +1336,8 @@
       ]
     },
     "POST /api/tool/clarify-spec": {
-      "mode": "uncovered",
-      "spec": "",
+      "mode": "ui-action",
+      "spec": "test_19_spec_clarify_chat.py",
       "reason": "",
       "method": "POST",
       "path": "/api/tool/clarify-spec",
@@ -1486,8 +1486,8 @@
       ]
     },
     "POST /api/tool/{tool_id}/refine-spec-chat": {
-      "mode": "uncovered",
-      "spec": "",
+      "mode": "ui-action",
+      "spec": "test_19_spec_clarify_chat.py",
       "reason": "",
       "method": "POST",
       "path": "/api/tool/{tool_id}/refine-spec-chat",
@@ -1498,7 +1498,7 @@
     "POST /api/tool/{tool_id}/refine-spec-node": {
       "mode": "excluded",
       "spec": "",
-      "reason": "会调用 LLM 精化规范节点",
+      "reason": "前端只调用 SSE 版本，非流式端点无调用点",
       "method": "POST",
       "path": "/api/tool/{tool_id}/refine-spec-node",
       "tags": [
@@ -1506,9 +1506,9 @@
       ]
     },
     "POST /api/tool/{tool_id}/refine-spec-node-stream": {
-      "mode": "excluded",
-      "spec": "",
-      "reason": "会调用 LLM 精化规范节点（SSE）",
+      "mode": "ui-action",
+      "spec": "test_18_spec_refine_sse.py",
+      "reason": "",
       "method": "POST",
       "path": "/api/tool/{tool_id}/refine-spec-node-stream",
       "tags": [
@@ -1546,8 +1546,8 @@
       ]
     },
     "POST /api/tool/{tool_id}/spec-outline": {
-      "mode": "api",
-      "spec": "test_09_routes_api_read.py",
+      "mode": "ui-consume",
+      "spec": "test_18_spec_refine_sse.py",
       "reason": "",
       "method": "POST",
       "path": "/api/tool/{tool_id}/spec-outline",
@@ -1556,8 +1556,8 @@
       ]
     },
     "POST /api/tool/{tool_id}/spec-table": {
-      "mode": "api",
-      "spec": "test_09_routes_api_read.py",
+      "mode": "ui-consume",
+      "spec": "test_18_spec_refine_sse.py",
       "reason": "",
       "method": "POST",
       "path": "/api/tool/{tool_id}/spec-table",
