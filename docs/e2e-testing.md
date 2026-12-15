@@ -2,14 +2,14 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前基线：**2026-12-14，HEAD `c8c3b03` + 本地未提交的规格精化改动（specMd 必填 / 概览防抖 / 生成中不挂载概览）**。
+> 当前基线：**2026-12-14，HEAD `ae5d06f`（工具规格澄清改 SSE 流式思考 + Step1 思考面板）**。
 
 ## 0. 当前基线
 
 | 项 | 结果 |
 |---|---|
-| 浏览器/API 用例 | **51 通过 / 0 失败 / 0 跳过** |
-| 路由覆盖 | **168 操作：120 / 120 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
+| 浏览器/API 用例 | **52 通过 / 0 失败 / 0 跳过** |
+| 路由覆盖 | **169 操作：121 / 121 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
 | 工具静态冒烟 | **58 / 58 通过** |
 | 工具执行回归（fast） | **4 通过 / 0 失败**（按需，不阻断） |
 | 生产锚点改动 | 26 处（测试锚点），全部为 `data-testid` |
@@ -140,7 +140,7 @@ expect_api_consumed(
 
 ### 4.3 路由台账
 
-- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（168 操作；含 V4 版本路由、V5/V6 的 fork/flow 路由、在线工具市场、工具规格澄清与对话式纠偏）。
+- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（169 操作；含 V4 版本路由、V5/V6 的 fork/flow 路由、在线工具市场、工具规格流式澄清与对话式纠偏）。
 - 台账：`tests/e2e/coverage-manifest.json`；模式 `ui-consume` / `ui-action` / `api` / `excluded`。
 - 运行期记录：浏览器 `page.on("request")` + API 客户端 + 播种/夹具脚本。
 - 门禁：存在 `uncovered` 或未匹配 `/api/**` 请求即失败。
@@ -245,6 +245,9 @@ expect_api_consumed(
 - 文档节点精化用例依赖编辑器链路（详情 → 编辑 → Step2 → 文档要点概览）；若后续编辑器信息架构调整，需同步更新 `test_18_spec_refine_sse.py` 的导航步骤（断言核心不变：必须渲染「改后」）。
 - 48 条路由显式排除，主要类别：Agent 生成/运行时控制、工具 LLM 生成/自动调试/装依赖、迁移包导入、模型注册、数据目录扫描/归属改写、全局 LLM 配置写、cron 真实触发、工具沙箱执行。每条原因见 `coverage-manifest.json`。
 - 未验证 UI 视觉回归、跨浏览器、移动端。
+- **IDE 沙箱的 safe-delete 拦截器会让删除类接口偶发 500**：在带 `sitecustomize` safe-delete shim 的环境里跑全量，`DELETE /api/{tool|agent}/{id}/fork` 走 `shutil.rmtree` 时可能被转到回收站并失败
+  （后端日志 `[safe-delete][SAFE_DELETE_FAIL_CLOSED] ... reason: trash-failed`），表现为 `test_17` 的 `finally` 断言 200 失败；单条重跑与再次全量均通过，属环境偶发，不是产品缺陷。
+  判别方式：后端日志命中该标记即归环境，不要放宽 `finally` 的 200 断言（它守的是「取消派生必须真的删掉私有副本」这个契约）。
 
 ## 10. 报告与产物
 
@@ -274,11 +277,11 @@ expect_api_consumed(
 - 删除工具是「取消注册、不删盘」，同 id 复用会继承版本库；`test_13` 的 UI 用例改用独立工具 id，避免跨用例污染。
 - unknown 场景由测试临时删除 `SB-USER/<uid>/fork-base/tools/<id>` 模拟 V5 之前的旧副本，只影响临时 `SOTABAND_HOME`。
 
-## 12. 2026-12-14 全量回归（含本地未提交改动）
+## 12. 2026-12-14 全量回归（规格精化 + 澄清流式思考）
 
 | 项 | 验证方式 | 结果 |
 |---|---|---|
-| 工具规格前置澄清 `clarify-spec` / `clarify-config` | `test_19`：Step1 首轮问题渲染 → 选答案 → 第 2 轮请求体断言 `round=2`、`clarifications[0].answer` 与轮次 1 问题文本；`clarify-config` 断言 `timeout_seconds>=10`，并确认 Step1 挂载时 UI 真的发起该请求 | 通过 |
+| 工具规格前置澄清 `clarify-spec-stream` / `clarify-config` | `test_19`：Step1 首轮问题渲染 + 思考面板（折叠显示字数、展开可见 reasoning）→ 选答案 → 第 2 轮请求体断言 `round=2`、`clarifications[0].answer` 与轮次 1 问题文本；`clarify-config` 断言 `timeout_seconds>=10`，并确认 Step1 挂载时 UI 真的发起该请求。非流式 `clarify-spec` 由同文件的 API 用例保住命中与载荷契约 | 通过 |
 | 生成后对话式纠偏 `refine-spec-chat` | `test_19`：请求体携带当前文档全文（不含指令 token）→ 断言「已修改：功能概述」→ 文档编辑框写回 `返回固定值 42。`，且 `改动说明` 注释不入文档 | 通过 |
 | 本地改动：节点精化必须带 `spec_md`（新建工具无落盘副本） | `test_18`：详情 → 编辑 → 要点概览 → 这段有问题 → SSE 必须收到 `done` 并渲染「改前/改后」 | 通过 |
 | 本地改动：文档编辑后要点概览 500ms 防抖刷新 | `test_19`：展开概览记录「N 个段落」→ 编辑文档追加新章节 → 断言段落在防抖后增加（面板不再被清空/收起） | 通过 |
@@ -290,3 +293,4 @@ expect_api_consumed(
 - `spec-outline` / `spec-table` 从默认 `api` 改为 `ui-consume`（由 `test_18` 的要点概览消费）。
 - 假 LLM 新增确定性规则：`E2E_CLARIFY_PROBE`（第 1 轮问题）、`后者覆盖前者`（仅第 2 轮用户内容包含该短语）、`E2E_SPEC_CHAT_PROBE`（整篇纠偏后的完整文档）。
 - 本机 `tsc -b` 为 17 个既有错误（基线由 19 降至 17），本轮改动文件 0 新增。
+- `ae5d06f` 独立复核：`route_inventory.py --check` exit 0（169 操作）；小范围 `--grep clarify` 5 条全绿；工具 fast 4/4；全量 52 通过 / 0 失败 / 121 覆盖。首轮全量出现过一次 `test_17` 的 DELETE fork 500，按后端日志归因为沙箱 safe-delete 偶发（见第 9 节），单条重跑与二次全量均绿。

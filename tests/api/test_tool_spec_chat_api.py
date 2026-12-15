@@ -653,6 +653,276 @@ def test_clarify_round2_fallback_skips_asked_dimension(client, monkeypatch):
     assert data["questions"][0]["dimension"] == "parameters"
 
 
+# ──────────────────── clarify-spec-stream（SSE） ────────────────────
+#
+# 澄清的主体逻辑两个端点共用（_clarify_spec_events）；这里只验证「流式传输」
+# 这一层：思考/正文增量是否真的下发、终态是否仍以 done 收尾、以及解析只看正文
+# 不看思考内容。
+
+_STREAM_DESC = "我需要一个工具：读取 CSV 文件，按列生成表格并输出到新的 CSV 文件"
+
+
+def _question_payload(question: str = "结果应该以什么形态输出？") -> str:
+    return json.dumps({
+        "coverage": {},
+        "questions": [{
+            "id": "q1", "dimension": "output", "question": question,
+            "why": "决定输出规范怎么写", "options": ["表格", "文本"],
+            "allow_custom": True,
+        }],
+    }, ensure_ascii=False)
+
+
+class ClarifyStreamLLM(S.FakeLLM):
+    """流式澄清假客户端：先吐 reasoning，再按块吐正文；第 2 次调用可换内容。"""
+
+    def __init__(self, content: str, reasoning: str = "",
+                 retry_content: str | None = None):
+        super().__init__(reply=content)
+        self.content = content
+        self.reasoning = reasoning
+        self.retry_content = retry_content
+        self.stream_calls = 0
+        self.stream_kwargs: list[dict] = []
+
+    async def chat_stream_events(self, messages, **kwargs):
+        self.stream_calls += 1
+        self.stream_kwargs.append(kwargs)
+        if self.reasoning:
+            yield ("reasoning", self.reasoning)
+        body = (
+            self.content if self.stream_calls == 1
+            else (self.retry_content or self.content)
+        )
+        for i in range(0, len(body), 40):
+            yield ("content", body[i:i + 40])
+            await asyncio.sleep(0)
+        yield ("done", "")
+
+
+def _clarify_stream_events(client, payload: dict) -> list[tuple[str, dict]]:
+    return S.read_sse(client, "POST", "/api/tool/clarify-spec-stream", json=payload)
+
+
+def test_clarify_stream_emits_reasoning_then_done(client, monkeypatch):
+    content = _question_payload()
+    llm = ClarifyStreamLLM(content, reasoning="先看描述里已经确认了什么")
+    S.patch_llm(monkeypatch, _tool_routes(), llm)
+
+    events = _clarify_stream_events(client, {"description": _STREAM_DESC})
+    flow = S.names(events)
+    assert flow[0] == "begin", events
+    assert "error" not in flow, events
+    assert flow[-1] == "done", events
+    reasoning = "".join(p["token"] for n, p in events if n == "reasoning")
+    assert reasoning == "先看描述里已经确认了什么", events
+    delta = "".join(p["token"] for n, p in events if n == "delta")
+    assert delta == content, delta
+    done = dict(events)["done"]
+    assert done["round"] == 1 and done["max_rounds"] == 3, done
+    assert done["enough"] is False and done["capped"] is False, done
+    assert len(done["questions"]) == 1, done
+    question = done["questions"][0]
+    assert question["id"] == "r1-q1", question
+    assert question["dimension"] == "output", question
+    assert question["options"] == ["表格", "文本"], question
+    assert question["allow_custom"] is True, question
+
+
+def test_clarify_stream_reasoning_does_not_leak_into_parse(client, monkeypatch):
+    real = _question_payload("正文里的真问题？")
+    fake = json.dumps({
+        "coverage": {},
+        "questions": [{"question": "思考里的假问题？"}],
+    }, ensure_ascii=False)
+    llm = ClarifyStreamLLM(real, reasoning=fake)
+    S.patch_llm(monkeypatch, _tool_routes(), llm)
+
+    events = _clarify_stream_events(client, {"description": _STREAM_DESC})
+    done = dict(events)["done"]
+    assert len(done["questions"]) == 1, done
+    assert done["questions"][0]["question"] == "正文里的真问题？", done
+    assert llm.stream_calls == 1, llm.stream_calls
+
+
+def test_clarify_stream_reports_failure_in_done(client, monkeypatch):
+    llm = ClarifyStreamLLM("我不是 JSON")
+    S.patch_llm(monkeypatch, _tool_routes(), llm)
+
+    events = _clarify_stream_events(client, {"description": _STREAM_DESC})
+    flow = S.names(events)
+    assert "error" not in flow, events
+    # 主调用解析失败后重试，阶段提示必须下发（否则又变回只有一个转圈）
+    assert "status" in flow, events
+    done = dict(events)["done"]
+    assert done["clarify_failed"] is True, done
+    assert done["questions"] == [] and done["degraded"] is True, done
+    assert llm.stream_calls == 2, llm.stream_calls
+
+
+def test_clarify_stream_strict_retry_emits_status(client, monkeypatch):
+    first = json.dumps({"coverage": {}, "questions": []}, ensure_ascii=False)
+    llm = ClarifyStreamLLM(first, retry_content=_question_payload("补齐后的维度问题？"))
+    S.patch_llm(monkeypatch, _tool_routes(), llm)
+
+    events = _clarify_stream_events(client, {"description": _STREAM_DESC})
+    statuses = [p["message"] for n, p in events if n == "status"]
+    assert any("补齐提问" in m for m in statuses), events
+    done = dict(events)["done"]
+    assert done["questions"][0]["question"] == "补齐后的维度问题？", done
+    assert llm.stream_calls == 2, llm.stream_calls
+
+
+def test_clarify_stream_timeout_ends_with_done(client, monkeypatch):
+    """块间静默也要被总时限截断：不能等上游下一块来了才检查 deadline。"""
+    cancelled = {"value": False}
+
+    class SlowStreamLLM(S.FakeLLM):
+        async def chat_stream_events(self, messages, **kwargs):
+            try:
+                yield ("reasoning", "慢思考")
+                await asyncio.sleep(5.0)
+                yield ("content", "{}")
+            finally:
+                cancelled["value"] = True
+
+    monkeypatch.setattr(_tool_routes(), "_tool_clarify_timeout", lambda: 0.2)
+    S.patch_llm(monkeypatch, _tool_routes(), SlowStreamLLM())
+
+    started = time.perf_counter()
+    events = _clarify_stream_events(client, {"description": _STREAM_DESC})
+    elapsed = time.perf_counter() - started
+    flow = S.names(events)
+    # 超时也必须以 done 收尾：半截流会让前端的「生成 MD 文档」永远等待
+    assert "error" not in flow, events
+    assert flow[-1] == "done", events
+    assert dict(events)["done"]["timed_out"] is True
+    # 旧实现只在拿到下一块后才检查 deadline，这里要等满 sleep（5s）才收尾
+    assert elapsed < 0.8, elapsed
+    assert cancelled["value"] is True, "超时必须取消底层流，不能遗弃生成器"
+
+
+def test_clarify_stream_timeout_bounds_wait_for_first_chunk(client, monkeypatch):
+    """排队 / 上游无响应：首块到达前的等待同样受总时限约束。"""
+    class SilentStartLLM(S.FakeLLM):
+        async def chat_stream_events(self, messages, **kwargs):
+            await asyncio.sleep(5.0)
+            yield ("content", "{}")
+
+    monkeypatch.setattr(_tool_routes(), "_tool_clarify_timeout", lambda: 0.2)
+    S.patch_llm(monkeypatch, _tool_routes(), SilentStartLLM())
+
+    started = time.perf_counter()
+    events = _clarify_stream_events(client, {"description": _STREAM_DESC})
+    elapsed = time.perf_counter() - started
+    flow = S.names(events)
+    assert "error" not in flow, events
+    assert flow[-1] == "done", events
+    done = dict(events)["done"]
+    assert done["timed_out"] is True and done["clarify_failed"] is True, done
+    assert elapsed < 0.8, elapsed
+
+
+def test_chat_stream_events_forwards_extra_body(monkeypatch):
+    """流式客户端要把 extra_body 透传下去（澄清的 JSON 重试靠它关思考）。"""
+    from types import SimpleNamespace
+
+    from core.llm.client import OpenAICompatibleClient
+
+    captured: dict = {}
+
+    class _EmptyStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    class _Completions:
+        @staticmethod
+        async def create(**kwargs):
+            captured.clear()
+            captured.update(kwargs)
+            return _EmptyStream()
+
+    class _Chat:
+        completions = _Completions()
+
+    class _FakeClient:
+        chat = _Chat()
+
+    client = OpenAICompatibleClient(
+        config=SimpleNamespace(
+            model="m", max_tokens=8, temperature=0.0, timeout=5,
+            base_url="http://127.0.0.1:1/v1", api_key="k",
+        ),
+        pool="gen",
+    )
+    monkeypatch.setattr(client, "_build_client", lambda: _FakeClient())
+    monkeypatch.setattr(client, "_pool_semaphore", lambda: asyncio.Semaphore(1))
+
+    async def run(extra):
+        async for _ in client.chat_stream_events(
+            [{"role": "user", "content": "x"}], extra_body=extra,
+        ):
+            pass
+
+    asyncio.run(run({"thinking": {"type": "disabled"}}))
+    assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
+    # 不传时不得出现该字段，保持既有调用方请求体不变
+    asyncio.run(run(None))
+    assert "extra_body" not in captured
+
+
+def test_chat_stream_events_releases_pool_on_cancel(monkeypatch):
+    """等待下一块被取消（澄清超时 / 客户端断开）时必须归还生成池信号量。"""
+    from types import SimpleNamespace
+
+    from core.llm.client import OpenAICompatibleClient
+
+    class _HangingStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(60)
+            raise StopAsyncIteration
+
+    class _Completions:
+        @staticmethod
+        async def create(**kwargs):
+            return _HangingStream()
+
+    class _Chat:
+        completions = _Completions()
+
+    class _FakeClient:
+        chat = _Chat()
+
+    sem = asyncio.Semaphore(1)
+    client = OpenAICompatibleClient(
+        config=SimpleNamespace(
+            model="m", max_tokens=8, temperature=0.0, timeout=5,
+            base_url="http://127.0.0.1:1/v1", api_key="k",
+        ),
+        pool="gen",
+    )
+    monkeypatch.setattr(client, "_build_client", lambda: _FakeClient())
+    monkeypatch.setattr(client, "_pool_semaphore", lambda: sem)
+
+    async def run():
+        agen = client.chat_stream_events([{"role": "user", "content": "x"}])
+        task = asyncio.ensure_future(agen.__anext__())
+        await asyncio.sleep(0.05)
+        assert sem.locked(), "等待分块期间应持有生成池信号量"
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        # 取消后必须归还，否则后续生成请求会被全部堵住
+        await asyncio.wait_for(sem.acquire(), timeout=0.2)
+
+    asyncio.run(run())
+
+
 # ────────────────────────── refine-spec-chat ──────────────────────────
 
 class RecordingLLM(S.FakeLLM):

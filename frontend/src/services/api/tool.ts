@@ -121,6 +121,49 @@ function extractIdName(md: string) {
   return { toolId: idMatch?.[1]?.trim() || 'custom-tool', toolName: nameMatch?.[1]?.trim() || 'Custom Tool' }
 }
 
+/** 后端澄清载荷（原始 snake_case）。/clarify-spec 的响应与 /clarify-spec-stream
+ *  的 done 事件载荷完全一致，因此两边共用同一份映射。 */
+interface ClarifyRawResult {
+  questions?: Array<{
+    id?: string
+    question?: string
+    why?: string
+    options?: string[]
+    allow_custom?: boolean
+    dimension?: string
+  }>
+  coverage?: Record<string, unknown>
+  enough?: boolean
+  degraded?: boolean
+  round?: number
+  max_rounds?: number
+  capped?: boolean
+  timed_out?: boolean
+  clarify_failed?: boolean
+}
+
+/** 把后端载荷映射成前端类型：后端返回 allow_custom，在 API 边界统一转成 allowCustom。 */
+function _mapClarifyResult(raw: ClarifyRawResult, round: number): ClarifyResult {
+  return {
+    questions: (raw.questions || []).map((q, i) => ({
+      id: q.id || `q${i + 1}`,
+      question: q.question || '',
+      why: q.why,
+      options: q.options || [],
+      allowCustom: q.allow_custom !== false,
+      dimension: q.dimension,
+    })),
+    coverage: raw.coverage || {},
+    enough: raw.enough ?? !(raw.questions?.length),
+    degraded: raw.degraded,
+    round: raw.round ?? round,
+    max_rounds: raw.max_rounds ?? 3,
+    capped: raw.capped,
+    timed_out: raw.timed_out,
+    clarify_failed: raw.clarify_failed,
+  }
+}
+
 export const toolApi = {
   async generateSpec(
     description: string,
@@ -141,8 +184,11 @@ export const toolApi = {
   },
 
   /**
-   * 生成 MD 前的需求澄清判断。
+   * 生成 MD 前的需求澄清判断（非流式）。
    * 返回空 questions 表示描述已足够具体，可直接生成；失败时由调用方降级。
+   *
+   * 前端主路径已改用 clarifySpecStream；保留本方法对应后端保留的非 SSE 端点，
+   * 作为不依赖流式解析的回退路径。
    */
   async clarifySpec(
     description: string,
@@ -165,43 +211,49 @@ export const toolApi = {
       const err = await res.json().catch(() => ({ detail: res.statusText }))
       throw new Error(err.detail)
     }
-    const raw = await res.json() as {
-      questions?: Array<{
-        id?: string
-        question?: string
-        why?: string
-        options?: string[]
-        allow_custom?: boolean
-        dimension?: string
-      }>
-      coverage?: Record<string, unknown>
-      enough?: boolean
-      degraded?: boolean
+    return _mapClarifyResult(await res.json() as ClarifyRawResult, round)
+  },
+
+  /**
+   * 流式版需求澄清（SSE）：下发模型思考与正文增量，收尾 done 载荷与 clarifySpec 一致。
+   * 事件：begin{round} / reasoning{token} / delta{token} / status{message} /
+   * done{...} / error{detail}。
+   *
+   * requireDone：澄清是生成前的闸门，半截流不能当结果用，收不到 done 即视为失败。
+   */
+  async clarifySpecStream(
+    input: {
+      description: string
+      referenceCode?: string
+      clarifications?: Array<{ question: string; answer: string; dimension?: string }>
       round?: number
-      max_rounds?: number
-      capped?: boolean
-      timed_out?: boolean
-      clarify_failed?: boolean
+    },
+    onReasoning?: (token: string) => void,
+    onDelta?: (token: string) => void,
+    onStatus?: (message: string) => void,
+    signal?: AbortSignal,
+  ): Promise<ClarifyResult> {
+    const {
+      description, referenceCode = '', clarifications = [], round = 1,
+    } = input
+    const res = await fetch(`${BASE_URL}/api/tool/clarify-spec-stream`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        description,
+        reference_code: referenceCode,
+        clarifications,
+        round,
+      }),
+      signal,
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      throw new Error(err.detail)
     }
-    // 后端返回 allow_custom；在 API 边界统一转成前端使用的 allowCustom。
-    return {
-      questions: (raw.questions || []).map((q, i) => ({
-        id: q.id || `q${i + 1}`,
-        question: q.question || '',
-        why: q.why,
-        options: q.options || [],
-        allowCustom: q.allow_custom !== false,
-        dimension: q.dimension,
-      })),
-      coverage: raw.coverage || {},
-      enough: raw.enough ?? !(raw.questions?.length),
-      degraded: raw.degraded,
-      round: raw.round ?? round,
-      max_rounds: raw.max_rounds ?? 3,
-      capped: raw.capped,
-      timed_out: raw.timed_out,
-      clarify_failed: raw.clarify_failed,
-    }
+    const data = await _consumeSse(res, onDelta, onReasoning, 'questions', onStatus, {
+      tokenEvent: 'delta', tokenField: 'token', errorField: 'detail', requireDone: true,
+    })
+    return _mapClarifyResult(data as ClarifyRawResult, round)
   },
 
   /** 读取后端澄清调用的服务端超时（秒） */

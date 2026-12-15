@@ -175,6 +175,12 @@ interface ToolEditorState {
   clarifyError: string | null
   /** 非错误的提示（如「旧确认记录已失效」） */
   clarifyNotice: string
+  /** 澄清阶段的模型思考流（reasoning 事件累加，Step1 思考面板用） */
+  clarifyReasoning: string
+  /** 澄清流式阶段提示（如「返回内容不是合法 JSON，正在重试…」），来自 status 事件 */
+  clarifyStatus: string
+  /** 澄清正文已接收字符数：模型不返回思考时的进度兜底 */
+  clarifyChars: number
   // ── 生成后的对话式纠偏 ──
   specChatMessages: Array<{ role: 'user' | 'assistant'; content: string }>
   isRefiningSpec: boolean
@@ -263,6 +269,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   clarifyRounds: [], clarifyMaxRounds: 3, clarifyTimeoutMs: 210_000,
   clarifyFailed: false,
   clarifyBase: '', clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
+  clarifyReasoning: '', clarifyStatus: '', clarifyChars: 0,
   specChatMessages: [], isRefiningSpec: false, refineProgress: '', refineAbort: null, specUndo: [],
 
   // 四个可编辑字段共用同一条脏标记刷新逻辑。
@@ -463,6 +470,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     baselineDescription: '', baselineReference: '',
   saveState: 'idle', saveError: null,
   clarifyRounds: [], clarifyMaxRounds: 3, clarifyBase: splitClarifyBlock(text).base, clarifyFailed: false, clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
+  clarifyReasoning: '', clarifyStatus: '', clarifyChars: 0,
   specChatMessages: [], isRefiningSpec: false, refineProgress: '', refineAbort: null, specUndo: [],
   }),
 
@@ -498,6 +506,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
       clarifyBase: splitClarifyBlock(description || toolName).base,
       clarifyFailed: false,
       clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
+      clarifyReasoning: '', clarifyStatus: '', clarifyChars: 0,
       specChatMessages: [], isRefiningSpec: false, refineProgress: '', refineAbort: null, specUndo: [],
     })
   },
@@ -512,6 +521,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   baselineDescription: '', baselineReference: '',
   saveState: 'idle', saveError: null,
   clarifyRounds: [], clarifyMaxRounds: 3, clarifyBase: '', clarifyFailed: false, clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
+  clarifyReasoning: '', clarifyStatus: '', clarifyChars: 0,
   specChatMessages: [], isRefiningSpec: false, refineProgress: '', refineAbort: null, specUndo: [],
   }),
 
@@ -570,11 +580,23 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     set({
       isClarifying: true, clarifyError: null, clarifyFailed: false,
       error: null,
+      // 新一轮澄清：上一轮的思考/阶段文本不再适用
+      clarifyReasoning: '', clarifyStatus: '', clarifyChars: 0,
       generationAbort: abort,
     })
     try {
-      const result = await toolApi.clarifySpec(
-        description, referenceCode, history, round, abort.signal)
+      // 流式澄清：思考与正文增量实时显示，done 载荷与 JSON 端点完全一致
+      const result = await toolApi.clarifySpecStream(
+        { description, referenceCode, clarifications: history, round },
+        (token) => set((s) => ({ clarifyReasoning: s.clarifyReasoning + token })),
+        (token) => set((s) => ({
+          clarifyChars: s.clarifyChars + token.length,
+          // 正文开始输出即代表阶段切换完成（重试提示不再适用）
+          clarifyStatus: '',
+        })),
+        (message) => set({ clarifyStatus: message }),
+        abort.signal,
+      )
       const questions = result.questions || []
       const timeoutMessage = '澄清请求超时，请重试或直接生成文档。'
       const failed = Boolean(result.clarify_failed || result.timed_out)
@@ -744,6 +766,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
       isGenerating: true, isClarifying: false, genStatus: '', error: null,
       // 澄清阶段的提示只属于 Step1；进入生成后必须清掉，不能漏到 Step2
       clarifyError: null, clarifyNotice: '', clarifyFailed: false,
+      clarifyReasoning: '', clarifyStatus: '', clarifyChars: 0,
       generatedMd: '', reasoningStream: '', step: 2, generationAbort: abort,
       // 新文档：上一份文档的对话记录与撤销栈不再适用
       specChatMessages: [], specUndo: [], isRefiningSpec: false,

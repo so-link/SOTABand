@@ -726,8 +726,12 @@ async def _watch_disconnect(request: Request) -> None:
         await _asyncio.sleep(0.5)
 
 
-async def _run_llm_cancellable(request: Request, coro, timeout: float) -> str:
-    """执行一次 LLM 调用；客户端断开或超时时取消底层请求。"""
+async def _run_llm_cancellable(request: Request, coro, timeout: float):
+    """等待一次可能挂起的 LLM 操作；客户端断开或超时时取消底层 await。
+
+    也用于流式响应里「等下一块」：把排队（信号量在首次 anext 内）、TTFT 与
+    块间静默都纳入总时限，并让断开在等待期间也能被感知。
+    """
     task = _asyncio.create_task(coro)
     watcher = _asyncio.create_task(_watch_disconnect(request))
     try:
@@ -753,25 +757,41 @@ async def _run_llm_cancellable(request: Request, coro, timeout: float) -> str:
         await _asyncio.gather(watcher, return_exceptions=True)
 
 
-@router.post("/clarify-spec")
-async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
-    """生成 MD 前判断需求是否完整；缺失关键信息时返回结构化问题。
+# ── 需求澄清：核心流程（两个端点共用同一份实现）──────────────────
+
+def _require_clarify_description(req: ClarifyToolSpecRequest) -> None:
+    """空描述 400。必须在建流之前判定，否则 SSE 头已经发出就无法改状态码。"""
+    if not (req.description or "").strip():
+        raise HTTPException(400, "描述不能为空")
+
+
+def _clarify_done(payload: dict) -> dict:
+    """统一收尾事件：/clarify-spec 只取它的 data，/clarify-spec-stream 原样下发。"""
+    return {"event": "done", "data": payload}
+
+
+async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: bool):
+    """澄清判定的事件流（唯一实现）：begin → reasoning/delta/status → done|error。
 
     支持多轮：请求带 `round` 与本轮之前已确认的 `clarifications`。
     「是否跳过澄清」由覆盖度 + 原文证据决定，max_tokens 只是输出上限。
-    任何失败都不能阻塞后续生成：短描述（仅第 1 轮）给兜底问题，其余直接放行。
+    任何失败都不能阻塞后续生成：超时/解析失败一律以 done 收尾（timed_out /
+    clarify_failed），由前端提供「重试澄清 / 直接生成文档」。
+
+    stream 只决定「一次模型调用怎么传输、要不要下发进度」：
+    - False：非流式 llm.chat + _run_llm_cancellable（保留旧契约的
+      timeout / max_tokens / extra_body 参数与超时取消语义）；
+    - True ：chat_stream_events 逐块下发思考与正文增量。
+    澄清决策（覆盖度归一、跨轮去重、重试顺序、确定性兜底）只有这一份。
     """
     description = (req.description or "").strip()
     reference_code = (req.reference_code or "").strip()
-    if not description:
-        raise HTTPException(400, "描述不能为空")
-
     round_no = max(1, int(req.round or 1))
     clarifications = list(req.clarifications or [])
 
     # 超出轮次上限：不再调用模型，直接放行生成。
     if round_no > CLARIFY_MAX_ROUNDS:
-        return {
+        yield _clarify_done({
             "questions": [],
             "coverage": {},
             "enough": True,
@@ -779,7 +799,8 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
             "round": round_no,
             "max_rounds": CLARIFY_MAX_ROUNDS,
             "capped": True,
-        }
+        })
+        return
 
     asked_keys = {
         _question_key(getattr(qa, "question", ""))
@@ -823,26 +844,80 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
 
     degraded = False
     raw = ""
-    left = _remaining()
-    if left <= 0:
-        print("[clarify-spec] 澄清超时")
-        return _timeout_payload()
+    buf: list[str] = []
+
+    async def _call(messages, *, temperature, max_tokens, extra_body=None):
+        """一次模型调用：正文写入 buf，进度事件就地 yield。
+
+        非流式分支刻意保留 llm.chat + _run_llm_cancellable（超时/断开取消语义与
+        旧契约一致）；流式分支对每次「等下一块」都套 _run_llm_cancellable：排队
+        （信号量在首次 anext 内）、首块 TTFT、块间静默都受剩余总时限约束，等待
+        期间也能感知客户端断开。只在拿到块后查 deadline 时，上游静默/排队期间
+        超时与断开都察觉不到（流式澄清时限失效的根因）。aclosing 保证提前结束时
+        关闭底层流、释放 LLM 池信号量。
+        """
+        buf.clear()
+        if not stream:
+            left = _remaining()
+            if left <= 0:
+                raise _LLMTimeout()
+            extra = {} if extra_body is None else {"extra_body": extra_body}
+            buf.append(await _run_llm_cancellable(
+                request,
+                llm.chat(
+                    messages=messages, temperature=temperature,
+                    max_tokens=max_tokens, timeout=left, **extra,
+                ),
+                left,
+            ))
+            return
+        async with aclosing(llm.chat_stream_events(
+            messages=messages, temperature=temperature,
+            max_tokens=max_tokens, extra_body=extra_body,
+        )) as agen:
+            async def _next_item():
+                try:
+                    return await agen.__anext__()
+                except StopAsyncIteration:
+                    return None
+
+            while True:
+                left = _remaining()
+                if left <= 0:
+                    raise _LLMTimeout()
+                item = await _run_llm_cancellable(request, _next_item(), left)
+                if item is None:
+                    break
+                kind, token = item
+                if kind == "reasoning":
+                    yield {"event": "reasoning", "data": {"token": token}}
+                elif kind == "content":
+                    buf.append(token)
+                    yield {"event": "delta", "data": {"token": token}}
+
+    def _status(message: str) -> dict:
+        return {"event": "status", "data": {"message": message}}
+
+    if stream:
+        # 先发一帧：SSE 响应头立刻落地，TTFT 期间浏览器/代理不会以为挂起
+        yield {"event": "begin", "data": {"round": round_no}}
+
     try:
-        raw = await _run_llm_cancellable(
-            request,
-            llm.chat(
-                messages=base_messages, temperature=0.2,
-                max_tokens=CLARIFY_MAX_TOKENS, timeout=left,
-            ),
-            left,
-        )
+        async for ev in _call(
+            base_messages, temperature=0.2, max_tokens=CLARIFY_MAX_TOKENS,
+        ):
+            yield ev
+        raw = "".join(buf)
         payload = _extract_json_object(raw)
     except _ClientDisconnected:
         print("[clarify-spec] 客户端断开，已取消 LLM 调用")
-        return _timeout_payload()
+        if not stream:
+            yield _clarify_done(_timeout_payload())
+        return
     except (_LLMTimeout, _asyncio.TimeoutError):
         print("[clarify-spec] 澄清超时")
-        return _timeout_payload()
+        yield _clarify_done(_timeout_payload())
+        return
     except Exception as exc:
         print(f"[clarify-spec] LLM 调用失败: {type(exc).__name__}: {exc}")
         payload = None
@@ -853,25 +928,21 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
         if _is_truncation_warning(raw):
             print("[clarify-spec] 模型输出被 max_tokens 截断（正文为空）")
         print(f"[clarify-spec] JSON 解析失败（len={len(raw)}）: {raw[:800]!r}")
+        if stream:
+            yield _status("返回内容不是合法 JSON，正在重试（关闭思考）…")
         retry_messages = [
             {"role": "system",
              "content": CLARIFY_PROMPT + _CLARIFY_JSON_RETRY_SUFFIX},
             {"role": "user", "content": user_content},
         ]
-        left = _remaining()
-        if left <= 0:
-            print("[clarify-spec] 澄清超时")
-            return _timeout_payload()
         try:
-            raw2 = await _run_llm_cancellable(
-                request,
-                llm.chat(
-                    messages=retry_messages, temperature=0.0,
-                    max_tokens=CLARIFY_RETRY_MAX_TOKENS, timeout=left,
-                    extra_body=_clarify_fast_extra_body(),
-                ),
-                left,
-            )
+            async for ev in _call(
+                retry_messages, temperature=0.0,
+                max_tokens=CLARIFY_RETRY_MAX_TOKENS,
+                extra_body=_clarify_fast_extra_body(),
+            ):
+                yield ev
+            raw2 = "".join(buf)
             payload = _extract_json_object(raw2)
             if payload is None:
                 if _is_truncation_warning(raw2):
@@ -882,10 +953,13 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
                 )
         except _ClientDisconnected:
             print("[clarify-spec] 客户端断开，已取消 LLM 调用")
-            return _timeout_payload()
+            if not stream:
+                yield _clarify_done(_timeout_payload())
+            return
         except (_LLMTimeout, _asyncio.TimeoutError):
             print("[clarify-spec] 澄清超时")
-            return _timeout_payload()
+            yield _clarify_done(_timeout_payload())
+            return
         except Exception as exc:
             print(f"[clarify-spec] JSON 重试异常: {type(exc).__name__}: {exc}")
             payload = None
@@ -894,7 +968,7 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
         degraded = True
         # 主调用 + JSON 重试都没有可用 JSON：不再生成通用兜底问题，
         # 明确告诉前端“澄清失败”，由用户选择重试或直接生成。
-        return {
+        yield _clarify_done({
             "questions": [],
             "coverage": {},
             "enough": False,
@@ -903,7 +977,8 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
             "round": round_no,
             "max_rounds": CLARIFY_MAX_ROUNDS,
             "capped": False,
-        }
+        })
+        return
 
     coverage = _normalize_clarify_coverage(
         payload.get("coverage"), description, reference_code, clarifications)
@@ -915,6 +990,8 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
 
     # 有未覆盖的硬性维度、或第 1 轮短到像一句话，但模型没提问 → 强制重试一次。
     if (uncovered or terse) and not questions:
+        if stream:
+            yield _status("有缺失维度没问到，正在补齐提问…")
         strict_messages = [
             {"role": "system", "content": CLARIFY_PROMPT + (
                 "\n\n【强制要求】上一轮你遗漏了必须确认的信息。"
@@ -926,19 +1003,13 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
                 + "、".join(uncovered or _CLARIFY_HARD_DIMS)
             )},
         ]
-        left = _remaining()
-        if left <= 0:
-            print("[clarify-spec] 澄清超时")
-            return _timeout_payload()
         try:
-            raw2 = await _run_llm_cancellable(
-                request,
-                llm.chat(
-                    messages=strict_messages, temperature=0.2,
-                    max_tokens=CLARIFY_MAX_TOKENS, timeout=left,
-                ),
-                left,
-            )
+            async for ev in _call(
+                strict_messages, temperature=0.2,
+                max_tokens=CLARIFY_MAX_TOKENS,
+            ):
+                yield ev
+            raw2 = "".join(buf)
             payload2 = _extract_json_object(raw2)
             if payload2 is None:
                 degraded = True
@@ -948,10 +1019,13 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
                 )
         except _ClientDisconnected:
             print("[clarify-spec] 客户端断开，已取消 LLM 调用")
-            return _timeout_payload()
+            if not stream:
+                yield _clarify_done(_timeout_payload())
+            return
         except (_LLMTimeout, _asyncio.TimeoutError):
             print("[clarify-spec] 澄清超时")
-            return _timeout_payload()
+            yield _clarify_done(_timeout_payload())
+            return
         except Exception as exc:
             print(f"[clarify-spec] 严格重试失败: {type(exc).__name__}: {exc}")
             payload2 = None
@@ -972,7 +1046,7 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
             asked_keys,
         )
 
-    return {
+    yield _clarify_done({
         "questions": questions,
         "coverage": coverage,
         "enough": not questions,
@@ -980,7 +1054,44 @@ async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
         "round": round_no,
         "max_rounds": CLARIFY_MAX_ROUNDS,
         "capped": False,
-    }
+    })
+
+
+@router.post("/clarify-spec")
+async def clarify_spec(request: Request, req: ClarifyToolSpecRequest):
+    """生成 MD 前判断需求是否完整；缺失关键信息时返回结构化问题。
+
+    非流式契约：内部排空同一份事件流，只返回最后 done 的载荷。前端主路径已改用
+    /clarify-spec-stream；此端点保留给脚本/回归与非 SSE 客户端兜底。
+    """
+    _require_clarify_description(req)
+    payload: dict = {}
+    async for ev in _clarify_spec_events(request, req, stream=False):
+        if ev.get("event") == "done":
+            payload = ev.get("data") or {}
+    return payload
+
+
+async def _clarify_sse(events):
+    """把事件流的 dict 转成 sse-starlette 认的 {event, data(JSON 字符串)}。"""
+    async for ev in events:
+        yield {
+            "event": ev.get("event", "message"),
+            "data": _json.dumps(ev.get("data") or {}, ensure_ascii=False),
+        }
+
+
+@router.post("/clarify-spec-stream")
+async def clarify_spec_stream(request: Request, req: ClarifyToolSpecRequest):
+    """同 /clarify-spec，但以 SSE 下发模型思考过程与正文增量。
+
+    事件：begin{round} / reasoning{token} / delta{token} / status{message} /
+    done{与 /clarify-spec 完全一致的载荷} / error{detail}。
+    """
+    _require_clarify_description(req)
+    return EventSourceResponse(
+        _clarify_sse(_clarify_spec_events(request, req, stream=True))
+    )
 
 
 @router.get("/clarify-config")

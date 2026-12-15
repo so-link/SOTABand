@@ -100,7 +100,10 @@ UI_ROUTES: dict[str, tuple[str, str]] = {
     "GET /api/apis/list": ("ui-consume", "test_05_tool_agent_detail.py"),
     # 工具规格：前置多轮澄清与生成后对话式纠偏
     "GET /api/tool/clarify-config": ("api", "test_19_spec_clarify_chat.py"),
-    "POST /api/tool/clarify-spec": ("ui-action", "test_19_spec_clarify_chat.py"),
+    # 流式澄清由 Step1「生成 MD 文档」驱动；非流式端点前端已不走，
+    # 由同文件的 API 用例覆盖（保留它作为脚本/回归与非 SSE 客户端兜底）
+    "POST /api/tool/clarify-spec": ("api", "test_19_spec_clarify_chat.py"),
+    "POST /api/tool/clarify-spec-stream": ("ui-action", "test_19_spec_clarify_chat.py"),
     "POST /api/tool/{tool_id}/refine-spec-chat": ("ui-action", "test_19_spec_clarify_chat.py"),
     # 节点精化：SSE 由详情页「这段有问题」驱动；结构/表格解析渲染要点概览
     "POST /api/tool/{tool_id}/refine-spec-node-stream": ("ui-action", "test_18_spec_refine_sse.py"),

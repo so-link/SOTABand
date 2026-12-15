@@ -87,7 +87,12 @@ def _message_text(messages: list) -> str:
     return "\n".join(chunks)
 
 
-def _select_response(messages: list) -> tuple[str, str | None]:
+def _select_response(messages: list) -> tuple[str, str | None, str]:
+    """按规则返回 (正文, 命中的 match, 思考过程)。
+
+    规则可带 ``reasoning``：流式响应会先下发 ``reasoning_content`` 再下发正文，
+    用于验证前端的「模型思考流」面板（与真实推理网关的字段一致）。
+    """
     text = _message_text(messages)
     for rule in _RULES:
         match = str(rule.get("match") or "")
@@ -96,9 +101,10 @@ def _select_response(messages: list) -> tuple[str, str | None]:
         if match and match in text:
             response = str(rule.get("response") or "").replace("{{nonce}}", _NONCE)
             repeat = int(rule.get("repeat") or 1)
-            return response * max(1, repeat), match
+            reasoning = str(rule.get("reasoning") or "").replace("{{nonce}}", _NONCE)
+            return response * max(1, repeat), match, reasoning
     response = _DEFAULT_RESPONSE.replace("{{nonce}}", _NONCE)
-    return response, None
+    return response, None, ""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -159,7 +165,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         messages = payload.get("messages") or []
-        response_text, matched = _select_response(messages)
+        response_text, matched, reasoning_text = _select_response(messages)
         stream = bool(payload.get("stream"))
         model = str(payload.get("model") or _MODEL)
 
@@ -172,6 +178,7 @@ class Handler(BaseHTTPRequestHandler):
                 "matched": matched,
                 "prompt_tail": _message_text(messages)[-800:],
                 "response": response_text,
+                "reasoning": reasoning_text,
                 "authorization": _redact(self.headers.get("Authorization")),
                 "cookie": _redact(self.headers.get("Cookie")),
             }
@@ -222,6 +229,22 @@ class Handler(BaseHTTPRequestHandler):
 
         # 分块模拟流式；分块大小固定，保证同一响应在重复运行中表现一致
         step = 6
+        # 先下发思考过程：前端思考面板（reasoning 事件）靠它做流式渲染
+        for offset in range(0, len(reasoning_text), step):
+            emit(
+                {
+                    **base,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"reasoning_content": reasoning_text[offset: offset + step]},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+            time.sleep(0.005)
+
         for offset in range(0, len(response_text), step):
             emit(
                 {
