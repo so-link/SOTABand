@@ -556,7 +556,8 @@ await self._call_tool_{tool_id}(**params)
 | `/api/tool/search/find` | GET | 搜索工具（`?q=&tags=`） |
 | `/api/tool/{id}/modify-code` `/modify-and-debug` | POST | 对已注册工具改代码 / 改+调 |
 | `/api/tool/{id}/spec-table` `/spec-outline` `/refine-spec-node` | POST | MD 规格的结构化编辑 |
-| `/api/tool/clarify-spec` | POST | 生成前判断需求完整度；缺关键信息时返回结构化问题（最多 3 轮逐轮追问，支持回改前轮答案；覆盖度必须附原文证据，模糊短描述强制兜底提问）。仅此端点受 `TOOL_CLARIFY_TIMEOUT`（默认 180s）限制；主调用 + JSON 重试都失败时返回 `clarify_failed: true`，前端提供「重试澄清 / 直接生成文档」 |
+| `/api/tool/clarify-spec` | POST | 生成前判断需求完整度；缺关键信息时返回结构化问题（最多 3 轮逐轮追问，支持回改前轮答案；覆盖度必须附原文证据，模糊短描述强制兜底提问）。仅此端点受 `TOOL_CLARIFY_TIMEOUT`（默认 180s）限制；主调用 + JSON 重试都失败时返回 `clarify_failed: true`，前端提供「重试澄清 / 直接生成文档」。**非流式兼容端点**：与 `clarify-spec-stream` 共用同一份澄清核心（决策/重试/兜底只有一份实现），前端主路径已改用流式，本端点保留给脚本/回归与非 SSE 客户端 |
+| `/api/tool/clarify-spec-stream` | POST (SSE) | 同上，但实时下发模型思考与正文增量：`begin{round}` / `reasoning{token}` / `delta{token}` / `status{message}` / `done{与 clarify-spec 完全一致的载荷}` / `error{detail}`。超时与解析失败也以 `done` 收尾（`timed_out` / `clarify_failed`），前端不会挂在半截流上 |
 | `/api/tool/clarify-config` | GET | 返回澄清调用的服务端超时（前端按「配置 + 30s」设置兜底） |
 | `/api/tool/{id}/refine-spec-chat` | POST (SSE) | 按对话修改整篇 MD：结构校验、frontmatter 保护、改动段落统计 |
 | `/api/tool/{id}/save-code` `/save-spec` `/sync-spec-from-code` | POST | 保存代码/规格、从代码反向同步规格 |

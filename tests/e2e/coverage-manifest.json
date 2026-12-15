@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T03:19:10+00:00",
+  "generated_at": "2026-12-14T04:08:31+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -1336,11 +1336,21 @@
       ]
     },
     "POST /api/tool/clarify-spec": {
-      "mode": "ui-action",
+      "mode": "api",
       "spec": "test_19_spec_clarify_chat.py",
       "reason": "",
       "method": "POST",
       "path": "/api/tool/clarify-spec",
+      "tags": [
+        "tool"
+      ]
+    },
+    "POST /api/tool/clarify-spec-stream": {
+      "mode": "ui-action",
+      "spec": "test_19_spec_clarify_chat.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/tool/clarify-spec-stream",
       "tags": [
         "tool"
       ]

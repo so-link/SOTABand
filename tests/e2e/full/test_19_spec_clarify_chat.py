@@ -108,6 +108,25 @@ def test_clarify_config_contract(api):
     assert timeout >= 10, payload
 
 
+def test_clarify_json_endpoint_contract(api):
+    """非流式端点保留（前端主路径已改用 SSE）：载荷契约仍然可用。"""
+    res = api.post(
+        "/api/tool/clarify-spec",
+        json_body={
+            "description": "E2E_CLARIFY_PROBE 需要一个把输入参数 n 转成文本的工具",
+            "reference_code": "",
+            "clarifications": [],
+            "round": 1,
+        },
+    )
+    assert res.status == 200, res.text
+    payload = res.json()
+    assert payload["round"] == 1, payload
+    assert payload["max_rounds"] == 3, payload
+    questions = payload.get("questions") or []
+    assert any("E2E_CLARIFY_Q1" in q["question"] for q in questions), payload
+
+
 def test_clarify_multi_round_ui(page, api):
     """第 1 轮问题 → 选答案 → 第 2 轮请求必须带回该答案。"""
     tool_id = f"e2e_clarify_{_suffix()}"
@@ -139,6 +158,15 @@ def test_clarify_multi_round_ui(page, api):
         page.get_by_text(re.compile("E2E_CLARIFY_Q1")).wait_for(
             state="visible", timeout=20_000
         )
+
+        # 澄清阶段也有思考流：结束后折叠为「模型思考过程（N 字）」，展开可见内容
+        thinking = page.get_by_text(re.compile("模型思考过程"))
+        thinking.wait_for(state="visible", timeout=15_000)
+        thinking.click()
+        page.get_by_text(re.compile("E2E_CLARIFY_THINK")).wait_for(
+            state="visible", timeout=5_000
+        )
+
         page.get_by_role("button", name="表格", exact=True).click()
 
         with page.expect_request(

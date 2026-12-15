@@ -202,6 +202,9 @@ class OpenAICompatibleClient(LLMClient):
         推理模型（如 DeepSeek 系）会在 delta 里返回 reasoning 字段：
         原生字段名为 ``reasoning_content``，部分网关则用 ``reasoning``
         （openai SDK 会把它放进 ``delta.model_extra``）。两者都兼容。
+
+        ``extra_body`` 按需透传（部分网关用它关思考）；``timeout`` 固定取
+        ``cfg.timeout``（单次读超时）——总时限由调用方逐块检查自己的 deadline。
         """
         # 本池并发锁：网关对单 Key 并发容忍度低，池内排队等待（先取局部引用，
         # 避免运行时并发上限被调整后 finally 释放到新信号量上）
@@ -210,6 +213,7 @@ class OpenAICompatibleClient(LLMClient):
         try:
             client = self._build_client()
             cfg = self.config
+            extra = kwargs.get("extra_body")
             stream = await client.chat.completions.create(
                 model=cfg.model,
                 messages=messages,
@@ -218,6 +222,7 @@ class OpenAICompatibleClient(LLMClient):
                 temperature=kwargs.get("temperature", cfg.temperature),
                 timeout=cfg.timeout,
                 stream_options={"include_usage": True},
+                **({"extra_body": extra} if extra else {}),
             )
             finish_reason = None
             async for chunk in stream:

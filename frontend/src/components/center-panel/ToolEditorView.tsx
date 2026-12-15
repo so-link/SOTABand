@@ -246,10 +246,15 @@ function Step1() {
     isGenerating, isClarifying, error,
     clarifyRounds, clarifyMaxRounds, setClarifyAnswer, clarifyError,
     clarifyNotice, clarifyFailed, retryClarify,
+    clarifyReasoning, clarifyStatus, clarifyChars,
   } = useToolEditorStore()
   const currentRound = clarifyRounds.length
     ? clarifyRounds[clarifyRounds.length - 1]
     : null
+  // 转圈行的副文案：阶段提示优先，其次是正文进度（模型不返回思考时仍有反馈）
+  const clarifyHint = clarifyStatus
+    ? `｜${clarifyStatus}`
+    : clarifyChars > 0 ? `（已接收 ${clarifyChars} 字）` : ''
   const isLastRound = clarifyRounds.length >= clarifyMaxRounds
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const BASE = ''
@@ -410,6 +415,9 @@ function Step1() {
               </button>
             ))}
         </div>, document.body)}
+      {/* 澄清判断的模型思考流：复用「生成 MD 文档」同一个面板组件，
+          否则 180s 的澄清期间只有一个转圈，看不出模型在做什么 */}
+      <ReasoningPanel text={clarifyReasoning} active={isClarifying} />
       {error && <div className="flex items-center gap-1.5 mt-2 text-[13px] text-maia-danger"><XCircle className="h-3 w-3" />{error}</div>}
       {clarifyError && !clarifyFailed && (
         <div className="mt-2 flex items-center gap-2 text-[12px] text-amber-500">
@@ -565,6 +573,9 @@ function Step1() {
             <div className="mt-2 flex items-center gap-2 text-[12px] text-maia-accent">
               <Loader2 className="h-3 w-3 animate-spin" />
               正在结合你的回答检查是否还有新问题…
+              {clarifyHint && (
+                <span className="text-maia-text-muted">{clarifyHint}</span>
+              )}
               <button
                 type="button"
                 onClick={stopGeneration}
@@ -578,24 +589,32 @@ function Step1() {
       )}
 
       {clarifyRounds.length === 0 && !clarifyFailed && (
-        <div className="flex justify-end items-center gap-2 mt-4">
-          {isClarifying && (
-            <button
-              type="button"
-              onClick={stopGeneration}
-              className="text-[12px] text-maia-danger hover:underline"
-            >
-              中止
-            </button>
+        <>
+          {/* 第 1 轮没有轮次卡片，阶段/进度提示单独一行，避免挤进按钮文案 */}
+          {isClarifying && clarifyHint && (
+            <div className="mt-3 text-right text-[12px] text-maia-text-muted">
+              {clarifyHint}
+            </div>
           )}
-          <Button onClick={generateSpec} disabled={!description.trim() || isGenerating || isClarifying}>
-            {isClarifying
-              ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />正在判断需求是否完整…</>
-              : isGenerating
-                ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />生成中...</>
-                : <>生成 MD 文档<ArrowRight className="h-3.5 w-3.5" /></>}
-          </Button>
-        </div>
+          <div className="flex justify-end items-center gap-2 mt-4">
+            {isClarifying && (
+              <button
+                type="button"
+                onClick={stopGeneration}
+                className="text-[12px] text-maia-danger hover:underline"
+              >
+                中止
+              </button>
+            )}
+            <Button onClick={generateSpec} disabled={!description.trim() || isGenerating || isClarifying}>
+              {isClarifying
+                ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />正在判断需求是否完整…</>
+                : isGenerating
+                  ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />生成中...</>
+                  : <>生成 MD 文档<ArrowRight className="h-3.5 w-3.5" /></>}
+            </Button>
+          </div>
+        </>
       )}
     </div>
   )

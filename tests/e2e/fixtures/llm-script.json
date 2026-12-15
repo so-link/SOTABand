@@ -11,10 +11,12 @@
     },
     {
       "match": "后者覆盖前者",
+      "reasoning": "E2E_CLARIFY_THINK：第 2 轮先读回上一轮已确认的答案，只补真正缺的维度。",
       "response": "{\"coverage\": {\"input_source\": {\"covered\": false, \"evidence\": \"\"}, \"parameters\": {\"covered\": false, \"evidence\": \"\"}, \"output\": {\"covered\": false, \"evidence\": \"\"}, \"domain\": {\"covered\": false, \"evidence\": \"\"}, \"modes\": {\"covered\": true, \"na\": true, \"reason\": \"单模式\"}}, \"questions\": [{\"id\": \"q1\", \"dimension\": \"parameters\", \"question\": \"E2E_CLARIFY_Q2：表格需要哪些列？\", \"why\": \"确定输出列名\", \"options\": [\"时间,数值\", \"名称,数值\"], \"allow_custom\": true}]}"
     },
     {
       "match": "E2E_CLARIFY_PROBE",
+      "reasoning": "E2E_CLARIFY_THINK：先判断输出形态是否已明确，不明确就必须提问。",
       "response": "{\"coverage\": {\"input_source\": {\"covered\": false, \"evidence\": \"\"}, \"parameters\": {\"covered\": false, \"evidence\": \"\"}, \"output\": {\"covered\": false, \"evidence\": \"\"}, \"domain\": {\"covered\": false, \"evidence\": \"\"}, \"modes\": {\"covered\": true, \"na\": true, \"reason\": \"单模式\"}}, \"questions\": [{\"id\": \"q1\", \"dimension\": \"output\", \"question\": \"E2E_CLARIFY_Q1：结果应该以什么形态返回？\", \"why\": \"决定输出规范章节的写法\", \"options\": [\"表格\", \"文本\"], \"allow_custom\": true}]}"
     },
     {

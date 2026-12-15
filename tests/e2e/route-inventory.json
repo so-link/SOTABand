@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-04T03:19:10+00:00",
+  "generated_at": "2026-12-14T04:08:31+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 168,
+  "count": 169,
   "routes": [
     {
       "key": "GET /",
@@ -1255,6 +1255,16 @@
       ],
       "summary": "Clarify Spec",
       "operation_id": "clarify_spec_api_tool_clarify_spec_post"
+    },
+    {
+      "key": "POST /api/tool/clarify-spec-stream",
+      "method": "POST",
+      "path": "/api/tool/clarify-spec-stream",
+      "tags": [
+        "tool"
+      ],
+      "summary": "Clarify Spec Stream",
+      "operation_id": "clarify_spec_stream_api_tool_clarify_spec_stream_post"
     },
     {
       "key": "POST /api/tool/generate-code",
