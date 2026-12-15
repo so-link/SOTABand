@@ -726,8 +726,12 @@ async def _watch_disconnect(request: Request) -> None:
         await _asyncio.sleep(0.5)
 
 
-async def _run_llm_cancellable(request: Request, coro, timeout: float) -> str:
-    """执行一次 LLM 调用；客户端断开或超时时取消底层请求。"""
+async def _run_llm_cancellable(request: Request, coro, timeout: float):
+    """等待一次可能挂起的 LLM 操作；客户端断开或超时时取消底层 await。
+
+    也用于流式响应里「等下一块」：把排队（信号量在首次 anext 内）、TTFT 与
+    块间静默都纳入总时限，并让断开在等待期间也能被感知。
+    """
     task = _asyncio.create_task(coro)
     watcher = _asyncio.create_task(_watch_disconnect(request))
     try:
@@ -846,9 +850,11 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
         """一次模型调用：正文写入 buf，进度事件就地 yield。
 
         非流式分支刻意保留 llm.chat + _run_llm_cancellable（超时/断开取消语义与
-        旧契约一致）；流式分支按块检查断开与总时限（chat_stream_events 的 timeout
-        固定取 cfg.timeout，总时限只能由这里的 deadline 控制），并用 aclosing 保证
-        提前结束时关闭底层流、释放 LLM 池信号量。
+        旧契约一致）；流式分支对每次「等下一块」都套 _run_llm_cancellable：排队
+        （信号量在首次 anext 内）、首块 TTFT、块间静默都受剩余总时限约束，等待
+        期间也能感知客户端断开。只在拿到块后查 deadline 时，上游静默/排队期间
+        超时与断开都察觉不到（流式澄清时限失效的根因）。aclosing 保证提前结束时
+        关闭底层流、释放 LLM 池信号量。
         """
         buf.clear()
         if not stream:
@@ -869,11 +875,20 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
             messages=messages, temperature=temperature,
             max_tokens=max_tokens, extra_body=extra_body,
         )) as agen:
-            async for kind, token in agen:
-                if await request.is_disconnected():
-                    raise _ClientDisconnected()
-                if loop.time() >= deadline:
+            async def _next_item():
+                try:
+                    return await agen.__anext__()
+                except StopAsyncIteration:
+                    return None
+
+            while True:
+                left = _remaining()
+                if left <= 0:
                     raise _LLMTimeout()
+                item = await _run_llm_cancellable(request, _next_item(), left)
+                if item is None:
+                    break
+                kind, token = item
                 if kind == "reasoning":
                     yield {"event": "reasoning", "data": {"token": token}}
                 elif kind == "content":

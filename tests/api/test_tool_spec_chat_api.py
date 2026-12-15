@@ -774,21 +774,53 @@ def test_clarify_stream_strict_retry_emits_status(client, monkeypatch):
 
 
 def test_clarify_stream_timeout_ends_with_done(client, monkeypatch):
+    """块间静默也要被总时限截断：不能等上游下一块来了才检查 deadline。"""
+    cancelled = {"value": False}
+
     class SlowStreamLLM(S.FakeLLM):
         async def chat_stream_events(self, messages, **kwargs):
-            yield ("reasoning", "慢思考")
-            await asyncio.sleep(1.4)
-            yield ("content", "{}")
+            try:
+                yield ("reasoning", "慢思考")
+                await asyncio.sleep(5.0)
+                yield ("content", "{}")
+            finally:
+                cancelled["value"] = True
 
-    monkeypatch.setattr(_tool_routes(), "_tool_clarify_timeout", lambda: 1.0)
+    monkeypatch.setattr(_tool_routes(), "_tool_clarify_timeout", lambda: 0.2)
     S.patch_llm(monkeypatch, _tool_routes(), SlowStreamLLM())
 
+    started = time.perf_counter()
     events = _clarify_stream_events(client, {"description": _STREAM_DESC})
+    elapsed = time.perf_counter() - started
     flow = S.names(events)
     # 超时也必须以 done 收尾：半截流会让前端的「生成 MD 文档」永远等待
     assert "error" not in flow, events
     assert flow[-1] == "done", events
     assert dict(events)["done"]["timed_out"] is True
+    # 旧实现只在拿到下一块后才检查 deadline，这里要等满 sleep（5s）才收尾
+    assert elapsed < 0.8, elapsed
+    assert cancelled["value"] is True, "超时必须取消底层流，不能遗弃生成器"
+
+
+def test_clarify_stream_timeout_bounds_wait_for_first_chunk(client, monkeypatch):
+    """排队 / 上游无响应：首块到达前的等待同样受总时限约束。"""
+    class SilentStartLLM(S.FakeLLM):
+        async def chat_stream_events(self, messages, **kwargs):
+            await asyncio.sleep(5.0)
+            yield ("content", "{}")
+
+    monkeypatch.setattr(_tool_routes(), "_tool_clarify_timeout", lambda: 0.2)
+    S.patch_llm(monkeypatch, _tool_routes(), SilentStartLLM())
+
+    started = time.perf_counter()
+    events = _clarify_stream_events(client, {"description": _STREAM_DESC})
+    elapsed = time.perf_counter() - started
+    flow = S.names(events)
+    assert "error" not in flow, events
+    assert flow[-1] == "done", events
+    done = dict(events)["done"]
+    assert done["timed_out"] is True and done["clarify_failed"] is True, done
+    assert elapsed < 0.8, elapsed
 
 
 def test_chat_stream_events_forwards_extra_body(monkeypatch):
@@ -840,6 +872,55 @@ def test_chat_stream_events_forwards_extra_body(monkeypatch):
     # 不传时不得出现该字段，保持既有调用方请求体不变
     asyncio.run(run(None))
     assert "extra_body" not in captured
+
+
+def test_chat_stream_events_releases_pool_on_cancel(monkeypatch):
+    """等待下一块被取消（澄清超时 / 客户端断开）时必须归还生成池信号量。"""
+    from types import SimpleNamespace
+
+    from core.llm.client import OpenAICompatibleClient
+
+    class _HangingStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(60)
+            raise StopAsyncIteration
+
+    class _Completions:
+        @staticmethod
+        async def create(**kwargs):
+            return _HangingStream()
+
+    class _Chat:
+        completions = _Completions()
+
+    class _FakeClient:
+        chat = _Chat()
+
+    sem = asyncio.Semaphore(1)
+    client = OpenAICompatibleClient(
+        config=SimpleNamespace(
+            model="m", max_tokens=8, temperature=0.0, timeout=5,
+            base_url="http://127.0.0.1:1/v1", api_key="k",
+        ),
+        pool="gen",
+    )
+    monkeypatch.setattr(client, "_build_client", lambda: _FakeClient())
+    monkeypatch.setattr(client, "_pool_semaphore", lambda: sem)
+
+    async def run():
+        agen = client.chat_stream_events([{"role": "user", "content": "x"}])
+        task = asyncio.ensure_future(agen.__anext__())
+        await asyncio.sleep(0.05)
+        assert sem.locked(), "等待分块期间应持有生成池信号量"
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        # 取消后必须归还，否则后续生成请求会被全部堵住
+        await asyncio.wait_for(sem.acquire(), timeout=0.2)
+
+    asyncio.run(run())
 
 
 # ────────────────────────── refine-spec-chat ──────────────────────────

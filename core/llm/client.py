@@ -204,7 +204,8 @@ class OpenAICompatibleClient(LLMClient):
         （openai SDK 会把它放进 ``delta.model_extra``）。两者都兼容。
 
         ``extra_body`` 按需透传（部分网关用它关思考）；``timeout`` 固定取
-        ``cfg.timeout``（单次读超时）——总时限由调用方逐块检查自己的 deadline。
+        ``cfg.timeout``（单次读超时）——总时限由调用方用带时限的等待约束每次
+        读取（排队、首块、块间都算在内，见 tool_routes 的流式澄清分支）。
         """
         # 本池并发锁：网关对单 Key 并发容忍度低，池内排队等待（先取局部引用，
         # 避免运行时并发上限被调整后 finally 释放到新信号量上）
