@@ -1,10 +1,13 @@
-.PHONY: help install dev-install test lint format clean run run-prod setup stop
+.PHONY: help install dev-install test lint format clean run run-prod setup stop run-onboard
 
 setup:  ## 一键安装环境（venv + Python/工具/前端依赖，跨平台）
 	python scripts/serve.py setup
 
 run:  ## 一键开发模式启动（安装+热更新前后端，Ctrl+C 停止）
 	python scripts/serve.py dev
+
+run-onboard:  ## 无头启动板端宿主
+	SOTABAND_MODE=onboard ./venv/bin/python -m app.onboard $(ARGS)
 
 run-prod:  ## 一键部署模式启动（安装+构建前端+预览模式，无热更新）
 	python scripts/serve.py start

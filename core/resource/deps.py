@@ -11,6 +11,7 @@ uv 是必需依赖：``serve.py`` 启动时自动安装（缺失则 pip install 
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -75,16 +76,24 @@ def uv_bin() -> str:
     raise RuntimeError(UV_INSTALL_HINT)
 
 
+def _check_install_allowed():
+    from config.settings import settings
+
+    if settings.runtime.mode == "onboard" or not settings.runtime.allow_online_pip:
+        raise PermissionError("当前运行模式禁止在线安装依赖")
+
+
 def ensure_uv(python_exe: str, mirror: str = "") -> str:
     """确保 uv 可用；缺失时用给定解释器 pip 安装后再解析。serve.py 启动调用。"""
     try:
         return uv_bin()
     except RuntimeError:
         pass
+    _check_install_allowed()
     argv = [python_exe, "-m", "pip", "install", "uv"]
     if mirror:
         argv += ["-i", mirror]
-    r = subprocess.run(argv, capture_output=True, text=True,
+    r = subprocess.run(argv, check=False, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=600)
     if r.returncode != 0:
         tail = (r.stderr or r.stdout or "").strip().splitlines()
@@ -162,6 +171,7 @@ def create_tool_venv(tool_dir: Path, specs: list[str] | None = None,
     requirements=True 时从 requirements.txt 安装（重建场景），否则安装 specs。
     返回 venv python 路径；失败抛 RuntimeError（附 uv 输出尾部）。
     """
+    _check_install_allowed()
     uv = uv_bin()
 
     tmp = tool_dir / ".venv.tmp"
@@ -170,10 +180,11 @@ def create_tool_venv(tool_dir: Path, specs: list[str] | None = None,
     tool_dir.mkdir(parents=True, exist_ok=True)
 
     def _run(argv: list[str]):
+        _check_install_allowed()
         return subprocess.run(
             [uv] + argv, capture_output=True, text=True,
             encoding="utf-8", errors="replace",
-            env=uv_env(), timeout=timeout,
+            check=False, env=uv_env(), timeout=timeout,
         )
 
     r = _run(["venv", str(tmp)])
@@ -212,6 +223,7 @@ def uv_pip_install_argv(uv: str, venv_python: str, spec: str) -> list[str]:
     迁移导入/流式安装传来的冻结 spec）在清华主索引上不存在，需要该索引供给；
     裸名 torch 经 best-match 也会自动选中 local version 更高的 +cpu 构建。
     """
+    _check_install_allowed()
     return [uv, "pip", "install", spec, "--python", venv_python,
             "--extra-index-url", "https://download.pytorch.org/whl/cpu",
             "--index-strategy", "unsafe-best-match"]
@@ -231,7 +243,7 @@ def freeze_requirements(tool_dir: Path) -> None:
         r = subprocess.run(
             [uv, "pip", "freeze", "--python", str(venv_py)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=uv_env(), timeout=60,
+            check=False, env=uv_env(), timeout=60,
         )
         if r.returncode == 0 and r.stdout.strip():
             req = requirements_file(tool_dir)
@@ -242,5 +254,5 @@ def freeze_requirements(tool_dir: Path) -> None:
                 if opts:
                     options = "".join(opts) + "\n"
             req.write_text(options + r.stdout, encoding="utf-8")
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError):
+        logging.getLogger(__name__).debug("freeze failed", exc_info=True)

@@ -33,6 +33,7 @@ import ast
 import logging
 import re
 from dataclasses import dataclass
+from typing import ClassVar
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ class StaticReviewer:
     """基于 AST 的静态代码审查器（无第三方依赖）"""
 
     # ── 高危调用（block 级）：本地文件操作/系统调用必须走 core API ──
-    BANNED_CALLS: dict[str, str] = {
+    BANNED_CALLS: ClassVar[dict[str, str]] = {
         # 系统命令执行
         "os.system": "禁止直接执行系统命令，请改用 core API 或 _call_tool",
         "os.popen": "禁止直接执行系统命令",
@@ -108,7 +109,7 @@ class StaticReviewer:
     }
 
     # getattr 动态拼名时的黑名单短名（防 getattr(os, "system") 绕过）
-    BANNED_GETATTR_NAMES = {
+    BANNED_GETATTR_NAMES: ClassVar[set[str]] = {
         "system", "popen", "spawnl", "spawnv", "execv", "execl", "kill",
         "remove", "unlink", "rmdir", "removedirs", "mkdir", "makedirs",
         "chmod", "chown", "symlink", "link", "truncate", "replace", "rename",
@@ -116,7 +117,7 @@ class StaticReviewer:
     }
 
     # 允许 getattr 拼名的接收对象（这些模块才有危险方法）
-    GETATTR_TARGET_MODULES = {"os", "sys", "shutil", "subprocess", "pty", "pathlib"}
+    GETATTR_TARGET_MODULES: ClassVar[set[str]] = {"os", "sys", "shutil", "subprocess", "pty", "pathlib"}
 
     # ── 路径越界规则（V2）──
     # 写入目标里出现固定用户目录：SB-USER/<uid> 或 SB-USER/ 根。
@@ -125,10 +126,10 @@ class StaticReviewer:
     CROSS_USER_RE = re.compile(r"SB-USER[/\\](?:\d+|default|\{|$)", re.IGNORECASE)
     # 工具自身目录是只读资产层（models/、requirements.txt 随工具分发），
     # 产物写这里会写脏公共资源层；先 warn 观察，V3 由运行时白名单强制。
-    TOOL_DIR_MARKERS = {"TOOL_DIR", "__file__"}
+    TOOL_DIR_MARKERS: ClassVar[set[str]] = {"TOOL_DIR", "__file__"}
     # 写入型调用：目标参数位置固定，便于从 AST 直接取路径表达式。
     # mkdir/touch 也算：目录创建会先在工具目录下落地，之后再往里写文件。
-    WRITE_METHODS = {"write_text", "write_bytes", "mkdir", "touch"}
+    WRITE_METHODS: ClassVar[set[str]] = {"write_text", "write_bytes", "mkdir", "touch"}
 
     def _dotted_name(self, node: ast.AST) -> str:
         """把 Attribute/Name 链还原成 'os.path.join' 形式"""
@@ -248,12 +249,18 @@ class StaticReviewer:
                 # 工具目录（paper-review 的 _USER_HOME 就是这样）。
                 if sub.id in ("_PROJECT_ROOT", "PROJECT_ROOT"):
                     continue
-                if aliases and sub.id in aliases:
-                    if self._mentions_name(aliases[sub.id], names, aliases, functions, depth + 1):
-                        return True
-                if functions and sub.id in functions:
-                    if self._mentions_name(functions[sub.id], names, aliases, functions, depth + 1):
-                        return True
+                if (
+                    aliases
+                    and sub.id in aliases
+                    and self._mentions_name(aliases[sub.id], names, aliases, functions, depth + 1)
+                ):
+                    return True
+                if (
+                    functions
+                    and sub.id in functions
+                    and self._mentions_name(functions[sub.id], names, aliases, functions, depth + 1)
+                ):
+                    return True
             if isinstance(sub, ast.Attribute) and sub.attr in names:
                 return True
             # os.environ.get("TOOL_DIR") 里的 TOOL_DIR 是字符串常量，不是 Name
@@ -333,24 +340,33 @@ class StaticReviewer:
                             and isinstance(name_arg, ast.Constant)
                             and isinstance(name_arg.value, str)
                             and name_arg.value in self.BANNED_GETATTR_NAMES):
-                        violations.append(Violation(
-                            rule="OBFUSCATED_CALL", severity="block",
-                            message=f'getattr({tgt_name}, "{name_arg.value}") — 混淆调用危险函数',
-                            line=(node.lineno or 0) + line_offset,
-                            snippet=self._snippet(body, node.lineno or 0),
-                        ))
+                        violations.append(
+                            Violation(
+                                rule="OBFUSCATED_CALL",
+                                severity="block",
+                                message=f'getattr({tgt_name}, "{name_arg.value}") — 混淆调用危险函数',
+                                line=(node.lineno or 0) + line_offset,
+                                snippet=self._snippet(body, node.lineno or 0),
+                            )
+                        )
                         continue
 
                 # ── 规则3: importlib 动态导入变量名 ──
-                if dotted in ("importlib.import_module", "__import__"):
-                    if node.args and not isinstance(node.args[0], ast.Constant):
-                        violations.append(Violation(
-                            rule="DYNAMIC_IMPORT", severity="warn",
+                if (
+                    dotted in ("importlib.import_module", "__import__")
+                    and node.args
+                    and not isinstance(node.args[0], ast.Constant)
+                ):
+                    violations.append(
+                        Violation(
+                            rule="DYNAMIC_IMPORT",
+                            severity="warn",
                             message="动态 import 变量名，无法静态确认模块安全性",
                             line=(node.lineno or 0) + line_offset,
                             snippet=self._snippet(body, node.lineno or 0),
-                        ))
-                        continue
+                        )
+                    )
+                    continue
 
                 # ── 规则4: 裸 open() 写文件（warn）──
                 if dotted == "open" and len(node.args) >= 1:
@@ -406,7 +422,9 @@ def block_violations(violations: list[Violation]) -> list[Violation]:
     return [v for v in violations if v.severity == "block"]
 
 
-def gate(code: str, tool_id: str | None = None) -> tuple[list[Violation], list[Violation]]:
+def gate(
+    code: str, tool_id: str | None = None, *, trust_level="standard", manifest=None
+) -> tuple[list[Violation], list[Violation]]:
     """按 review_mode 执行审查，返回 ``(需阻断的违规, 全部违规)``。
 
     - ``off``     → 空 / 空，完全不审；
@@ -421,8 +439,16 @@ def gate(code: str, tool_id: str | None = None) -> tuple[list[Violation], list[V
 
         mode = settings.security.review_mode_for(tool_id)
     except Exception:  # 配置不可用时按灰度处理，绝不因审查而阻断
+        logger.debug("gate 捕获异常", exc_info=True)
         mode = "audit"
 
+    if trust_level != "standard":
+        from core.security.code_scan import scan_code
+
+        scan = scan_code(code, resource_id=tool_id, trust_level=trust_level, manifest=manifest)
+        if not scan.ok:
+            errors = [Violation("BOUNDARY_REJECTED", "block", e) for e in scan.errors]
+            return errors, errors
     if mode == "off":
         return [], []
 

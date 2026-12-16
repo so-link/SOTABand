@@ -14,16 +14,19 @@
 """
 
 import json
+import logging
 import re
 import threading
 import time
 from pathlib import Path
 
-from core.user_context import get_current_user_id, is_visible_to, VISIBILITY_PUBLIC
-
-from core.resource.registry.registry_base import BaseRegistry
 from core.resource import paths
+from core.resource.governance import ToolGovernanceMeta, normalize, visible_entries
 from core.resource.json_store import write_json_atomic
+from core.resource.registry.registry_base import BaseRegistry
+from core.user_context import VISIBILITY_PUBLIC, get_current_user_id, is_visible_to
+
+logger = logging.getLogger(__name__)
 
 
 def _write_json(path: Path, data) -> None:
@@ -67,13 +70,14 @@ def iter_tool_entries() -> list[dict]:
         try:
             entries = json.loads(rf.read_text(encoding="utf-8"))
         except Exception:
+            logger.debug("iter_tool_entries 捕获异常", exc_info=True)
             continue
         if not isinstance(entries, list):
             continue
         for e in entries:
             if isinstance(e, dict) and str(e.get("id") or "").strip():
                 merged.setdefault(str(e["id"]).strip(), e)
-    return list(merged.values())
+    return visible_entries(merged.values(), ToolGovernanceMeta)
 
 
 def find_tool_entry(ref) -> dict | None:
@@ -170,8 +174,9 @@ class ToolRegistry(BaseRegistry):
                         e["source"] = source
                         merged[e["id"]] = e
             except Exception:
+                logger.debug("_read 捕获异常", exc_info=True)
                 continue
-        data = list(merged.values())
+        data = visible_entries(merged.values(), ToolGovernanceMeta)
         usage = self._read_usage()
         for e in data:
             if e["id"] in usage:
@@ -192,6 +197,7 @@ class ToolRegistry(BaseRegistry):
         try:
             data = json.loads(rf.read_text(encoding="utf-8"))
         except Exception:
+            logger.debug("_read_private 捕获异常", exc_info=True)
             return []
         return [e for e in data if isinstance(e, dict) and e.get("id")]
 
@@ -205,8 +211,9 @@ class ToolRegistry(BaseRegistry):
         if not rf.exists():
             return []
         try:
-            return json.loads(rf.read_text(encoding="utf-8"))
+            return visible_entries(json.loads(rf.read_text(encoding="utf-8")), ToolGovernanceMeta)
         except Exception:
+            logger.debug("read_from 捕获异常", exc_info=True)
             return []
 
     def _get_def_dir(self) -> Path:
@@ -244,6 +251,7 @@ class ToolRegistry(BaseRegistry):
         try:
             return p.read_text(encoding="utf-8"), True
         except Exception:
+            logger.debug("read_def_text 捕获异常", exc_info=True)
             return "", False
 
     def read_code_text(self, tool_id: str) -> str:
@@ -254,11 +262,14 @@ class ToolRegistry(BaseRegistry):
         try:
             return (d / "tool.py").read_text(encoding="utf-8")
         except Exception:
+            logger.debug("read_code_text 捕获异常", exc_info=True)
             return ""
 
     async def register(self, resource: dict) -> str:
         tool_id = resource.get("id", f"tool-{int(time.time())}")
+        resource = normalize(resource, ToolGovernanceMeta)
         entry = {
+            "governance": resource["governance"],
             "id": tool_id,
             "name": resource.get("name", tool_id),
             "version": resource.get("version", "0.1.0"),
@@ -344,6 +355,7 @@ class ToolRegistry(BaseRegistry):
                 try:
                     data = json.loads(rf.read_text(encoding="utf-8"))
                 except Exception:
+                    logger.debug("unregister 捕获异常", exc_info=True)
                     continue
                 next_data = [e for e in data if isinstance(e, dict) and e.get("id") != tool_id]
                 if len(next_data) != len(data):
@@ -383,6 +395,7 @@ class ToolRegistry(BaseRegistry):
         为基底落入私有目录再打补丁——这是「覆盖内置工具字段」的显式
         fork，仅由调用方主动 update 触发，不再由批量写回隐式发生。
         """
+        updates = normalize(updates, ToolGovernanceMeta, partial=True)
         with _WRITE_LOCK:
             data = self._read_private()
             for e in data:
@@ -419,4 +432,5 @@ class ToolRegistry(BaseRegistry):
         try:
             return json.loads(self._usage_file().read_text(encoding="utf-8"))
         except Exception:
+            logger.debug("_read_usage 捕获异常", exc_info=True)
             return {}

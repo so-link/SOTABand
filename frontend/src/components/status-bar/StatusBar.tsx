@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react'
-import { Wrench, Database, Terminal } from 'lucide-react'
+import { Wrench, Database } from 'lucide-react'
 import { useResourceStore } from '@/stores/resource-store'
 import { useWorkspaceToolStore } from '@/stores/workspace-tool-store'
 import { useUIStore, parseAgentDetailView } from '@/stores/ui-store'
-import { APP_VERSION } from '@/lib/utils'
 
 const ETF_TIPS = [
   '直接输入 ETF 代码（如 510300）或名称（如沪深300）分析目标价位',

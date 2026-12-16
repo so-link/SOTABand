@@ -2,16 +2,18 @@
 
 import ast as _ast
 import json
+import logging
+import os as _os
 import re
 import subprocess
-import tempfile
-import os as _os
 import threading
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
-from core.resource.builder.builder_base import BaseBuilder
 from config.settings import get_debug_exec_timeout, get_debug_max_rounds
+from core.resource.builder.builder_base import BaseBuilder
+
+logger = logging.getLogger(__name__)
 
 
 def _debug_exec_timeout() -> float:
@@ -21,6 +23,13 @@ def _debug_exec_timeout() -> float:
     配置与默认值，避免「系统设置」里改大了超时却被本处小值掐断。
     """
     return get_debug_exec_timeout()
+
+
+def debug_round_limit(entry: dict | None, requested: int) -> int:
+    from core.resource.governance import ToolGovernanceMeta
+
+    meta = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
+    return min(requested, 1) if meta.controlled or not meta.retryable else requested
 
 
 def _debug_max_rounds() -> int:
@@ -53,7 +62,6 @@ def stop_debug(tool_id: str):
         if tool_id in _debug_states:
             _debug_states[tool_id] = False
 from core.llm.client import create_gen_llm_client
-
 
 # ================================================================
 #   工具代码模板 — LLM 以此为基础生成完整文件
@@ -162,6 +170,9 @@ def _resource_roots():
 # ── 工具调用辅助 ──
 def _call_tool(tool_name: str, **params) -> dict:
     """调用已注册的工具（通过 registry.json 查找工具 ID 对应的实现目录）"""
+    from core.user_paths import is_onboard_mode
+    if is_onboard_mode():
+        return {"status":"failed","code":"POLICY_FORBIDDEN","message":"请由 Agent 经 ToolGateway 调用"}
     import subprocess as _sp
     roots = list(_resource_roots())  # 私有根在前，优先级更高
     # 从「私有 + 内置」资源根的 registry.json 中查找工具 ID（目录名）
@@ -343,8 +354,6 @@ class ToolCodeBuilder(BaseBuilder):
     def _parse_spec_inputs(spec_md: str) -> list[dict]:
         """从 MD 的输入规范表格解析参数（支持多模式：解析各模式下的输入规范，参数带 mode 字段）"""
         inputs = []
-        # 先解析模式列表，用于给参数打 mode 标签
-        modes = ToolCodeBuilder.parse_modes(spec_md)
         current_mode = None  # 当前所在模式（单模式为 None）
 
         in_section = False
@@ -494,7 +503,7 @@ MD 文档:
             clean = response.strip()
             if clean.startswith("```"): clean = clean.split("\n",1)[1].rsplit("\n",1)[0]
             params = json.loads(clean)
-        except:
+        except (ValueError,TypeError,IndexError,AttributeError):
             return []
         # 确定性后处理：修正「条件必填」语义（不依赖 LLM 是否遵守）
         return self._normalize_conditional_params(params, spec_md)
@@ -518,7 +527,6 @@ MD 文档:
         normalized = []
         for p in params:
             desc = (p.get("desc", "") or "")
-            name = (p.get("name", "") or "")
             is_conditional = (
                 ("条件必填" in desc)
                 or ("条件" in desc and "必填" in desc)
@@ -627,13 +635,13 @@ MD 文档:
                                 desc = md_info.get("description", v)
                                 req = "必填" if md_info.get("required", True) else "可选"
                                 params_detail.append(f"      {k} ({v}, {req}): {desc}")
-                            params_example = ", ".join(f'{k}=<{k}>' for k in input_schema.keys())
+                            params_example = ", ".join(f'{k}=<{k}>' for k in input_schema)
                             api_lines.append(f"    调用: _call_api(\"{api_id}\", {params_example})")
-                            api_lines.append(f"    输入参数:")
+                            api_lines.append("    输入参数:")
                             api_lines.extend(params_detail)
                         else:
                             api_lines.append(f"    调用: _call_api(\"{api_id}\")")
-                            api_lines.append(f"    输入参数: 无")
+                            api_lines.append("    输入参数: 无")
 
                         # 3. 构造输出格式说明
                         if output_schema:
@@ -642,10 +650,10 @@ MD 文档:
                                 md_info = output_descriptions.get(k, {})
                                 desc = md_info.get("description", v)
                                 output_detail.append(f"      {k} ({v}): {desc}")
-                            api_lines.append(f"    返回值 (dict):")
+                            api_lines.append("    返回值 (dict):")
                             api_lines.extend(output_detail)
                         else:
-                            api_lines.append(f"    返回值: 无特定格式")
+                            api_lines.append("    返回值: 无特定格式")
 
                         api_lines.append(f"    使用方式: result = _call_api(\"{api_id}\", ...); # 然后从 result 中按字段名取值")
 
@@ -787,8 +795,7 @@ FINAL CHECKLIST (verify before output):
             code = code[len("```python"):]
         elif code.startswith("```"):
             code = code[3:]
-        if code.endswith("```"):
-            code = code[:-3]
+        code = code.removesuffix("```")
         code = code.strip()
         if code.startswith("```") and code.count("```") == 2:
             parts = code.split("```")
@@ -862,11 +869,10 @@ FINAL CHECKLIST (verify before output):
                     top = alias.name.split('.')[0]
                     if top not in stdlib_prefixes and top not in project_prefixes:
                         deps.add(top)
-            elif isinstance(node, _ast.ImportFrom):
-                if node.module:
-                    top = node.module.split('.')[0]
-                    if top not in stdlib_prefixes and top not in project_prefixes:
-                        deps.add(top)
+            elif isinstance(node, _ast.ImportFrom) and node.module:
+                top = node.module.split('.')[0]
+                if top not in stdlib_prefixes and top not in project_prefixes:
+                    deps.add(top)
         return sorted(deps)
 
     async def _ensure_deps(self, code: str, tool_id: str) -> dict:
@@ -876,7 +882,7 @@ FINAL CHECKLIST (verify before output):
             return {"installed": [], "failed": [], "message": "无第三方依赖"}
         return await self.install_deps(tool_id, deps)
 
-    async def sandbox_execute(self, code: str, test_input: dict, tool_id: str = None, exec_timeout: float = None) -> dict:
+    async def sandbox_execute(self, code: str, test_input: dict, tool_id: str | None = None, exec_timeout: float | None = None) -> dict:
         """沙箱执行：通过 ToolExecutor 统一执行。
         注意：依赖安装由 _auto_debug_loop 统一管理（带日志），此处不再重复安装。
         exec_timeout=None 表示无超时限制（工具可能运行较长时间）。
@@ -888,8 +894,10 @@ FINAL CHECKLIST (verify before output):
         # 静态安全审查（todo 3.2）：命中阻断项则拒绝执行，stderr 携带
         # 错误清单回流自动调试循环。ToolExecutor 内还有统一 choke point
         # 兜底；这一层前置的意义是让沙箱路径尽早失败、事件结构清晰。
-        from core.security.code_scan import scan_code
-        scan = scan_code(code)
+        from core.resource.registry.tool_registry import find_tool_entry
+        from core.security.trusted_boundary import scan_registered
+
+        scan = scan_registered(code, tid, (find_tool_entry(tid) or {}).get("governance"))
         if not scan.ok:
             msg = "静态安全审查未通过：\n" + "\n".join(f"- {e}" for e in scan.errors)
             return {
@@ -912,15 +920,16 @@ FINAL CHECKLIST (verify before output):
                 result = await exec_coro
             else:
                 result = await asyncio.wait_for(exec_coro, timeout=exec_timeout + 10)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             result = {"status": "failed", "message": f"工具执行超时 ({exec_timeout}秒)", "error": "TimeoutError"}
         except Exception as e:
             # 执行器本身抛异常时，把堆栈保留下来供自动调试定位
+            logger.debug("sandbox_execute 捕获异常", exc_info=True)
             import traceback as _tb
             result = {
                 "status": "failed",
-                "message": f"工具执行失败: {str(e)}\n\nTraceback:\n{_tb.format_exc()}",
-                "error": f"{type(e).__name__}: {str(e)}",
+                "message": f"工具执行失败: {e!s}\n\nTraceback:\n{_tb.format_exc()}",
+                "error": f"{type(e).__name__}: {e!s}",
                 "stderr": _tb.format_exc(),
             }
 
@@ -941,7 +950,7 @@ FINAL CHECKLIST (verify before output):
                 try:
                     parts.append(f"[data] {json.dumps(data, ensure_ascii=False)[:2000]}")
                 except Exception:
-                    pass
+                    logger.debug("sandbox_execute 捕获异常", exc_info=True)
             if not parts:
                 parts.append(f"[result] {json.dumps(result, ensure_ascii=False)[:2000]}")
             stderr = "\n".join(parts)
@@ -975,7 +984,7 @@ FINAL CHECKLIST (verify before output):
             "sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)"
         )
         proc = subprocess.run(
-            [python_exe, "-c", probe, module_name],
+            [python_exe, "-c", probe, module_name], check=False,
             capture_output=True, text=True, timeout=30,
         )
         return proc.returncode == 0
@@ -994,8 +1003,10 @@ FINAL CHECKLIST (verify before output):
         缺失项会导致 requests 等公共包反而不可见——完成后 freeze 出
         requirements.txt。uv 缺失或引导失败时明确报错，不静默改装别处。
         """
-        import asyncio, threading
+        import asyncio
+        import threading
 
+        from core.deps import import_name_for
         from core.resource import deps as _deps
 
         tool_dir = _deps.resolve_tool_dir(tool_id)
@@ -1004,8 +1015,8 @@ FINAL CHECKLIST (verify before output):
 
         bootstrap_error = ""
         try:
-            uv = _deps.uv_bin()
             if not _deps.venv_exists(tool_dir):
+                _deps._check_install_allowed()
                 tool_py = tool_dir / "tool.py"
                 code_text = tool_py.read_text(encoding="utf-8") if tool_py.exists() else ""
                 all_mods = self._extract_imports(code_text) if code_text else []
@@ -1021,8 +1032,9 @@ FINAL CHECKLIST (verify before output):
                 try:
                     _deps.freeze_requirements(tool_dir)
                 except Exception:
-                    pass
+                    logger.debug("install_deps_stream 捕获异常", exc_info=True)
         except Exception as e:
+            logger.debug("install_deps_stream 捕获异常", exc_info=True)
             bootstrap_error = str(e)
 
         yield {"event": "deps_start", "deps": list(dependencies), "env": env_label}
@@ -1038,10 +1050,15 @@ FINAL CHECKLIST (verify before output):
             yield {"event": "deps_done", "data": {"python": exec_python, "results": results}}
             return
 
-        def _pip_worker(dep: str, output_queue: asyncio.Queue, extra_flags: list[str] | None = None):
+        loop = asyncio.get_running_loop()
+
+        def _pip_worker(uv, dep: str, output_queue: asyncio.Queue, extra_flags: list[str]):
             """在线程中执行 uv 安装，逐行推入 queue"""
-            parts = _deps.uv_pip_install_argv(uv, exec_python, dep) + (extra_flags or [])
+            def emit(kind, value):
+                loop.call_soon_threadsafe(output_queue.put_nowait, (kind, value))
+
             try:
+                parts = _deps.uv_pip_install_argv(uv, exec_python, dep) + extra_flags
                 proc = subprocess.Popen(
                     parts,
                     stdout=subprocess.PIPE,
@@ -1052,22 +1069,39 @@ FINAL CHECKLIST (verify before output):
                 for line in proc.stdout:
                     line = line.rstrip()
                     if line:
-                        output_queue.put_nowait(("line", line))
+                        emit("line", line)
                 proc.wait()
-                output_queue.put_nowait(("done", proc.returncode))
+                emit("done", proc.returncode)
+            except PermissionError as e:
+                emit("denied", str(e))
             except Exception as e:
-                output_queue.put_nowait(("error", str(e)))
+                logger.debug("_pip_worker 捕获异常", exc_info=True)
+                emit("error", str(e))
 
         results = []
         for dep in dependencies:
             dep = dep.strip()
             if not dep: continue
 
-            module_name = dep.split("==")[0].split(">=")[0].split("<=")[0].strip()
-
-            if self._is_installed(exec_python, module_name):
+            try:
+                installed = self._is_installed(exec_python, import_name_for(dep))
+            except (OSError, subprocess.SubprocessError) as exc:
+                failure = {"dep": dep, "env": env_label, "reason": str(exc)}
+                results.append({**failure, "success": False})
+                yield {"event": "dep_failed", **failure}
+                continue
+            if installed:
                 yield {"event": "dep_already", "dep": dep, "env": env_label}
                 results.append({"dep": dep, "success": True, "env": env_label, "already": True})
+                continue
+
+            try:
+                _deps._check_install_allowed()
+                uv = _deps.uv_bin()
+            except (PermissionError, RuntimeError) as exc:
+                failure = {"dep": dep, "env": env_label, "reason": str(exc)}
+                results.append({**failure, "success": False})
+                yield {"event": "dep_failed", **failure}
                 continue
 
             yield {"event": "dep_installing", "dep": dep, "env": env_label}
@@ -1080,7 +1114,7 @@ FINAL CHECKLIST (verify before output):
             for attempt in range(max_retries + 1):
                 q = asyncio.Queue()
                 all_output = ""
-                thread = threading.Thread(target=_pip_worker, args=(current_dep, q, extra_flags), daemon=True)
+                thread = threading.Thread(target=_pip_worker, args=(uv, current_dep, q, extra_flags), daemon=True)
                 thread.start()
 
                 # 从 queue 读取输出，短超时轮询 + 停止检查
@@ -1089,7 +1123,7 @@ FINAL CHECKLIST (verify before output):
                 PIP_TOTAL_TIMEOUT = 300  # pip 总超时 5 分钟
                 while True:
                     # 检查停止信号
-                    if not is_debug_running(tool_id):
+                    if stop_event is not None and not is_debug_running(tool_id):
                         all_output += "\n[已停止] 调试已停止\n"
                         retcode = -1
                         break
@@ -1111,15 +1145,20 @@ FINAL CHECKLIST (verify before output):
                         elif kind == "done":
                             retcode = data
                             break
+                        elif kind == "denied":
+                            all_output, retcode = data, -2
+                            break
                         elif kind == "error":
                             all_output += f"\n[错误] {data}\n"
                             retcode = -1
                             break
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         # 0.5 秒超时是正常的，继续循环检查停止信号
                         continue
 
                 thread.join(timeout=5)
+                if retcode == -2:
+                    break
                 if retcode == 0:
                     yield {"event": "pip_result", "ok": True, "output": all_output[-1000:]}
                     break
@@ -1154,7 +1193,7 @@ FINAL CHECKLIST (verify before output):
                 try:
                     _deps.freeze_requirements(tool_dir)
                 except Exception:
-                    pass
+                    logger.debug("install_deps_stream 捕获异常", exc_info=True)
                 yield {"event": "dep_installed", "dep": dep, "env": env_label}
             else:
                 results.append({"dep": dep, "success": False, "env": env_label, "reason": all_output[-300:]})
@@ -1205,7 +1244,7 @@ FINAL CHECKLIST (verify before output):
             if match:
                 return json.loads(match.group())
         except Exception:
-            pass
+            logger.debug("_llm_analyze_pip_error 捕获异常", exc_info=True)
         return {"reason": "未知错误", "suggestion": "", "adjusted_command": ""}
 
     # ── 调试日志写入 ──
@@ -1225,7 +1264,7 @@ FINAL CHECKLIST (verify before output):
                 log_file = log_dir / f"{tool_id}_{timestamp}.md"
 
                 lines = []
-                lines.append(f"# 自动调试日志\n")
+                lines.append("# 自动调试日志\n")
                 lines.append(f"- **工具**: {tool_id}")
                 lines.append(f"- **时间**: {timestamp}")
                 lines.append(f"- **结果**: {'成功' if success else '失败'}（共 {final_round} 轮）")
@@ -1235,29 +1274,29 @@ FINAL CHECKLIST (verify before output):
                 for i, entry in enumerate(entries):
                     r = entry["round"]
                     lines.append(f"## 第 {r} 轮\n")
-                    lines.append(f"### 执行结果\n")
+                    lines.append("### 执行结果\n")
                     # 脱敏：工具可能把 API Key 打印到 stdout，
                     # 直接落盘会让密钥长期留存在日志文件中。
                     lines.append(f"```\n{_scrub(entry['exec_result'])}\n```\n")
                     if entry.get("dep_feedback"):
-                        lines.append(f"### 依赖反馈\n")
+                        lines.append("### 依赖反馈\n")
                         lines.append(f"{entry['dep_feedback']}\n")
-                    lines.append(f"### 发送给 LLM 的 Prompt\n")
+                    lines.append("### 发送给 LLM 的 Prompt\n")
                     lines.append(f"```\n{_scrub(entry['prompt'])}\n```\n")
-                    lines.append(f"### LLM 返回\n")
+                    lines.append("### LLM 返回\n")
                     lines.append(f"```\n{_scrub(entry['response'])}\n```\n")
                     if i < len(entries) - 1:
                         lines.append("======================\n")
 
                 log_file.write_text("\n".join(lines), encoding="utf-8")
             except Exception:
-                pass  # 日志写入失败不阻塞调试流程
+                logger.debug("_write 捕获异常", exc_info=True)
 
         await asyncio.to_thread(_write)
 
     # ── 自动调试 ──
 
-    async def auto_debug_stream(self, spec_md: str, code: str, test_input: dict, tool_id: str, max_rounds: int = None, stop_event=None):
+    async def auto_debug_stream(self, spec_md: str, code: str, test_input: dict, tool_id: str, max_rounds: int | None = None, stop_event=None):
         """自动调试生成器：执行→LLM分析→改代码→再执行。
         stop_event: asyncio.Event，设置时中断调试。
         CancelledError: producer_task.cancel() 时抛出，立即退出。
@@ -1265,8 +1304,11 @@ FINAL CHECKLIST (verify before output):
         """
         import asyncio
 
+        from core.resource.registry.tool_registry import find_tool_entry
+
         if max_rounds is None:
             max_rounds = _debug_max_rounds()
+        max_rounds = debug_round_limit(find_tool_entry(tool_id), max_rounds)
 
         current_code = code
         set_debug_running(tool_id)
@@ -1373,7 +1415,7 @@ FINAL CHECKLIST (verify before output):
                 if stop_event:
                     _sw = asyncio.create_task(stop_event.wait())
                     stop_waiters.add(_sw)
-                done, pending = await asyncio.wait(
+                done, _pending = await asyncio.wait(
                     {exec_task} | stop_waiters, timeout=None,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
@@ -1385,7 +1427,7 @@ FINAL CHECKLIST (verify before output):
                     exec_task.cancel()
                     try:
                         await asyncio.wait_for(exec_task, timeout=2.0)
-                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                    except (TimeoutError, asyncio.CancelledError):
                         pass
                     yield {"event": "stopped", "round": round_num, "message": "用户手动停止调试（执行已中断）"}
                     return
@@ -1406,12 +1448,12 @@ FINAL CHECKLIST (verify before output):
                         try:
                             output_data = json.loads(line)
                             break
-                        except:
+                        except ValueError:
                             continue
                 if output_data is None:
                     try:
                         output_data = json.loads(stdout)
-                    except:
+                    except ValueError:
                         pass
                 if isinstance(output_data, dict) and output_data.get("status") == "success":
                     success = True
@@ -1479,7 +1521,8 @@ FINAL CHECKLIST (verify before output):
             # ── 构建本轮执行摘要（用于日志）──
             # 脱敏：以下内容会随 Prompt 发给第三方模型服务商，
             # 一旦 API Key 混入就无法撤回，因此必须在此拦截。
-            from core.security.secrets import redact_for_prompt as _redact, scrub_mapping as _scrub_mapping
+            from core.security.secrets import redact_for_prompt as _redact
+            from core.security.secrets import scrub_mapping as _scrub_mapping
 
             _safe_test_input = json.dumps(
                 _scrub_mapping(test_input), ensure_ascii=False, indent=2
@@ -1565,7 +1608,7 @@ stderr: {_safe_stderr}
                 token_q: asyncio.Queue = asyncio.Queue()
                 loop = asyncio.get_event_loop()
 
-                async def _collect_tokens():
+                async def _collect_tokens(fix_prompt=fix_prompt, token_q=token_q, _SENTINEL=_SENTINEL):
                     nonlocal llm_exception
                     try:
                         async for kind, token in self.llm.chat_stream_events(
@@ -1576,6 +1619,7 @@ stderr: {_safe_stderr}
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        logger.debug("_collect_tokens 捕获异常", exc_info=True)
                         llm_exception = exc
                     finally:
                         token_q.put_nowait(_SENTINEL)
@@ -1656,6 +1700,7 @@ stderr: {_safe_stderr}
                     get_task.cancel()
                 raise  # 继续向上传播
             except Exception as e:
+                logger.debug("_auto_debug_loop 捕获异常", exc_info=True)
                 yield {"event": "llm_error", "round": round_num, "message": f"LLM调用异常: {str(e)[:200]}"}
                 continue
 
@@ -1684,8 +1729,7 @@ stderr: {_safe_stderr}
                 code_text = code_text[len("```python"):]
             elif code_text.startswith("```"):
                 code_text = code_text[3:]
-            if code_text.endswith("```"):
-                code_text = code_text[:-3]
+            code_text = code_text.removesuffix("```")
             code_text = code_text.strip()
             if code_text.startswith("```") and code_text.count("```") == 2:
                 parts = code_text.split("```")

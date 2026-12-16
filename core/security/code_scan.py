@@ -105,6 +105,7 @@ def check_undeclared_imports(code: str, requirements_text: str | None) -> list[s
     requirements_text 为 None/空时，所有非 stdlib/非平台导入都算未声明。
     """
     import sys as _sys
+
     from core.resource.deps import pip_name
 
     try:
@@ -192,9 +193,16 @@ def _local_names(tree: ast.AST) -> set[str]:
     return names
 
 
-def scan_code(code: str) -> ScanResult:
+def scan_code(code: str, *, resource_id=None, trust_level="standard", manifest=None) -> ScanResult:
     """静态扫描代码，返回 ScanResult。语法错误本身作为 error 返回。"""
+    from core.security.trusted_boundary import approved_imports
+
     res = ScanResult()
+    try:
+        approved = approved_imports(resource_id, code, trust_level, manifest)
+    except PermissionError as exc:
+        res.errors.append(str(exc))
+        return res
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
@@ -205,12 +213,12 @@ def scan_code(code: str) -> ScanResult:
         if isinstance(node, ast.Import):
             for a in node.names:
                 top = a.name.split(".")[0]
-                if top in BANNED_IMPORTS:
+                if top in BANNED_IMPORTS and top not in approved:
                     res.errors.append(
                         f"第 {node.lineno} 行：禁止 import {a.name}（安全约束）")
         elif isinstance(node, ast.ImportFrom) and node.module:
             top = node.module.split(".")[0]
-            if top in BANNED_IMPORTS:
+            if top in BANNED_IMPORTS and top not in approved:
                 res.errors.append(
                     f"第 {node.lineno} 行：禁止 from {node.module} import …（安全约束）")
                 continue

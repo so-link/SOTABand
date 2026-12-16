@@ -11,6 +11,7 @@ GET /api/agent/{id}/export），内存打包、不落服务器磁盘。
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from datetime import datetime
 
@@ -41,7 +42,7 @@ def _deps_report(tool_id: str) -> dict:
             "python": info.get("python", ""),
             "env": info.get("env", ""),
         }
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 可选体检不能阻止导入
         # 体检失败不阻塞导入，前端按"未知"处理
         return {"missing": [], "install": [], "pairs": [], "satisfied": [],
                 "error": str(e)}
@@ -58,7 +59,10 @@ def _ensure_in_workspace(tool_id: str, name: str, tags: list[str] | None) -> Non
         # 本地 tool_routes 用「读-改-写锁 + 原子写」保护 workspace 清单：
         # 必须持锁操作，否则导入写清单会与用户的加载/移除操作互相覆盖。
         from app.api.routes.tool_routes import (
-            _WORKSPACE_LOCK, _read_workspace_locked, _write_workspace_locked)
+            _WORKSPACE_LOCK,
+            _read_workspace_locked,
+            _write_workspace_locked,
+        )
         with _WORKSPACE_LOCK:
             items = _read_workspace_locked()
             if any(t.get("id") == tool_id for t in items):
@@ -71,8 +75,7 @@ def _ensure_in_workspace(tool_id: str, name: str, tags: list[str] | None) -> Non
             })
             _write_workspace_locked(items)
     except Exception:
-        # 工具空间清单写失败不影响导入本身（可从工具仓库手动加载）
-        pass
+        logging.getLogger(__name__).warning("工具清单更新失败", exc_info=True)
 
 
 @router.get("/info")
@@ -91,7 +94,7 @@ async def migrate_info():
 
 @router.post("/tool/import-upload")
 async def import_tool_upload(
-    file: UploadFile = File(...),
+    file: UploadFile = File(...),  # noqa: B008 - FastAPI 文件声明
     overwrite: bool = Form(False),
 ):
     """上传 `.sotatool.zip` 直接导入（跨机器搬运最常见的方式）。"""
@@ -129,7 +132,7 @@ def _agent_deps_report(agent_id: str) -> dict:
             "python": info.get("python", ""),
             "env": info.get("env", ""),
         }
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 可选体检不能阻止导入
         return {"missing": [], "install": [], "pairs": [], "satisfied": [], "error": str(e)}
 
 
@@ -147,7 +150,7 @@ _DEP_SPEC_RE = re.compile(
 
 @router.post("/agent/{agent_id}/install-deps")
 async def install_agent_deps(agent_id: str, req: dict,
-                             _su=Depends(require_superuser)):
+                             _su=Depends(require_superuser)):  # noqa: B008 - FastAPI 鉴权依赖
     """把 Agent 的 Python 依赖装进它的执行环境（项目 venv）。限超管。
 
     不能复用工具安装器：ToolCodeBuilder.install_deps 会把 agent_id 当成
@@ -172,7 +175,7 @@ async def install_agent_deps(agent_id: str, req: dict,
             raise HTTPException(400, f"依赖规格不被允许: {d!r}（仅支持「包名[extras] + 版本约束」）")
 
     from core.migration.agent_bundle import _agent_python
-    from core.resource.deps import uv_bin, uv_pip_install_argv
+    from core.resource.deps import _check_install_allowed, uv_bin, uv_pip_install_argv
 
     python_exe = _agent_python()
 
@@ -186,21 +189,25 @@ async def install_agent_deps(agent_id: str, req: dict,
             "sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)"
         )
         try:
-            r = subprocess.run([python_exe, "-c", probe, mod],
+            r = subprocess.run([python_exe, "-c", probe, mod], check=False,
                                capture_output=True, text=True, timeout=30)
             if r.returncode == 0:
                 return {"dep": dep, "success": True, "already": True}
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"dep": dep, "success": False, "reason": str(exc)}
         try:
-            uv = uv_bin()
-        except RuntimeError as e:
+            _check_install_allowed()
+            argv = uv_pip_install_argv(uv_bin(), python_exe, dep)
+        except (PermissionError, RuntimeError) as e:
             return {"dep": dep, "success": False, "reason": str(e)}
-        proc = subprocess.run(
-            uv_pip_install_argv(uv, python_exe, dep),
-            capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=1800,
-        )
+        try:
+            proc = subprocess.run(
+                argv, check=False,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=1800,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"dep": dep, "success": False, "reason": str(exc)}
         if proc.returncode == 0:
             return {"dep": dep, "success": True}
         tail = (proc.stdout or "") + (proc.stderr or "")
@@ -212,7 +219,7 @@ async def install_agent_deps(agent_id: str, req: dict,
 
 @router.post("/agent/import-upload")
 async def import_agent_upload(
-    file: UploadFile = File(...),
+    file: UploadFile = File(...),  # noqa: B008 - FastAPI 文件声明
     overwrite: bool = Form(False),
 ):
     """上传 `.sotaagent.zip` 直接导入。"""

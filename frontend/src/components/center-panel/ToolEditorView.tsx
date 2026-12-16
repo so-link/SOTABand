@@ -1,3 +1,4 @@
+import { ToolGovernance } from './GovernancePanel'
 import { useState, useEffect, useRef, useCallback, type KeyboardEvent } from 'react'
 import { Highlight, themes } from 'prism-react-renderer'
 import { createPortal } from 'react-dom'
@@ -14,7 +15,7 @@ import { Card, CardBody } from '@/components/ui/card'
 
 import { useUIStore } from '@/stores/ui-store'
 import { useResourceStore } from '@/stores/resource-store'
-import { useToolEditorStore, DRAFT_TOOL_ID } from '@/stores/tool-editor-store'
+import { useToolEditorStore, DRAFT_TOOL_ID, singleTestOnly } from '@/stores/tool-editor-store'
 import { useTabIndent } from '@/hooks/use-tab-indent'
 import { useSaveShortcut } from '@/hooks/use-save-shortcut'
 import { useStickToBottom } from '@/hooks/use-stick-to-bottom'
@@ -228,6 +229,11 @@ export function ToolEditorView() {
         )}
       </div>
 
+      {store.step !== 4 && <ToolGovernance
+        value={store.governance}
+        draft={store.boundsDraft}
+        onChange={store.setGovernance}
+      />}
       <div className="flex-1 min-h-0 overflow-auto p-4">
         {store.step === 1 && <Step1 />}
         {store.step === 2 && <Step2 />}
@@ -1129,7 +1135,8 @@ function Step2() {
 function Step3() {
   const { generatedCode, params, modes, selectedMode, setSelectedMode, testInputs, testOutput, registerTool, runTest, stopTest, autoDebug, stopAutoDebug,
           setStep, isGenerating, isTesting, isAutoDebugging, error, debugRounds, debugStream, setTestInput,
-          setGeneratedCode, baselineCode, stopGeneration, reasoningStream } = useToolEditorStore()
+          setGeneratedCode, baselineCode, stopGeneration, reasoningStream, editingToolId, governance, baselineGovernance } = useToolEditorStore()
+  const singleOnly = singleTestOnly(editingToolId, governance, baselineGovernance)
   const logEndRef = useRef<HTMLDivElement>(null)
   const fileInputRefs = useRef<Map<string, HTMLInputElement>>(new Map())
   // 导师分支的行号/可编辑代码 ref 已随代码区统一为"手工微调切换 + Highlight 预览"而移除
@@ -1367,7 +1374,8 @@ function Step3() {
                 {isAutoDebugging ? (
                   <Button variant="danger" size="sm" onClick={stopAutoDebug}><XCircle className="h-3.5 w-3.5" /> 停止调试</Button>
                 ) : (
-                  <Button size="sm" onClick={handleAutoDebug} disabled={isTesting || isAutoDebugging}
+                  <Button size="sm" onClick={handleAutoDebug} disabled={isTesting || isAutoDebugging || singleOnly}
+                    title={singleOnly ? '受控或不可重试的草稿仅支持单次测试' : undefined}
                     className="bg-amber-600 hover:bg-amber-700"><Rocket className="h-3.5 w-3.5" /> 自动调试
                   </Button>
                 )}

@@ -117,7 +117,7 @@ function describeCron(cron: string): string {
 }
 
 /** 把已保存的 cron 反解回预设表单；不能反解则落到 custom */
-function parseCronToForm(cron: string) {
+function parseCronToForm(cron: string): { freq: Freq; hour: number; minute: number; dow: string; dom: number; everyN: number; custom: string } {
   const p = cron.trim().split(/\s+/)
   const base = { freq: 'custom' as Freq, hour: 9, minute: 0, dow: '1', dom: 1, everyN: 15, custom: cron }
   if (p.length !== 5) return base

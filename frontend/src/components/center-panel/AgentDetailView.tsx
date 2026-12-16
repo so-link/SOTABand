@@ -1,3 +1,5 @@
+import { agentDefaults, type AgentGovernanceMeta } from '@/types/resources'
+import { AgentGovernance } from './GovernancePanel'
 import { useState, useEffect, useRef } from 'react'
 import {
   Bot, Send, Play, Square, RefreshCw, Loader2, FileText, FileCode, X, Pencil, Save, Eraser, Database, Download, History, GitBranch,
@@ -124,6 +126,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
   const [testing, setTesting] = useState(false)
 
   // Detail panels state
+  const [governance, setGovernance] = useState<AgentGovernanceMeta>(agentDefaults)
   const [specMd, setSpecMd] = useState('')
   const [code, setCode] = useState('')
   const [demandMd, setDemandMd] = useState('')
@@ -186,6 +189,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
       .then((data) => {
         setSpecMd(data.spec_md || '')
         setCode(data.code || '')
+        setGovernance(data.governance ?? agentDefaults)
         setDetailSource(data.source || null)
         if (data.has_demand) {
           setHasDemand(true)
@@ -571,6 +575,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
     }
     // 带齐现有 MD/代码，从「审阅」步进入，避免被迫重走需求描述流程
     useAgentEditorStore.getState().prefillFromAgent({
+      governance,
       agentId: agent.id,
       agentName: agent.name || agent.id,
       description: demandMd || agent.name || agent.id,
@@ -597,6 +602,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
         ? { ...prev, has_copy: false, forked: false, upstream_changed: false }
         : prev)
       const data = await (await fetch(`${BASE_URL}/api/agent/${agent.id}`)).json()
+      setGovernance(data.governance ?? agentDefaults)
       setSpecMd(data.spec_md || '')
       setCode(data.code || '')
       setDraftCode(data.code || '')
@@ -1117,6 +1123,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
         </div>
       </div>
 
+      <AgentGovernance value={governance} />
       {/* Content area */}
       <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-auto p-4 relative">
         {activeTab === 'versions' && hasCode ? (

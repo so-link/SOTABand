@@ -630,14 +630,12 @@ function FileOutput({ data }: { data: Record<string, unknown> }) {
   const ext = fileName.slice(fileName.lastIndexOf('.')).toLowerCase()
   const isAudio = AUDIO_EXTENSIONS.includes(ext)
 
-  if (!fileId) return <p className="text-[13px] text-maia-text-muted">文件已不可用（旧卡片，无文件凭证）</p>
-
   // 供 <a href> 直链/点击下载使用：追加 auth_token（fetch 走头注入，参数无害）
-  const downloadUrl = authedUrl(fileUrl(fileId))
+  const downloadUrl = fileId ? authedUrl(fileUrl(fileId)) : ''
 
   // 音频文件通过 fetch → Blob → ObjectURL 加载，避免跨域和 Range 请求问题
   useEffect(() => {
-    if (!isAudio) return
+    if (!isAudio || !downloadUrl) return
     let cancelled = false
     setLoading(true)
     fetch(downloadUrl)
@@ -656,6 +654,8 @@ function FileOutput({ data }: { data: Record<string, unknown> }) {
       })
     return () => { cancelled = true }
   }, [downloadUrl, isAudio])
+
+  if (!fileId) return <p className="text-[13px] text-maia-text-muted">文件已不可用（旧卡片，无文件凭证）</p>
 
   return (
     <div className="mt-2 rounded-lg border border-maia-border overflow-hidden">

@@ -1,6 +1,12 @@
+import { toolDefaults, type ToolGovernanceMeta } from '@/types/resources'
+import { useResourceStore } from './resource-store'
 import { create } from 'zustand'
-import { toolApi, type ClarifyQuestion, type RefineSpecChatResult } from '@/services/api/tool'
+import { isControlledTool, toolApi, type ClarifyQuestion, type RefineSpecChatResult } from '@/services/api/tool'
 import { confirmDialog } from '@/components/ui/confirm-dialog'
+
+export function singleTestOnly(id: string | null, meta: ToolGovernanceMeta, saved: ToolGovernanceMeta) {
+  return (isControlledTool(meta) || !meta.retryable) && (!id || (!isControlledTool(saved) && saved.retryable))
+}
 
 export type EditorStep = 1 | 2 | 3 | 4
 
@@ -116,6 +122,11 @@ export interface DebugRound {
 }
 
 interface ToolEditorState {
+  governance: ToolGovernanceMeta
+  baselineGovernance: ToolGovernanceMeta
+  boundsDraft: string | null
+  governanceError: string
+  setGovernance: (value: ToolGovernanceMeta, error?: string, boundsDraft?: string | null) => void
   step: EditorStep
   description: string
   referenceCode: string
@@ -246,6 +257,7 @@ interface ToolEditorState {
   hasUnsavedChanges: () => boolean
   /** 编辑一个已发布的工具：带齐现有 MD/代码，从「审阅」步（step 2）开始 */
   prefillFromTool: (opts: {
+    governance?: ToolGovernanceMeta
     toolId: string
     toolName: string
     description: string
@@ -263,7 +275,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   params: [], modes: [], selectedMode: '', testInputs: {}, testOutput: null, registeredId: null,
   isGenerating: false, genStatus: '', isTesting: false, isAutoDebugging: false, abortController: null, testAbortController: null, error: null,
   debugRounds: [], debugStream: '', reasoningStream: '', generationAbort: null,
-  editingToolId: null, editingToolName: '', baselineCode: '', baselineMd: '',
+  editingToolId: null, editingToolName: '', baselineCode: '', baselineMd: '', governance: toolDefaults, baselineGovernance: toolDefaults, governanceError: '', boundsDraft: null,
   baselineDescription: '', baselineReference: '',
   saveState: 'idle', saveError: null,
   clarifyRounds: [], clarifyMaxRounds: 3, clarifyTimeoutMs: 210_000,
@@ -278,6 +290,10 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   // notifyEdit 仍保留给非 setter 的改动路径（如程序化改写代码）使用。
   setDescription: (text) => { set({ description: text }); get().notifyEdit() },
   setReferenceCode: (code) => { set({ referenceCode: code }); get().notifyEdit() },
+  setGovernance: (governance, governanceError = '', boundsDraft = get().boundsDraft) => {
+    set({ governance, governanceError, boundsDraft })
+    get().notifyEdit()
+  },
   setGeneratedMd: (md) => { set({ generatedMd: md }); get().notifyEdit() },
   setGeneratedCode: (code) => { set({ generatedCode: code }); get().notifyEdit() },
   setTags: (tags) => set({ tags }),
@@ -354,7 +370,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     if (!s.editingToolId) return { step1: false, spec: false, code: false }
     return {
       step1: s.description !== s.baselineDescription || s.referenceCode !== s.baselineReference,
-      spec: s.generatedMd !== s.baselineMd,
+      spec: s.generatedMd !== s.baselineMd || !!s.governanceError || JSON.stringify(s.governance) !== JSON.stringify(s.baselineGovernance),
       code: s.generatedCode !== s.baselineCode,
     }
   },
@@ -395,9 +411,12 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
         return
       }
       if (part === 'spec') {
-        if (!d.spec || !s.generatedMd.trim()) return
-        await toolApi.saveSpec(toolId, s.generatedMd, true)
-        set({ baselineMd: s.generatedMd })
+        if (!d.spec) return
+        if (!s.generatedMd.trim() && s.baselineMd.trim()) throw new Error('文档内容不能为空')
+        if (s.governanceError) throw new Error(s.governanceError)
+        await toolApi.saveSpec(toolId, s.generatedMd, s.generatedMd !== s.baselineMd, s.governance)
+        void useResourceStore.getState().fetchToolsFromApi()
+        set({ baselineMd: s.generatedMd, baselineGovernance: s.governance })
         settle()
         return
       }
@@ -437,9 +456,12 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
       }
     } catch (e) { errs.push(`需求描述: ${String(e)}`) }
     try {
-      if (d.spec && md.trim()) {
-        await toolApi.saveSpec(toolId, md, true)
-        set({ baselineMd: md })
+      if (d.spec) {
+        if (!md.trim() && s.baselineMd.trim()) throw new Error('文档内容不能为空')
+        if (s.governanceError) throw new Error(s.governanceError)
+        await toolApi.saveSpec(toolId, md, s.generatedMd !== s.baselineMd, s.governance)
+        void useResourceStore.getState().fetchToolsFromApi()
+        set({ baselineMd: md, baselineGovernance: s.governance })
       }
     } catch (e) { errs.push(`文档: ${String(e)}`) }
     try {
@@ -466,7 +488,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     step: 1, description: text, referenceCode: refCode || '', generatedMd: '', generatedCode: '', tags: [],
     testInputs: {}, testOutput: null, registeredId: null, error: null,
     debugRounds: [], debugStream: '', params: [], modes: [], selectedMode: '',
-    editingToolId: null, editingToolName: '', baselineCode: '', baselineMd: '',
+    editingToolId: null, editingToolName: '', baselineCode: '', baselineMd: '', governance: toolDefaults, baselineGovernance: toolDefaults, governanceError: '', boundsDraft: null,
     baselineDescription: '', baselineReference: '',
   saveState: 'idle', saveError: null,
   clarifyRounds: [], clarifyMaxRounds: 3, clarifyBase: splitClarifyBlock(text).base, clarifyFailed: false, clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
@@ -476,7 +498,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
 
   // 编辑已发布工具：保留现有 MD 与代码，直接从 step 2（审阅）开始，
   // 避免每次微调都被迫从「重新描述需求」走一遍。
-  prefillFromTool: ({ toolId, toolName, description, specMd, code, tags = [], params = [], referenceCode = '' }) => {
+  prefillFromTool: ({ governance = toolDefaults, toolId, toolName, description, specMd, code, tags = [], params = [], referenceCode = '' }) => {
     const inputs: Record<string, string> = {}
     params.forEach((p) => { inputs[p.name] = p.default || '' })
     set({
@@ -490,7 +512,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
       generatedMd: specMd,
       generatedCode: code,
       baselineCode: code,
-      baselineMd: specMd,
+      baselineMd: specMd, governance, baselineGovernance: governance, governanceError: '', boundsDraft: null,
       tags,
       params,
       testInputs: inputs,
@@ -517,7 +539,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     isGenerating: false, genStatus: '', isTesting: false, isAutoDebugging: false,
     error: null, debugRounds: [], debugStream: '', params: [], modes: [], selectedMode: '',
     reasoningStream: '', generationAbort: null,
-    editingToolId: null, editingToolName: '', baselineCode: '', baselineMd: '',
+    editingToolId: null, editingToolName: '', baselineCode: '', baselineMd: '', governance: toolDefaults, baselineGovernance: toolDefaults, governanceError: '', boundsDraft: null,
   baselineDescription: '', baselineReference: '',
   saveState: 'idle', saveError: null,
   clarifyRounds: [], clarifyMaxRounds: 3, clarifyBase: '', clarifyFailed: false, clarifyFor: '', isClarifying: false, clarifyError: null, clarifyNotice: '',
@@ -954,14 +976,14 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   },
 
   runTest: async (files?: File[]) => {
-    const { generatedMd, generatedCode, testInputs, selectedMode } = get()
+    const { generatedMd, generatedCode, testInputs, selectedMode, editingToolId } = get()
     if (!generatedCode.trim()) return
     const controller = new AbortController()
     set({ isTesting: true, testAbortController: controller, error: null, testOutput: null })
     try {
       // 多模式：把选中的 mode 合并进测试参数
       const inputs = selectedMode ? { ...testInputs, mode: selectedMode } : testInputs
-      const result = await toolApi.testWithInput(generatedMd, generatedCode, inputs, files, controller.signal)
+      const result = await toolApi.testWithInput(generatedMd, generatedCode, inputs, files, controller.signal, editingToolId)
       set({ testOutput: result, isTesting: false, testAbortController: null })
     } catch (e) {
       if ((e as Error).name === 'AbortError') {
@@ -979,8 +1001,12 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   },
 
   autoDebug: async (files?: File[]) => {
-    const { generatedMd, generatedCode, testInputs, selectedMode } = get()
+    const { generatedMd, generatedCode, testInputs, selectedMode, editingToolId } = get()
     if (!generatedCode.trim()) return
+    if (singleTestOnly(editingToolId, get().governance, get().baselineGovernance)) {
+      set({ error: '请先保存治理配置或使用单次测试' })
+      return
+    }
 
     const controller = new AbortController()
     set({ isAutoDebugging: true, abortController: controller, error: null, debugRounds: [], debugStream: '' })
@@ -1134,7 +1160,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
             set({ isAutoDebugging: false, abortController: null })
             break
         }
-      })
+      }, controller.signal, editingToolId)
     } catch (e) {
       // 异常退出时也调用 stop 端点，确保后台停止
       if ((e as Error).name === 'AbortError') {
@@ -1143,18 +1169,18 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
         set({ error: String(e), isAutoDebugging: false, abortController: null })
       }
       // 调用后端 stop 端点确保后台也停止
-      if (generatedMd) {
-        toolApi.stopAutoDebug(generatedMd).catch(() => {})
+      if (editingToolId || generatedMd) {
+        toolApi.stopAutoDebug(generatedMd, editingToolId).catch(() => {})
       }
     }
   },
 
   stopAutoDebug: () => {
-    const { abortController, generatedMd } = get()
+    const { abortController, generatedMd, editingToolId } = get()
     if (abortController) abortController.abort()
     // 同时调用后端 stop 端点（即使 SSE 连接已断开也能可靠停止）
-    if (generatedMd) {
-      toolApi.stopAutoDebug(generatedMd).catch(() => {})
+    if (editingToolId || generatedMd) {
+      toolApi.stopAutoDebug(generatedMd, editingToolId).catch(() => {})
     }
     set({ isAutoDebugging: false, abortController: null })
   },
@@ -1164,10 +1190,10 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     if (!generatedMd.trim()) return
     set({ isGenerating: true, error: null })
     try {
-      const result = await toolApi.register(generatedMd, generatedCode, testInputs, get().description, referenceCode, tags)
+      if (get().governanceError) throw new Error(get().governanceError)
+      const result = await toolApi.register(generatedMd, generatedCode, testInputs, get().description, referenceCode, tags, get().governance)
       set({ registeredId: result.tool_id, step: 4, isGenerating: false })
       // 刷新资源列表
-      const { useResourceStore } = await import('@/stores/resource-store')
       useResourceStore.getState().fetchToolsFromApi()
       // 自动加入工具空间
       const { useWorkspaceToolStore } = await import('@/stores/workspace-tool-store')

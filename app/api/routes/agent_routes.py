@@ -2,26 +2,32 @@
 
 import asyncio
 import json
+import logging
 import re
 import time
 from datetime import date
 from pathlib import Path
 from urllib.parse import quote
+
 from fastapi import APIRouter, Form, HTTPException
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.schemas.agent_schemas import (
-    GenerateSpecRequest,
-    GenerateCodeRequest,
-    RegisterAgentRequest,
     AgentExecuteRequest,
+    GenerateCodeRequest,
+    GenerateSpecRequest,
+    RegisterAgentRequest,
 )
+from core.agent.factory import agent_factory
 from core.llm.client import create_gen_llm_client
 from core.resource.builder.agent_builder import AgentCodeBuilder
+from core.resource.governance import AgentGovernanceMeta, registration
 from core.resource.registry.agent_registry import AgentRegistry
-from core.agent.factory import agent_factory
 from core.user_context import get_current_user_id
+
+logger = logging.getLogger(__name__)
+
 
 router = APIRouter()
 builder = AgentCodeBuilder()
@@ -349,6 +355,7 @@ async def generate_spec(req: GenerateSpecRequest):
                 {"spec_md": spec_md, "ref_warnings": ref_warnings}, ensure_ascii=False)}
 
         except Exception as exc:
+            logger.debug("event_stream 捕获异常", exc_info=True)
             if isinstance(exc, HTTPException):
                 detail = exc.detail
             else:
@@ -453,7 +460,7 @@ async def generate_code(req: GenerateCodeRequest):
                 try:
                     kind, token = await asyncio.wait_for(event_q.get(), timeout=0.5)
                     yield {"event": kind, "data": json.dumps({"token": token}, ensure_ascii=False)}
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue
 
             code = await build_task
@@ -467,6 +474,7 @@ async def generate_code(req: GenerateCodeRequest):
             yield {"event": "done", "data": json.dumps({"code": code, "sandbox_results": sandbox}, ensure_ascii=False, default=str)}
 
         except Exception as exc:
+            logger.debug("event_stream 捕获异常", exc_info=True)
             if isinstance(exc, HTTPException):
                 detail = exc.detail
             else:
@@ -522,7 +530,6 @@ async def agent_auto_debug(
         spec = {"raw_md": spec_md, "id": agent_id, "name": agent_name, "role": role}
         code = await builder.build(spec)
 
-    from core.resource.builder.agent_builder import stop_debug
 
     stop_event = asyncio.Event()
     queue: asyncio.Queue = asyncio.Queue()
@@ -552,7 +559,7 @@ async def agent_auto_debug(
             producer_task.cancel()
             try:
                 await asyncio.wait_for(producer_task, timeout=5.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+            except (TimeoutError, asyncio.CancelledError):
                 pass
 
     return EventSourceResponse(event_stream())
@@ -657,19 +664,6 @@ async def register_agent(req: RegisterAgentRequest):
             agent_id = line.split(":", 1)[1].strip()
             break
 
-    if req.code.strip():
-        from core.security.code_scan import scan_code
-        scan = scan_code(req.code)
-        if not scan.ok:
-            raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
-        # core API 约束线（review）：按 review_mode 灰度；Agent 此前只接了
-        # code_scan，导致写固定用户目录/工具目录的代码可直接落库。
-        from core.security.review import gate as _review_gate
-        _blocks, _ = _review_gate(req.code, agent_id)
-        if _blocks:
-            raise HTTPException(400, "代码安全审查未通过：\n" + "\n".join(
-                f"- {v.message}（第 {v.line} 行）" for v in _blocks))
-
     # agent_id 直接拼进 implementations/<id> 目录，必须拒绝 "../" 等路径穿越
     from core.resource import paths as _paths
     if not _paths.is_valid_resource_id(agent_id):
@@ -682,6 +676,22 @@ async def register_agent(req: RegisterAgentRequest):
         from app.api.deps import ensure_can_touch_builtin
         ensure_can_touch_builtin(_prev.get("source"), action="覆盖")
 
+    data = registration(spec_md, req.governance, AgentGovernanceMeta, _prev)
+    spec_md = data["raw_md"]
+    if req.code.strip():
+        from core.security.trusted_boundary import scan_registered
+
+        scan = scan_registered(req.code,agent_id,data.get("governance"))
+        if not scan.ok:
+            raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
+        # core API 约束线（review）：按 review_mode 灰度；Agent 此前只接了
+        # code_scan，导致写固定用户目录/工具目录的代码可直接落库。
+        from core.security.review import gate as _review_gate
+        _blocks, _ = _review_gate(req.code, agent_id)
+        if _blocks:
+            raise HTTPException(400, "代码安全审查未通过：\n" + "\n".join(
+                f"- {v.message}（第 {v.line} 行）" for v in _blocks))
+
     # 从 MD 中的【【工具名】】引用解析依赖工具 ID。
     # 旧实现从未写入 required_tools，导致所有引用工具的 Agent 在界面上
     # 都显示为「通用任务」（tools 恒为空）。
@@ -691,6 +701,7 @@ async def register_agent(req: RegisterAgentRequest):
             if tr.get("id") and tr["id"] not in tool_ids:
                 tool_ids.append(tr["id"])
     except Exception:
+        logger.debug("register_agent 捕获异常", exc_info=True)
         tool_ids = []
 
     # 可见性按创建者身份决定：系统身份（act-as 令牌）建的供全员使用，
@@ -701,6 +712,7 @@ async def register_agent(req: RegisterAgentRequest):
 
     visibility = VISIBILITY_PUBLIC if is_system_identity() else VISIBILITY_PRIVATE
     resource = {
+        "governance": data.get("governance"),
         "id": agent_id,
         "name": req.agent_name,
         "version": req.version,
@@ -808,6 +820,7 @@ def _maybe_generate_api_doc(agent_id: str) -> None:
         impl_dir.mkdir(parents=True, exist_ok=True)
         (impl_dir / "api.md").write_text(md, encoding="utf-8")
     except Exception as e:
+        logger.debug("_maybe_generate_api_doc 捕获异常", exc_info=True)
         import logging
         logging.getLogger("sotaband").warning(f"生成 API 文档失败 ({agent_id}): {e}")
 
@@ -849,20 +862,26 @@ async def get_agent(agent_id: str):
 
 class SaveSpecRequest(BaseModel):
     """保存 Agent MD 规范文档请求"""
+    governance: AgentGovernanceMeta | None = None
     spec_md: str
 
 
 @router.post("/{agent_id}/save-spec")
 async def save_agent_spec(agent_id: str, req: SaveSpecRequest):
-    """保存手工编辑后的 MD 规范文档"""
+    """保存规范。空文档只接受显式治理更新，正文与文件保持不变。"""
     entry = await _visible_agent(agent_id)
     # 就地写回命中的层：内置版本仅超级管理员可改，普通用户先 fork
     from app.api.deps import ensure_can_touch_builtin
     ensure_can_touch_builtin(entry.get("source"), action="修改")
     if not req.spec_md.strip():
+        # 旧资源可能只有注册表条目。仅更新治理元数据，保留磁盘上的文档。
+        if req.governance is not None:
+            await registry.update(agent_id, {"governance": req.governance.model_dump()})
+            return {"saved": agent_id}
         raise HTTPException(400, "文档内容不能为空")
 
-    await registry.update(agent_id, {"raw_md": req.spec_md})
+    updates = registration(req.spec_md, req.governance or entry.get("governance"), AgentGovernanceMeta, entry)
+    await registry.update(agent_id, updates)
     # 优先写回原位置（内置资源就地更新）；不存在则写私有目录
     spec_path = _locate_agent_spec_path(agent_id) or (registry._get_spec_dir() / f"{agent_id}.md")
     impl_dir = _locate_agent_impl_dir(agent_id) or (registry._get_impl_dir() / agent_id)
@@ -870,9 +889,9 @@ async def save_agent_spec(agent_id: str, req: SaveSpecRequest):
     for p in (spec_path, impl_dir / "spec.md"):
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(req.spec_md, encoding="utf-8")
+            p.write_text(updates["raw_md"], encoding="utf-8")
         except Exception:
-            pass
+            logger.debug("save_agent_spec 捕获异常", exc_info=True)
     return {"saved": agent_id}
 
 
@@ -891,8 +910,9 @@ async def save_agent_code(agent_id: str, req: SaveCodeRequest):
     if not req.code.strip():
         raise HTTPException(400, "代码不能为空")
 
-    from core.security.code_scan import scan_code
-    scan = scan_code(req.code)
+    from core.security.trusted_boundary import scan_registered
+
+    scan = scan_registered(req.code, agent_id, entry.get("governance"))
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
     from core.security.review import gate as _review_gate
@@ -935,7 +955,7 @@ def _agent_version_diff(store, code: str, seq: int) -> str:
     try:
         current = store.code_path.read_text(encoding="utf-8")
     except Exception:
-        pass
+        logger.debug("_agent_version_diff 捕获异常", exc_info=True)
     return "".join(difflib.unified_diff(
         current.splitlines(keepends=True),
         code.splitlines(keepends=True),
@@ -1021,8 +1041,9 @@ async def rollback_agent_version(agent_id: str, seq: int):
         raise HTTPException(404, str(e))
 
     # 历史代码可能早于当前安全规则：回滚同样过两道闸门（enforce 下拒绝）
-    from core.security.code_scan import scan_code
-    scan = scan_code(code)
+    from core.security.trusted_boundary import scan_registered
+
+    scan = scan_registered(code, agent_id, entry.get("governance"))
     if not scan.ok:
         raise HTTPException(400, "历史版本未通过静态安全审查：\n" + "\n".join(scan.errors))
     from core.security.review import gate as _review_gate
@@ -1101,6 +1122,7 @@ async def get_agent_fork_status(agent_id: str):
             base_available = bool(diff.get("base_available"))
             upstream_changed = any(f.get("upstream_changed") for f in diff["files"])
         except Exception:
+            logger.debug("get_agent_fork_status 捕获异常", exc_info=True)
             up_root = _fork.upstream_root("agents", agent_id)
             if forked_from.get("builtin_hash") and up_root is not None:
                 upstream_changed = (
@@ -1324,7 +1346,9 @@ async def sync_spec_from_code(agent_id: str, req: SyncSpecRequest):
     # 落盘：更新 registry 的 raw_md 与 spec 目录下的两份文档。
     # 必须就地写回原位置：读按「内置 + 私有」顺序检索，写若固定落私有目录，
     # 内置 Agent 同步出来的新文档就会被内置那份遮蔽（表现为同步没生效）。
-    await registry.update(agent_id, {"raw_md": cleaned})
+    updates = registration(cleaned, entry.get("governance"), AgentGovernanceMeta, entry)
+    cleaned = updates["raw_md"]
+    await registry.update(agent_id, updates)
     spec_path = _locate_agent_spec_path(agent_id) or (registry._get_spec_dir() / f"{agent_id}.md")
     impl_dir = _locate_agent_impl_dir(agent_id) or (registry._get_impl_dir() / agent_id)
     for p in (spec_path, impl_dir / "spec.md"):
@@ -1332,7 +1356,7 @@ async def sync_spec_from_code(agent_id: str, req: SyncSpecRequest):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(cleaned, encoding="utf-8")
         except Exception:
-            pass
+            logger.debug("sync_spec_from_code 捕获异常", exc_info=True)
 
     return {"spec_md": cleaned}
 
@@ -1352,7 +1376,7 @@ async def agent_status(agent_id: str):
 @router.post("/{agent_id}/start")
 async def start_agent(agent_id: str):
     """启动 Agent 子进程"""
-    entry = await _visible_agent(agent_id)
+    await _visible_agent(agent_id)
 
     # 实现路径交由 agent_factory 在「内置 + 私有」资源根中自动检索，
     # 不在此硬编码（否则私有目录中的 Agent 无法启动）。
@@ -1368,8 +1392,7 @@ async def execute_agent(agent_id: str, req: AgentExecuteRequest):
 
     import json as _json
 
-    from core.observability import task_history
-    from core.observability import chat_store
+    from core.observability import chat_store, task_history
     task_id = task_history.start(
         agent_id, req.content if isinstance(req.content, str) else str(req.content),
         agent_name=_entry.get("name", ""))
@@ -1413,7 +1436,7 @@ async def execute_agent(agent_id: str, req: AgentExecuteRequest):
             try:
                 chat_store.append_message(persist_sid, agent_id, "agent", text, reply_cards)
             except Exception:
-                pass  # 落库失败不影响流式返回
+                logger.debug("_persist_reply 捕获异常", exc_info=True)
 
         try:
             # 执行身份取当前登录用户：子进程据此设 SOTABAND_USER_ID，
@@ -1442,8 +1465,8 @@ async def execute_agent(agent_id: str, req: AgentExecuteRequest):
                 }
             _persist_reply()
         except Exception as e:
-            import traceback, logging
-            logging.getLogger("sotaband").error(f"Agent {agent_id} 执行异常: {e}", exc_info=True)
+            import logging
+            logging.getLogger("sotaband").exception("Agent %s 执行异常",agent_id)
             if not task_finished:
                 task_history.finish(task_id, "failed", str(e)[:200])
                 task_finished = True
@@ -1732,9 +1755,11 @@ async def test_agent_api(agent_id: str, req: TestApiRequest):
         try:
             body = resp.json()
         except Exception:
+            logger.debug("test_agent_api 捕获异常", exc_info=True)
             body = {"raw": resp.text}
         return {"status_code": resp.status_code, "result": body}
     except Exception as e:
+        logger.debug("test_agent_api 捕获异常", exc_info=True)
         raise HTTPException(500, f"测试请求失败: {e}")
 
 
@@ -1792,7 +1817,7 @@ def _read_registry_entry(agent_id: str) -> dict | None:
                 if isinstance(a, dict) and a.get("id") == agent_id:
                     return a
     except Exception:
-        pass
+        logger.debug("_read_registry_entry 捕获异常", exc_info=True)
     return None
 
 
@@ -1841,6 +1866,7 @@ async def export_agent(agent_id: str):
     来源信息，可在其它环境用「导入」还原。
     """
     from fastapi.responses import Response
+
     from core.migration import agent_bundle
 
     await _visible_agent(agent_id)

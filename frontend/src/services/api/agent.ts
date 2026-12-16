@@ -1,3 +1,4 @@
+import type { AgentGovernanceMeta } from '@/types/resources'
 /** Agent CRUD API 服务 */
 const BASE_URL = ''
 
@@ -92,7 +93,7 @@ export const agentApi = {
     return data as { code: string; sandbox_results: Record<string, unknown> }
   },
 
-  async register(specMd: string, code: string, demandDesc: string = ''): Promise<{ agent_id: string; entry: Record<string, unknown> }> {
+  async register(specMd: string, code: string, demandDesc: string = '', governance?: AgentGovernanceMeta): Promise<{ agent_id: string; entry: Record<string, unknown> }> {
     const idMatch = specMd.match(/^id:\s*(.+)$/m)
     const nameMatch = specMd.match(/^name:\s*(.+)$/m)
     const roleMatch = specMd.match(/^role:\s*(.+)$/m)
@@ -101,7 +102,7 @@ export const agentApi = {
       body: JSON.stringify({
         specMd, code, agentId: idMatch?.[1]?.trim() || 'custom-agent',
         agentName: nameMatch?.[1]?.trim() || 'Custom Agent',
-        role: roleMatch?.[1]?.trim() || 'task', demandDesc,
+        role: roleMatch?.[1]?.trim() || 'task', demandDesc, governance,
       }),
     })
     if (!res.ok) {
@@ -118,7 +119,7 @@ export const agentApi = {
   },
 
   async get(agentId: string): Promise<{
-    spec_md: string; code: string; has_demand: boolean; demand_md: string
+    governance?: AgentGovernanceMeta; spec_md: string; code: string; has_demand: boolean; demand_md: string
   } & Record<string, unknown>> {
     const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}`)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -126,10 +127,10 @@ export const agentApi = {
   },
 
   /** 保存手工编辑后的 MD 规范文档 */
-  async saveSpec(agentId: string, specMd: string): Promise<{ saved: string }> {
+  async saveSpec(agentId: string, specMd: string, governance?: AgentGovernanceMeta): Promise<{ saved: string }> {
     const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/save-spec`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ spec_md: specMd }),
+      body: JSON.stringify({ spec_md: specMd, governance }),
     })
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }))

@@ -1,0 +1,95 @@
+"""不联网、不安装真实依赖。"""
+
+import asyncio
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from app.api.routes import migrate_routes
+from config.settings import RuntimeConfig, settings
+from core.resource import deps
+from core.resource.builder.tool_builder import ToolCodeBuilder
+from core.resource.registry.agent_registry import AgentRegistry
+from scripts import check_tool_env, serve
+
+
+@pytest.fixture
+def offline(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        settings, "runtime", RuntimeConfig(mode="workbench", allow_online_pip=False)
+    )
+    monkeypatch.setattr(deps, "resolve_tool_dir", lambda tid: tmp_path)
+    monkeypatch.setattr(deps, "uv_bin", lambda: pytest.fail("不应查找 uv"))
+    monkeypatch.setattr(deps, "venv_python_path", lambda directory: Path(sys.executable))
+    return ToolCodeBuilder()
+
+
+@pytest.mark.parametrize("mode", ["onboard", "workbench"])
+async def test_probe_before_install(offline, mode, monkeypatch):
+    monkeypatch.setattr(settings.runtime, "mode", mode)
+    with pytest.raises(PermissionError):
+        deps.uv_pip_install_argv("uv", "python", "missing")
+    probe = Mock(side_effect=[True, False])
+    monkeypatch.setattr(offline, "_is_installed", probe)
+    monkeypatch.setattr(offline, "_llm_analyze_pip_error", AsyncMock())
+    events = [e async for e in offline.install_deps_stream("dev", ["Pillow>=8", "unavailable"])]
+    assert [c.args[1] for c in probe.call_args_list] == ["PIL", "unavailable"]
+    assert [e["event"] for e in events] == ["deps_start", "dep_already", "dep_failed", "deps_done"]
+    assert [r["success"] for r in events[-1]["data"]["results"]] == [True, False]
+    offline._llm_analyze_pip_error.assert_not_awaited()
+
+
+async def test_no_venv(offline, monkeypatch):
+    monkeypatch.setattr(deps, "venv_exists", lambda directory: False)
+    events = [e async for e in offline.install_deps_stream("dev", ["missing"])]
+    assert [e["event"] for e in events][-2:] == ["dep_failed", "deps_done"]
+
+
+async def test_permission_change_in_worker(offline, monkeypatch):
+    monkeypatch.setattr(settings.runtime, "allow_online_pip", True)
+    monkeypatch.setattr(deps, "uv_bin", lambda: "uv")
+    argv = Mock(side_effect=PermissionError("offline"))
+    monkeypatch.setattr(deps, "uv_pip_install_argv", argv)
+    monkeypatch.setattr(offline, "_llm_analyze_pip_error", AsyncMock())
+    result = await asyncio.wait_for(offline.install_deps("dev", ["nonexistent_module_pr29"]), 5)
+    assert result["results"][0]["reason"] == "offline"
+    argv.assert_called_once()
+    offline._llm_analyze_pip_error.assert_not_awaited()
+
+
+async def test_migration(offline, monkeypatch):
+    monkeypatch.setattr(AgentRegistry, "get", AsyncMock(return_value={"id": "demo"}))
+    monkeypatch.setattr("core.migration.agent_bundle._agent_python", lambda: sys.executable)
+    data = await migrate_routes.install_agent_deps(
+        "demo", {"dependencies": ["json", "nonexistent_module_pr29"]}
+    )
+    assert data["results"][0]["already"]
+    assert not data["results"][1]["success"] and "禁止" in data["results"][1]["reason"]
+
+
+def test_scripts_respect_offline(offline, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(check_tool_env, "tool_impl_dirs", lambda: [tmp_path])
+    folder = tmp_path / "tool"
+    folder.mkdir()
+    (folder / "tool.py").touch()
+    (folder / "requirements.txt").write_text("missing==1")
+    check_tool_env.check_and_install()
+    assert "跳过依赖同步" in capsys.readouterr().out
+    monkeypatch.setattr(serve, "run", lambda *a, **kw: pytest.fail("no install"))
+    serve.step_yolo(False, "", False)
+    monkeypatch.setattr(serve, "deps_installed", lambda py: True)
+    serve.step_python_deps(Path(sys.executable), False)
+    monkeypatch.setenv("SOTABAND_MODE", "onboard")
+    monkeypatch.setattr(sys, "argv", ["serve.py", "setup"])
+    with pytest.raises(SystemExit, match="1"):
+        serve.main()
+
+
+def test_serve_upgrade_probe(monkeypatch):
+    run = Mock()
+    monkeypatch.setattr(serve.subprocess, "run", run)
+    serve.deps_installed(Path(sys.executable))
+    code = run.call_args.args[0][-1]
+    assert "filelock" in code and "httpx" in code

@@ -1,9 +1,16 @@
 """Agent 基类 — 所有 Agent 的抽象"""
 
+import asyncio
+import logging
+import time
 from abc import ABC, abstractmethod
+from collections.abc import AsyncGenerator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import AsyncGenerator
+from typing import Literal
+
+from core.agent.protocol import MissionEnvelope
 
 
 class AgentRole(Enum):
@@ -47,6 +54,16 @@ class AgentContext:
     session_id: str
     user_id: str = "default"
     metadata: dict = field(default_factory=dict)
+    mission: MissionEnvelope = field(default_factory=dict)
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    caller_agent_id: str = ""
+
+    def remaining_budget_ms(self) -> int | None:
+        deadline = self.mission.get("deadline_ms")
+        return None if deadline is None else max(0, deadline - time.time_ns() // 1_000_000)
+
+
+current_context: ContextVar[AgentContext | None] = ContextVar("agent_context", default=None)
 
 
 @dataclass
@@ -75,6 +92,12 @@ class AgentSpec:
     server: dict = field(default_factory=dict)
     # apis: [{"name": "...", "method": "POST", "path": "/...", "params": [...], "flow": [...], "response": [...]}]
     apis: list = field(default_factory=list)
+
+    lifecycle: Literal["resident", "on_demand"] = "on_demand"
+    access_mode: Literal["bus", "http", "boundary"] = "bus"
+    decision_mode: Literal["rule", "llm", "hybrid"] = "rule"
+    state_isolation: Literal["stateless_shared", "per_mission", "stateful_resident"] = "per_mission"
+    allowed_http: bool = False
 
     def parse_structured_fields(self) -> None:
         """从 raw_md 中解析 task 的 flow / web-service 的 server+apis。
@@ -106,7 +129,7 @@ class AgentSpec:
 class BaseAgent(ABC):
     """Agent 基类 — 所有 Agent 必须继承"""
 
-    def __init__(self, spec: AgentSpec, config: dict = None):
+    def __init__(self, spec: AgentSpec, config: dict | None = None):
         self.spec = spec
         self.config = config or spec.config
         self._running = False
@@ -116,6 +139,22 @@ class BaseAgent(ABC):
         # 用法：await self._bus.subscribe([...]) / publish(ch, msg) /
         #       await self._bus.call_agent(target, method, params)
         self._bus = None
+        self._activity = None
+
+    @property
+    def current_context(self) -> AgentContext | None:
+        """订阅回调和派生工作也通过此属性取得当前调用上下文。"""
+        return current_context.get()
+
+    def spawn_task(self, coro, *, name: str | None = None, ctx: AgentContext | None = None):
+        """继承当前任务的取消范围，启动钩子派生的常驻工作属于进程范围。"""
+        if self._activity is None:
+            return asyncio.create_task(coro, name=name)
+        return self._activity.spawn(coro, ctx or self.current_context, name=name)
+
+    async def on_mission_reset(self, mission_id: str):
+        """框架清理任务及订阅。子类在此清除自己的缓存，失败时抛出异常。"""
+
 
     @property
     def agent_id(self) -> str:
@@ -135,7 +174,10 @@ class BaseAgent(ABC):
         """
         import os
 
-        from core.user_paths import SYSTEM_UID
+        from core.user_paths import SYSTEM_UID, current_uid, is_onboard_mode
+
+        if is_onboard_mode():
+            return current_uid()
 
         return os.environ.get("SOTABAND_OWNER_UID", "").strip() or SYSTEM_UID
 
@@ -144,8 +186,9 @@ class BaseAgent(ABC):
     def get_tool_runtime(self):
         """获取本 Agent 的工具常驻运行时（懒加载）。"""
         if self._tool_runtime is None:
-            from core.agent.tool_runtime import ToolRuntime
             from pathlib import Path
+
+            from core.agent.tool_runtime import ToolRuntime
 
             project_root = Path(__file__).resolve().parent.parent.parent
             self._tool_runtime = ToolRuntime(project_root, owner_uid=self.owner_uid)
@@ -189,6 +232,7 @@ class BaseAgent(ABC):
                         ids.append(tid)
             return ids
         except Exception:
+            logging.getLogger(__name__).debug("解析常驻工具失败", exc_info=True)
             return []
 
     async def warmup_resident_tools(self) -> dict:
@@ -198,30 +242,76 @@ class BaseAgent(ABC):
             return {}
         return await self.get_tool_runtime().ensure_started(tool_ids)
 
-    async def call_tool(self, tool_id: str, params: dict | None = None) -> dict:
+    async def call_tool(
+        self, tool_id: str, params: dict | None = None, *, step_id: str | None = None
+    ) -> dict:
         """统一调用已注册工具。
 
         优先走本 Agent 的**常驻 Worker**（若该工具已常驻且就绪）——
         省去每次调用重复 import 重型库与加载模型的开销；
-        常驻不可用时回退到 ToolExecutor 的一次性子进程执行，保证可用性。
+        仅可重试的普通软件工具允许常驻失败后回退。
 
         tool_id 必须是真实工具 id：MD 的 flow/apis 在解析阶段
         （`parse_structured_fields`）已把显示名归一化成 id。
         """
         params = dict(params or {})
+        from core.resource.governance import ToolGovernanceMeta
+        from core.resource.registry.tool_registry import find_tool_entry
+        from core.user_paths import is_onboard_mode
+
+        gateway = is_onboard_mode() or self.config.get("use_tool_gateway") is True
+        meta = (
+            None
+            if gateway
+            else ToolGovernanceMeta.model_validate(
+                (find_tool_entry(tool_id) or {}).get("governance", {})
+            )
+        )
+        if gateway:
+            if self._bus is not None:
+                options = {"step_id": step_id} if step_id else {}
+                reply = await self._bus.tool_gateway_call(tool_id, params, **options)
+                if reply.get("ok"):
+                    return reply["result"]
+                error = reply.get("error") or "gateway unavailable"
+            else:
+                error = "ToolGateway required"
+            from core.executor.gateway import ToolResult
+
+            env = self.current_context.mission if self.current_context else {}
+            failure = ToolResult.normalize(
+                tool_id,
+                {**env, "step_id": step_id},
+                {
+                    "phase": "FAILED",
+                    "message": error,
+                    "code": "TIMEOUT" if "超时" in error else "POLICY_FORBIDDEN",
+                },
+            )
+            return {"status": "failed", **failure.model_dump()}
         # 参数中的 file_id → 真实路径（常驻 Worker 绕过 ToolExecutor，转换
         # 要在这里也做一次；resolve_params 幂等，ToolExecutor 内再调无害）
         try:
             from core import user_files
+
             user_files.resolve_params(params)
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("工具参数解析失败", exc_info=True)
 
         # 1) 尝试常驻路径
         runtime = self._tool_runtime
         result = None
-        if runtime is not None:
-            result = await runtime.call(tool_id, params)
+        if runtime is not None and not meta.controlled and meta.trust_level == "standard":
+            try:
+                result = await runtime.call(tool_id, params)
+            except (TimeoutError, OSError) as exc:
+                result = {"status": "failed", "message": str(exc), "_runtime_error": True}
+            if result is not None and result.get("_runtime_error") and not meta.retryable:
+                return {
+                    "status": "failed",
+                    "message": "常驻执行未确认，禁止重试",
+                    "retryable": False,
+                }
             if result is not None and result.get("_runtime_error"):
                 result = None  # 常驻失败 → 回退
 
@@ -236,11 +326,12 @@ class BaseAgent(ABC):
         if isinstance(result, dict) and result.get("status") == "success":
             try:
                 from core import user_files
+
                 recs = user_files.register_result_paths(result.get("data"), kind="tool")
                 if recs:
                     result["fileIds"] = [r["file_id"] for r in recs]
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("工具产物登记失败", exc_info=True)
         return result
 
     @staticmethod
@@ -389,7 +480,7 @@ class BaseAgent(ABC):
             try:
                 await self._tool_runtime.stop_all()
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("回收常驻工具失败", exc_info=True)
             self._tool_runtime = None
 
     async def health_check(self) -> bool:
@@ -411,6 +502,7 @@ def _resolve_flow_tools(flow):
             for step in flow
         ]
     except Exception:
+        logging.getLogger(__name__).debug("流程工具解析失败", exc_info=True)
         return flow
 
 
@@ -423,6 +515,7 @@ def _resolve_api_tools(apis):
             for api in apis
         ]
     except Exception:
+        logging.getLogger(__name__).debug("API 工具解析失败", exc_info=True)
         return apis
 
 
@@ -444,11 +537,12 @@ def _extract_fenced_json(md: str, tag: str):
         return None
     try:
         return _json.loads(body)
-    except Exception:
+    except (TypeError, ValueError):
         # 容忍 YAML 风格的注释与单引号：尝试用 yaml 兜底解析
         try:
             import yaml as _yaml
 
             return _yaml.safe_load(body)
         except Exception:
+            logging.getLogger(__name__).debug("解析 YAML 失败", exc_info=True)
             return None

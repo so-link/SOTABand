@@ -8,16 +8,21 @@
 - 统一的输出解析和错误处理
 """
 
+import asyncio
 import json
+import logging
 import os
+import subprocess
 import sys
 import tempfile
-import asyncio
-import subprocess
 from pathlib import Path
-from typing import Any
 
 from config.settings import settings as _settings
+
+logger = logging.getLogger(__name__)
+
+
+_permits = {}
 
 
 def _exec_timeout_cap() -> int:
@@ -47,10 +52,12 @@ class ToolExecutor:
                 proc.kill()
             await proc.wait()
         except Exception:
-            pass
+            logger.debug("_reap 捕获异常", exc_info=True)
 
     @staticmethod
-    def _security_gate(code: str) -> dict | None:
+    def _security_gate(
+        code: str, *, resource_id=None, trust_level="standard", manifest=None
+    ) -> dict | None:
         """执行前静态安全闸门：命中阻断项返回失败结果，放行返回 None。
 
         这里是所有执行路径（/test、/{id}/execute、Agent 调用、自动调试）
@@ -59,7 +66,7 @@ class ToolExecutor:
         """
         from core.security.code_scan import scan_code
 
-        scan = scan_code(code)
+        scan = scan_code(code, resource_id=resource_id, trust_level=trust_level, manifest=manifest)
         if scan.ok:
             return None
         return {
@@ -67,6 +74,36 @@ class ToolExecutor:
             "message": "静态安全审查未通过：\n" + "\n".join(scan.errors),
             "security_scan": scan.to_dict(),
         }
+
+    @classmethod
+    def _registry_gate(cls, tool_id, code):
+        """普通工作台执行同样不接受签审后的内容漂移。"""
+        from core.resource.governance import ToolGovernanceMeta
+        from core.resource.registry.tool_registry import find_tool_entry
+        from core.security.trusted_boundary import load_manifests
+        from core.user_paths import is_onboard_mode
+
+        entry = find_tool_entry(tool_id)
+        meta = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
+        if meta.controlled and is_onboard_mode():
+            return {
+                "status": "failed",
+                "code": "POLICY_FORBIDDEN",
+                "message": "ToolGateway required",
+            }
+        if meta.controlled:
+            logger.info(
+                "workbench_controlled_tool_debug",
+                extra={"tool_id": tool_id, "risk_level": meta.risk_level, "tool_class": meta.tool_class},
+            )
+        if meta.trust_level == "trusted_boundary":
+            return cls._security_gate(
+                code,
+                resource_id=tool_id,
+                trust_level=meta.trust_level,
+                manifest=load_manifests(_settings.runtime.release_root).get(tool_id),
+            )
+        return cls._security_gate(code)
 
     @staticmethod
     def _project_root() -> Path:
@@ -80,7 +117,7 @@ class ToolExecutor:
             from core.resource.registry.tool_registry import ToolRegistry
             ToolRegistry().bump_usage_count(tool_id)
         except Exception:
-            pass  # 计数失败不影响执行结果
+            logger.debug("_bump_usage 捕获异常", exc_info=True)
 
     @classmethod
     def _resolve_file_params(cls, params: dict) -> None:
@@ -94,7 +131,7 @@ class ToolExecutor:
             from core import user_files
             user_files.resolve_params(params)
         except Exception:
-            pass
+            logger.debug("_resolve_file_params 捕获异常", exc_info=True)
 
     @classmethod
     def _register_artifacts(cls, result: dict) -> None:
@@ -110,7 +147,7 @@ class ToolExecutor:
             if recs:
                 result["fileIds"] = [r["file_id"] for r in recs]
         except Exception:
-            pass  # 登记失败不影响执行结果
+            logger.debug("_register_artifacts 捕获异常", exc_info=True)
 
     @classmethod
     def _resolve_impl_dir(cls, tool_id: str) -> Path:
@@ -136,6 +173,7 @@ class ToolExecutor:
 
             return [r / "tools" for r in _paths.resource_roots()]
         except Exception:
+            logger.debug("_tool_space_dirs 捕获异常", exc_info=True)
             return [Path(__file__).resolve().parent.parent.parent / "resources" / "tools"]
 
     @classmethod
@@ -201,7 +239,7 @@ class ToolExecutor:
         带修复指引，而不是只给一个路径。
         """
         sec = _settings.security
-        mode = sec.review_mode_for(tool_id)
+        mode = "enforce" if _settings.runtime.mode=="onboard" else sec.review_mode_for(tool_id)
         if mode == "off":
             # 兜底 result dict 仍需可合并，给出恒等实现
             return (
@@ -210,6 +248,20 @@ class ToolExecutor:
                 "    return result\n"
                 "\n"
             )
+
+        binding = ""
+        merge_denials = ""
+        if _settings.runtime.mode == "onboard":
+            binding = (
+                "from core.api.policy import bind_child, denial_reporter\n"
+                f"bind_child(os.environ['SOTABAND_AGENT_ID'], {tool_id!r})\n"
+                "_sec_denials = []\n"
+                "def _sec_denied(api_id):\n"
+                "    if len(_sec_denials) < 16:\n"
+                "        _sec_denials.append(str(api_id)[:128])\n"
+                "denial_reporter.set(_sec_denied)\n"
+            )
+            merge_denials = "    result['_sb_api_denials'] = _sec_denials\n"
 
         # 文件写入白名单 → 绝对路径
         # 注意：构建侧（本进程）与 hook 运行侧（子进程）同机同平台，
@@ -230,7 +282,7 @@ class ToolExecutor:
         try:
             roots.append(os.path.normcase(os.path.normpath(str(user_home().resolve()))))
         except Exception:
-            pass
+            logger.debug("_security_preamble 捕获异常", exc_info=True)
         # 工具自身目录与项目根 data/logs/output 故意不入白名单：
         # 它们是随包分发的只读资产，写入会污染公共资源层。
 
@@ -275,7 +327,7 @@ class ToolExecutor:
             "_sec_net_enforce = " + ("True" if sec.runtime_enforce_network else "False") + "\n"
             "\n"
             "# ── 资源限制 ──\n"
-            + rlimit_block +
+            + binding + rlimit_block +
             "\n"
             "# ── 审计钩子 ──\n"
             "def _sec_audit(event, args):\n"
@@ -311,7 +363,7 @@ class ToolExecutor:
             "            joined = ' '.join(str(c) for c in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)\n"
             "        except Exception:\n"
             "            joined = ''\n"
-            "        if 'import json, sys' in joined and 'execute(' in joined:\n"
+            f"        if {_settings.runtime.mode!='onboard'} and 'import json, sys' in joined and 'execute(' in joined:\n"
             "            return\n"
             "        msg = 'BANNED_SYSCALL: subprocess.Popen ' + joined[:120]\n"
             "        enforceable = True\n"
@@ -350,6 +402,7 @@ class ToolExecutor:
             "    \"\"\"把运行时违规合并进结果 dict\"\"\"\n"
             "    if _sec_violations:\n"
             "        result['_security_violations'] = list(_sec_violations)\n"
+            + merge_denials +
             "    return result\n"
             "\n"
         )
@@ -407,6 +460,7 @@ class ToolExecutor:
         会落进 FastAPI 进程 cwd（可能是 git 工作区）。
         """
         import os as _os
+
         from core.user_paths import runtime_env, user_home
         home = user_home()
         home.mkdir(parents=True, exist_ok=True)
@@ -461,6 +515,43 @@ class ToolExecutor:
             result.pop("_security_violations", None)
         return result
 
+    # 许可仅存在于持有发布视图的宿主进程，绑定本次 task、工具、参数对象并原子消费。
+    @classmethod
+    async def _execute_approved(
+        cls, release, tool_id, params, envelope, *, caller_agent_id, caller_role
+    ):
+        from core.resource.governance import active_release
+
+        if (
+            release is None
+            or active_release() is not release
+            or tool_id not in release.tools
+            or os.environ.get("SOTABAND_AGENT_ID")
+            or os.environ.get("SOTABAND_TOOL_CONTEXT")
+        ):
+            raise PermissionError("ToolGateway required")
+        ticket = object()
+        context = {
+            key: envelope[key]
+            for key in (
+                "request_id",
+                "mission_id",
+                "step_id",
+                "alert_id",
+                "deadline_ms",
+                "authority_epoch",
+                "scheme_id",
+            )
+            if key in envelope
+        }
+        context.update(caller_agent_id=caller_agent_id, caller_role=caller_role, tool_id=tool_id)
+        _permits[ticket] = (asyncio.current_task(), tool_id, params, release, context)
+        try:
+            timeout = 30 if release.tools[tool_id].risk_level == "SAFE" else None
+            return await cls.execute(tool_id, params, timeout=timeout, _ticket=ticket)
+        finally:
+            _permits.pop(ticket, None)
+
     # ── 异步执行（用于 FastAPI async 上下文） ──
 
     @classmethod
@@ -468,8 +559,10 @@ class ToolExecutor:
         cls,
         tool_id: str,
         params: dict,
-        timeout: float = None,
-        code: str = None,
+        timeout: float | None = None,
+        code: str | None = None,
+        *,
+        _ticket=None,
     ) -> dict:
         """异步执行工具。
 
@@ -482,7 +575,32 @@ class ToolExecutor:
         Returns:
             {"status": "success"|"failed", "message": ..., "data": ...}
         """
-        cls._resolve_file_params(params)
+        from core.user_paths import is_onboard_mode
+
+        approval = {}
+        permit = _permits.pop(_ticket, None)
+        if is_onboard_mode() or permit:
+            if (
+                not permit
+                or permit[0] is not asyncio.current_task()
+                or permit[1] != tool_id
+                or permit[2] is not params
+                or code is not None
+            ):
+                return {
+                    "status": "failed",
+                    "code": "POLICY_FORBIDDEN",
+                    "message": "ToolGateway required",
+                }
+            release = permit[3]
+            code = release.read_code("tool", tool_id)
+            approval = {
+                "resource_id": tool_id,
+                "trust_level": release.tools[tool_id].trust_level,
+                "manifest": release.manifests.get(tool_id),
+            }
+        else:
+            cls._resolve_file_params(params)
         project_root = str(cls._project_root())
         impl_dir = cls._resolve_impl_dir(tool_id)
         python_exe = cls._get_python_exe(tool_id)
@@ -494,23 +612,31 @@ class ToolExecutor:
             impl_file = impl_dir / "tool.py"
             if not impl_file.exists():
                 return {"status": "failed", "message": f"工具代码不存在: {impl_file}"}
-            code = impl_file.read_text(encoding='utf-8')
+            code = impl_file.read_bytes().decode("utf-8")
 
-        blocked = cls._security_gate(code)
+        blocked = cls._security_gate(code, **approval) if permit else cls._registry_gate(tool_id, code)
         if blocked is not None:
             return blocked
 
         tool_dir = str(impl_dir)
         script = cls._build_script(code, params, tool_dir, project_root, tool_id)
 
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding='utf-8') as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py", delete=False, encoding="utf-8"
+        ) as f:
             f.write(script)
             tmp_path = f.name
 
+        proc = None
         try:
             _env, _cwd = cls._launch_env_cwd()
+            if permit:
+                _env["SOTABAND_AGENT_ID"] = permit[4]["caller_agent_id"]
+                _env["SOTABAND_TOOL_CONTEXT"] = json.dumps(permit[4])
+                _env["SOTABAND_RESOURCE_SCOPE"] = json.dumps(release.scope)
             proc = await asyncio.create_subprocess_exec(
-                python_exe, tmp_path,
+                python_exe,
+                tmp_path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=_cwd,
@@ -527,9 +653,9 @@ class ToolExecutor:
                     stdout, stderr = await asyncio.wait_for(
                         proc.communicate(), timeout=effective
                     )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 await cls._reap(proc)
-                return {"status": "failed", "message": f"工具执行超时 ({effective}秒)"}
+                return {"status": "failed","code":"TIMEOUT", "message": f"工具执行超时 ({effective}秒)"}
             except asyncio.CancelledError:
                 await cls._reap(proc)
                 raise
@@ -547,7 +673,8 @@ class ToolExecutor:
             return result
 
         except asyncio.CancelledError:
-            await cls._reap(proc)
+            if proc is not None:
+                await cls._reap(proc)
             raise
         finally:
             os.unlink(tmp_path)
@@ -559,8 +686,8 @@ class ToolExecutor:
         cls,
         tool_id: str,
         params: dict,
-        timeout: float = None,
-        code: str = None,
+        timeout: float | None = None,
+        code: str | None = None,
     ) -> dict:
         """同步执行工具。内部实现与 execute() 完全一致，仅使用同步 subprocess。
 
@@ -573,6 +700,14 @@ class ToolExecutor:
         Returns:
             {"status": "success"|"failed", "message": ..., "data": ...}
         """
+        from core.user_paths import is_onboard_mode
+
+        if is_onboard_mode():
+            return {
+                "status": "failed",
+                "code": "POLICY_FORBIDDEN",
+                "message": "ToolGateway required",
+            }
         project_root = str(cls._project_root())
         impl_dir = cls._resolve_impl_dir(tool_id)
         python_exe = cls._get_python_exe(tool_id)
@@ -583,9 +718,9 @@ class ToolExecutor:
             impl_file = impl_dir / "tool.py"
             if not impl_file.exists():
                 return {"status": "failed", "message": f"工具代码不存在: {impl_file}"}
-            code = impl_file.read_text(encoding='utf-8')
+            code = impl_file.read_bytes().decode("utf-8")
 
-        blocked = cls._security_gate(code)
+        blocked = cls._registry_gate(tool_id, code)
         if blocked is not None:
             return blocked
 
@@ -599,7 +734,7 @@ class ToolExecutor:
         try:
             _env, _cwd = cls._launch_env_cwd()
             proc = subprocess.run(
-                [python_exe, tmp_path],
+                [python_exe, tmp_path],check=False,
                 capture_output=True, text=True, timeout=timeout,
                 encoding='utf-8', errors='replace',
                 cwd=_cwd, env=_env,

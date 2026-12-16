@@ -40,6 +40,7 @@ export interface DataResource extends BaseResource {
 // ---- 工具空间 ----
 
 export interface ToolResource extends BaseResource {
+  governance?: ToolGovernanceMeta
   type: 'tool'
   category: 'builtin' | 'local' | 'model-wrapper'
   inputSpec: {
@@ -76,6 +77,7 @@ export interface ModelResource extends BaseResource {
 // ---- 智能体空间 ----
 
 export interface AgentResource extends BaseResource {
+  governance?: AgentGovernanceMeta
   type: 'agent'
   role: 'interactive' | 'task' | 'orchestrator' | 'observer'
   /** registry 合并视图命中层（后端派生字段）：system=公共/系统层（系统用户拥有，
@@ -134,3 +136,42 @@ export type Resource =
   | TaskResource
 
 export type ResourceType = Resource['type']
+
+export type Trust = 'standard' | 'trusted_boundary'
+export type Risk = 'R0' | 'R1' | 'R2' | 'R3'
+export type Isolation = 'stateless_shared' | 'per_mission' | 'stateful_resident'
+
+export interface AgentGovernanceMeta {
+  lifecycle: 'resident' | 'on_demand'
+  access_mode: 'bus' | 'http' | 'boundary'
+  decision_mode: 'rule' | 'llm' | 'hybrid'
+  state_isolation: Isolation
+  trust_level: Trust
+  boundary_role: 'none' | 'dog_coordinator' | 'cloud_gateway' | 'local_trigger'
+  capabilities_required: string[]
+  allowed_http: boolean
+}
+
+export interface ToolGovernanceMeta {
+  tool_class: 'software' | 'heavy_compute' | 'hardware_exclusive'
+  risk_level: Risk | 'SAFE'
+  trust_level: Trust
+  allowed_callers: string[]
+  retryable: boolean
+  requires_authority: boolean
+  requires_capabilities: string[]
+  param_bounds: Record<string, unknown>
+  cooldown_ms: number
+  rate_limit_per_min: number
+}
+
+export const agentDefaults: AgentGovernanceMeta = {
+  lifecycle: 'on_demand', access_mode: 'bus', decision_mode: 'rule',
+  state_isolation: 'per_mission', trust_level: 'standard', boundary_role: 'none',
+  capabilities_required: [], allowed_http: false,
+}
+export const toolDefaults: ToolGovernanceMeta = {
+  tool_class: 'software', risk_level: 'R0', trust_level: 'standard',
+  allowed_callers: [], retryable: true, requires_authority: false, requires_capabilities: [],
+  param_bounds: {}, cooldown_ms: 0, rate_limit_per_min: 0,
+}

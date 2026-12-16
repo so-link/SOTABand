@@ -45,6 +45,7 @@ SOTABand 的三类资源可见性**不同**，改动前务必确认：
    （``/root/SB-USER/0/``，路径解析的唯一实现在 core.user_paths）
 """
 
+import logging
 import os
 
 # 暂未支持多用户：默认用户 ID = "0"（数据落 /root/SB-USER/0/）
@@ -113,6 +114,9 @@ def get_current_user_id() -> str:
     多用户路径规划（2026-11）后不再随机生成 ``local-xxx`` 实例身份——
     未登录即默认用户 "0"，数据落 USER_HOME=/root/SB-USER/0/。
     """
+    from core.user_paths import current_uid, is_onboard_mode
+    if is_onboard_mode():
+        return current_uid()
     # 0) 请求级身份：登录用户（见 core/auth/session.py）
     from core.auth.session import current_identity
     rid = current_identity()
@@ -127,7 +131,7 @@ def get_current_user_id() -> str:
         if rid:
             return rid
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("身份上下文不可用", exc_info=True)
 
     # 1) 环境变量兜底（直跑脚本 / 旧调用方）
     env_uid = os.getenv("SOTABAND_USER_ID", "").strip()
