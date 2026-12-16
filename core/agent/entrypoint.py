@@ -147,7 +147,9 @@ async def main():
     try:
         if is_onboard_mode():
             from config.settings import settings
+            from core.api.policy import bind_child
 
+            bind_child(args.agent_id)
             # 兼容旧版生成模板。子进程不能直接启动另一个解释器绕过宿主。
             def guard_process(event, args):
                 if event in {

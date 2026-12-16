@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 
 from core.agent.factory import agent_factory
+from core.api.policy import bind_host
 from core.executor.gateway import ToolGateway, ToolResult
 from core.mission.manager import MissionManager
 from core.mission.models import now_ms
@@ -41,6 +42,7 @@ class DefaultOnboardRuntimeHost:
     async def start(self):
         self.supervisor.acquire()
         try:
+            bind_host(True)
             self.gateways.clear()
             self.release = r = self.loader.load()
             set_active_release(r)
@@ -362,6 +364,7 @@ class DefaultOnboardRuntimeHost:
     async def stop(self):
         if not self.supervisor.alive:
             return
+        bind_host(False)
         if hasattr(self, "monitor"):
             self.monitor.cancel()
             await asyncio.gather(self.monitor, return_exceptions=True)

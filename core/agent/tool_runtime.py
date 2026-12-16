@@ -14,8 +14,7 @@ Worker 本质上是运行工具的长期进程，通过 stdin 接收 {tool_id, p
 通过 stdout 返回 {status, message, data}。首次启动时预热（import + 加载），
 后续调用仅付出「推理时间」。
 
-若常驻不可用（启动失败 / 进程崩溃），调用方回退到 ToolExecutor 的一次性执行，
-保证功能始终可用。
+尚未派发时允许一次性执行。派发后失联时，仅可重试的普通软件工具允许回退。
 """
 
 from __future__ import annotations
@@ -182,6 +181,14 @@ class ToolRuntime:
         if is_onboard_mode():
             return {"tool_id": tool_id, "status": "blocked", "error": "ToolGateway required"}
         async with self._lock:
+            from core.resource.governance import ToolGovernanceMeta
+            from core.resource.registry.tool_registry import find_tool_entry
+
+            meta = ToolGovernanceMeta.model_validate(
+                (find_tool_entry(tool_id) or {}).get("governance", {})
+            )
+            if meta.controlled or meta.trust_level != "standard":
+                return {"tool_id": tool_id, "status": "skipped", "reason": "使用一次性调试执行"}
             w = self._workers.get(tool_id)
             if w and w["proc"].returncode is None and w.get("ready"):
                 return {"tool_id": tool_id, "status": "already_running"}
@@ -199,14 +206,6 @@ class ToolRuntime:
             except Exception as e:
                 logger.debug("_start_one 捕获异常", exc_info=True)
                 return {"tool_id": tool_id, "status": "failed", "error": f"读取工具代码失败: {e}"}
-            from core.resource.governance import ToolGovernanceMeta
-            from core.resource.registry.tool_registry import find_tool_entry
-
-            meta = ToolGovernanceMeta.model_validate(
-                (find_tool_entry(tool_id) or {}).get("governance", {})
-            )
-            if meta.controlled or meta.trust_level != "standard":
-                return {"tool_id": tool_id, "status": "blocked", "error": "ToolGateway required"}
             blocked = ToolExecutor._security_gate(tool_code)
             if blocked is not None:
                 return {
@@ -305,13 +304,15 @@ class ToolRuntime:
             # 尝试按需启动
             await self._start_one(tool_id)
             w = self._workers.get(tool_id)
-            if not w or not w.get("ready"):
+            if not w or w["proc"].returncode is not None or not w.get("ready"):
                 return None
 
         proc = w["proc"]
+        dispatched = False
         try:
             task = json.dumps({"type": "call", "params": params}, ensure_ascii=False) + "\n"
             proc.stdin.write(task.encode("utf-8"))
+            dispatched = True
             await proc.stdin.drain()
             line = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
             if not line:
@@ -319,7 +320,9 @@ class ToolRuntime:
             evt = json.loads(line.decode("utf-8", "replace"))
             if evt.get("event") != "result":
                 raise RuntimeError(f"Worker 返回异常事件: {evt.get('event')}")
-            return evt.get("result")
+            if not isinstance(evt.get("result"), dict):
+                raise TypeError("Worker 缺少有效执行结果")
+            return evt["result"]
         except (Exception, asyncio.CancelledError) as e:
             # 读被打断后旧响应不能留给下一次调用。
             from core.executor.tool_executor import ToolExecutor
@@ -328,8 +331,10 @@ class ToolRuntime:
             await ToolExecutor._reap(proc)
             if isinstance(e, asyncio.CancelledError):
                 raise
-            # 调用失败 → 标记失效，交由调用方回退
             w["ready"] = False
+            if not dispatched:
+                return None
+            # 请求交给管道后，即使 drain 失败也不能假定没有执行。
             return {"status": "failed", "message": f"常驻调用失败: {e}", "_runtime_error": True}
 
     # ── 状态 / 停止 ──

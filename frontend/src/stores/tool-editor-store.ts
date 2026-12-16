@@ -1,8 +1,12 @@
 import { toolDefaults, type ToolGovernanceMeta } from '@/types/resources'
 import { useResourceStore } from './resource-store'
 import { create } from 'zustand'
-import { toolApi, type ClarifyQuestion, type RefineSpecChatResult } from '@/services/api/tool'
+import { isControlledTool, toolApi, type ClarifyQuestion, type RefineSpecChatResult } from '@/services/api/tool'
 import { confirmDialog } from '@/components/ui/confirm-dialog'
+
+export function singleTestOnly(id: string | null, meta: ToolGovernanceMeta, saved: ToolGovernanceMeta) {
+  return (isControlledTool(meta) || !meta.retryable) && (!id || (!isControlledTool(saved) && saved.retryable))
+}
 
 export type EditorStep = 1 | 2 | 3 | 4
 
@@ -972,14 +976,14 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   },
 
   runTest: async (files?: File[]) => {
-    const { generatedMd, generatedCode, testInputs, selectedMode } = get()
+    const { generatedMd, generatedCode, testInputs, selectedMode, editingToolId } = get()
     if (!generatedCode.trim()) return
     const controller = new AbortController()
     set({ isTesting: true, testAbortController: controller, error: null, testOutput: null })
     try {
       // 多模式：把选中的 mode 合并进测试参数
       const inputs = selectedMode ? { ...testInputs, mode: selectedMode } : testInputs
-      const result = await toolApi.testWithInput(generatedMd, generatedCode, inputs, files, controller.signal)
+      const result = await toolApi.testWithInput(generatedMd, generatedCode, inputs, files, controller.signal, editingToolId)
       set({ testOutput: result, isTesting: false, testAbortController: null })
     } catch (e) {
       if ((e as Error).name === 'AbortError') {
@@ -997,8 +1001,12 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
   },
 
   autoDebug: async (files?: File[]) => {
-    const { generatedMd, generatedCode, testInputs, selectedMode } = get()
+    const { generatedMd, generatedCode, testInputs, selectedMode, editingToolId } = get()
     if (!generatedCode.trim()) return
+    if (singleTestOnly(editingToolId, get().governance, get().baselineGovernance)) {
+      set({ error: '请先保存治理配置或使用单次测试' })
+      return
+    }
 
     const controller = new AbortController()
     set({ isAutoDebugging: true, abortController: controller, error: null, debugRounds: [], debugStream: '' })
@@ -1152,7 +1160,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
             set({ isAutoDebugging: false, abortController: null })
             break
         }
-      })
+      }, controller.signal, editingToolId)
     } catch (e) {
       // 异常退出时也调用 stop 端点，确保后台停止
       if ((e as Error).name === 'AbortError') {
@@ -1161,18 +1169,18 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
         set({ error: String(e), isAutoDebugging: false, abortController: null })
       }
       // 调用后端 stop 端点确保后台也停止
-      if (generatedMd) {
-        toolApi.stopAutoDebug(generatedMd).catch(() => {})
+      if (editingToolId || generatedMd) {
+        toolApi.stopAutoDebug(generatedMd, editingToolId).catch(() => {})
       }
     }
   },
 
   stopAutoDebug: () => {
-    const { abortController, generatedMd } = get()
+    const { abortController, generatedMd, editingToolId } = get()
     if (abortController) abortController.abort()
     // 同时调用后端 stop 端点（即使 SSE 连接已断开也能可靠停止）
-    if (generatedMd) {
-      toolApi.stopAutoDebug(generatedMd).catch(() => {})
+    if (editingToolId || generatedMd) {
+      toolApi.stopAutoDebug(generatedMd, editingToolId).catch(() => {})
     }
     set({ isAutoDebugging: false, abortController: null })
   },

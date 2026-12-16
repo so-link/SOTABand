@@ -118,7 +118,30 @@ class ToolGateway:
                 return {"code": "ACTION_UNSUPPORTED", "phase": "REJECTED"}
             if self.executor:
                 return await self.executor(tool_id, params, env)
-            return await ToolExecutor._execute_approved(self.release, tool_id, params, env)
+            raw = await ToolExecutor._execute_approved(
+                self.release,
+                tool_id,
+                params,
+                env,
+                caller_agent_id=caller_agent_id,
+                caller_role=caller_role,
+            )
+            # 子进程只报告被拒的 API，审计归属始终取自本次宿主授权。
+            denied = raw.pop("_sb_api_denials", []) if isinstance(raw, dict) else []
+            if self.audit and isinstance(denied, list):
+                for api_id in denied[:16]:
+                    self.audit.record(
+                        "policy_denied",
+                        env.get("mission_id"),
+                        env.get("alert_id"),
+                        caller=caller_agent_id,
+                        caller_role=caller_role,
+                        tool_id=tool_id,
+                        api_id=str(api_id)[:128],
+                        request_id=env["request_id"],
+                        code="POLICY_FORBIDDEN",
+                    )
+            return raw
 
         try:
             if meta.risk_level != "SAFE" and (

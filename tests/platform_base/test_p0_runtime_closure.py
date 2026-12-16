@@ -2,11 +2,15 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import httpx
 import pytest
+
+if sys.platform != "linux":
+    pytest.skip("platform_base requires Linux onboard runtime", allow_module_level=True)
 
 from app.onboard import create_ops_app
 from config.settings import RuntimeConfig, settings
@@ -399,12 +403,23 @@ async def test_t10_unknown_timeout_exits_without_retry(board):
         assert board.events("packet")[0]["code"] == "TIMEOUT"
 
 
-async def test_t11_read_only_disk_then_restart(board):
+async def test_t11_read_only_disk_then_restart(board, monkeypatch):
     board.configure(hang="action")
     obs = observation()
     async with running(board) as host:
         m = await start(host, obs)
         await until(lambda: board.events("intent"))
+        # 紧跟一次真实的定期扫描注入写失败，避免扫描先于 04 信号触发 STORAGE_FAILURE。
+        swept = asyncio.Event()
+        expire = host.manager.outbox.expire
+
+        def observe_sweep():
+            result = expire()
+            swept.set()
+            return result
+
+        monkeypatch.setattr(host.manager.outbox, "expire", observe_sweep)
+        await asyncio.wait_for(swept.wait(), 3)
         host.store.db.execute("PRAGMA query_only=ON")
         with pytest.raises(sqlite3.OperationalError):
             host.store.save(host.manager.authority)
@@ -414,6 +429,7 @@ async def test_t11_read_only_disk_then_restart(board):
             not host.manager.healthy and host.manager.authority.authority_epoch > m.authority_epoch
         )
         assert not host.manager.authority.holder_mission_id and m.phase == "INTERRUPTED"
+        assert m.disposition == "LOCAL_PRIORITY"
         assert stages(host, m.mission_id, DOG) == ["accepted", "stopped"]
         assert host.store.get(m.mission_id).phase == "RUNNING"
         assert not host.audit.query(event_type="outbox_enqueued")

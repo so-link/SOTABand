@@ -289,7 +289,12 @@
     },
     "output_schema": {
       "agent_id": "string",
-      "status": "string"
+      "status": "string",
+      "instance_id": "string",
+      "generation": "int",
+      "running": "bool",
+      "service": "dict",
+      "error": "string"
     },
     "tags": [
       "Agent",
@@ -314,7 +319,9 @@
     },
     "output_schema": {
       "agent_id": "string",
-      "status": "string"
+      "status": "string",
+      "instance_id": "string",
+      "generation": "int"
     },
     "tags": [
       "Agent",

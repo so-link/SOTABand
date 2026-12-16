@@ -13,11 +13,9 @@
 import ast
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
 
 # Windows 控制台默认 GBK，输出被重定向时同样如此；下面有 🔍 等字符，
 # print 抛 UnicodeEncodeError 会让整个检查在第一步就退出。
@@ -76,7 +74,7 @@ def get_tool_dir() -> Path:
     return get_project_root() / "resources" / "tools" / "implementations"
 
 
-def tool_impl_dirs() -> List[Path]:
+def tool_impl_dirs() -> list[Path]:
     """内置 + 私有两个资源根下的工具实现目录"""
     dirs = []
     try:
@@ -86,7 +84,7 @@ def tool_impl_dirs() -> List[Path]:
             d = space / "implementations"
             if d.exists():
                 dirs.append(d)
-    except Exception:
+    except Exception:  # noqa: BLE001 - 引导期资源模块不可用时沿用旧目录
         d = get_tool_dir()
         if d.exists():
             dirs.append(d)
@@ -182,7 +180,7 @@ def final_status(cli_extras: dict[str, list[str]], yolo_py: Path,
     return "🎉 所有工具运行环境就绪！"
 
 
-def extract_imports(file_path: Path) -> List[str]:
+def extract_imports(file_path: Path) -> list[str]:
     """从 Python 文件中提取所有顶层 import 的模块名"""
     try:
         tree = ast.parse(file_path.read_text(encoding='utf-8'))
@@ -196,10 +194,9 @@ def extract_imports(file_path: Path) -> List[str]:
                 # 取顶层模块名
                 top = alias.name.split(".")[0]
                 imports.append(top)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                top = node.module.split(".")[0]
-                imports.append(top)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".")[0]
+            imports.append(top)
     return imports
 
 
@@ -208,7 +205,7 @@ def is_std_lib(module_name: str) -> bool:
     return module_name in STD_LIBS
 
 
-def cli_runtime_deps(tool_dir: Path, pip_name_fn) -> List[str]:
+def cli_runtime_deps(tool_dir: Path, pip_name_fn) -> list[str]:
     """扫描 ``tool.py`` 之外的脚本（``*_cli.py`` 等）引用的第三方包。
 
     工具的 ``.venv`` 只承载 ``tool.py``；``train_cli.py`` / ``detect_cli.py``
@@ -216,7 +213,7 @@ def cli_runtime_deps(tool_dir: Path, pip_name_fn) -> List[str]:
     ``envs/yolo``）。两条链路的依赖清单不同，本检查器只管前者——把后者列出来，
     避免「依赖就绪」被误读成「YOLO 环境也就绪」。
     """
-    names: Set[str] = set()
+    names: set[str] = set()
     for py in sorted(tool_dir.glob("*.py")):
         if py.name == "tool.py":
             continue
@@ -244,15 +241,15 @@ def check_module_installed(module_name: str, python_exe: str) -> bool:
     )
     try:
         result = subprocess.run(
-            [python_exe, "-c", code, module_name],
+            [python_exe, "-c", code, module_name], check=False,
             capture_output=True, text=True, timeout=30,
         )
         return result.returncode == 0
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
-def check_and_install(dry_run: bool = False) -> Dict[str, List[str]]:
+def check_and_install(dry_run: bool = False) -> dict[str, list[str]]:
     """检查所有工具的运行环境，必要时用 uv 初始化/重建工具独立 .venv。
 
     单一方案：环境操作全部经 uv。已有 requirements.txt 的工具据此重建；
@@ -267,7 +264,7 @@ def check_and_install(dry_run: bool = False) -> Dict[str, List[str]]:
     python_exe = get_python_exe()
     impl_dirs = tool_impl_dirs()
     if not impl_dirs:
-        print(f"❌ 工具实现目录不存在")
+        print("❌ 工具实现目录不存在")
         sys.exit(1)
 
     print("🔍 检查工具运行环境（uv 管理的工具独立 .venv）")
@@ -275,9 +272,9 @@ def check_and_install(dry_run: bool = False) -> Dict[str, List[str]]:
     print(f"   项目解释器: {python_exe}")
     print()
 
-    rows: List[Tuple[str, str, str]] = []   # (工具, 状态, 环境)
-    failed: List[str] = []
-    pending: List[Tuple[Path, str, List[str]]] = []  # (目录, 动作, specs)
+    rows: list[tuple[str, str, str]] = []   # (工具, 状态, 环境)
+    failed: list[str] = []
+    pending: list[tuple[Path, str, list[str]]] = []  # (目录, 动作, specs)
 
     for impl_root in impl_dirs:
         for tool_path in sorted(impl_root.iterdir()):
@@ -293,6 +290,11 @@ def check_and_install(dry_run: bool = False) -> Dict[str, List[str]]:
                 if dry_run:
                     rows.append((tool_path.name, "✅ 依赖就绪", "独立 .venv"))
                     continue
+                try:
+                    _deps._check_install_allowed()
+                except PermissionError as exc:
+                    rows.append((tool_path.name, f"跳过依赖同步，{exc}", "独立 .venv"))
+                    continue
                 uv = _deps.uv_bin()
                 venv_py = str(_deps.venv_python_path(tool_path))
                 r = subprocess.run(
@@ -300,7 +302,7 @@ def check_and_install(dry_run: bool = False) -> Dict[str, List[str]]:
                      "--python", venv_py,
                      "--index-strategy", "unsafe-best-match"],
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    env=_deps.uv_env(), timeout=1800,
+                    env=_deps.uv_env(), timeout=1800, check=False,
                 )
                 if r.returncode == 0:
                     rows.append((tool_path.name, "✅ 依赖就绪", "独立 .venv"))
@@ -331,7 +333,7 @@ def check_and_install(dry_run: bool = False) -> Dict[str, List[str]]:
 
     # CLI 脚本的依赖不在工具 .venv 里（跑在 envs/yolo），单列一段说明，
     # 否则「✅ 依赖就绪」会被当成整个工具链就绪。
-    cli_extras: Dict[str, List[str]] = {}
+    cli_extras: dict[str, list[str]] = {}
     for impl_root_ in impl_dirs:
         for tool_path_ in sorted(impl_root_.iterdir()):
             if not tool_path_.is_dir() or not (tool_path_ / "tool.py").exists():
@@ -362,7 +364,7 @@ def check_and_install(dry_run: bool = False) -> Dict[str, List[str]]:
                     _deps.freeze_requirements(tool_path)
                     print("✅")
                     rows.append((tool_path.name, "✅ 依赖就绪", "独立 .venv"))
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - 按工具汇总错误并继续检查
                     print(f"❌ {e}")
                     failed.append(tool_path.name)
             print()

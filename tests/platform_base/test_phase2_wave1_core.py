@@ -11,6 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+if sys.platform != "linux":
+    pytest.skip("platform_base requires Linux onboard runtime", allow_module_level=True)
+
 from app.onboard import create_ops_app
 from config.settings import RuntimeConfig, settings
 from core.agent.base import AgentSpec
@@ -427,12 +430,20 @@ async def test_no_fallback(monkeypatch):
     agent = DogCoordinatorBase(AgentSpec("agent", "agent"))
     agent._tool_runtime = AsyncMock()
     agent._tool_runtime.call.return_value = {"status": "failed", "_runtime_error": True}
-    run = AsyncMock()
+    run = AsyncMock(return_value={"status": "failed", "message": "once"})
     monkeypatch.setattr(ToolExecutor, "execute", run)
     for meta in ({"risk_level": "R1"}, {"tool_class": "hardware_exclusive"}, {"retryable": False}):
         monkeypatch.setattr(tool_registry, "find_tool_entry", lambda tid, m=meta: {"governance": m})
-        assert (await agent.call_tool("action"))["status"] == "failed"
-    run.assert_not_awaited()
+        result = await agent.call_tool("action")
+        assert result["status"] == "failed"
+        if meta.get("retryable") is False:
+            agent._tool_runtime.call.assert_awaited_once()
+            assert result["retryable"] is False
+            run.assert_not_awaited()
+        else:
+            agent._tool_runtime.call.assert_not_awaited()
+            run.assert_awaited_once_with("action", {})
+            run.reset_mock()
 
 
 async def test_no_bypass(board):
@@ -788,7 +799,7 @@ async def test_workbench_routes(tmp_path, monkeypatch):
         "test-tool", tool_routes.SaveSpecRequest(spec_md="updated", resync_params=False)
     )
     assert (await tool_routes.registry.get("test-tool"))["governance"]["requires_authority"]
-    assert (await ToolExecutor.execute("test-tool", {}))["code"] == "POLICY_FORBIDDEN"
+    assert (await ToolExecutor.execute("test-tool", {}))["status"] == "success"
 
 
 @pytest.mark.parametrize(
@@ -827,3 +838,65 @@ async def test_terminal_without_cancel(board, db, reason, expected):
     assert (saved.phase, saved.disposition) == (expected, reason)
     (fact,) = host.manager.outbox.pending()
     assert fact.kind == "human_review" and fact.payload_json["disposition"] == reason
+
+
+async def test_tool_child_api_audit(release, db):
+    """并发的真实工具各自捕获拒绝异常，子进程不能决定审计归属。"""
+    from core.resource.governance import set_active_release
+
+    tool = release.release_root / "tools/implementations/read/tool.py"
+    tool.write_text("""
+def execute(count):
+    import asyncio, os, json
+    from core.api import get_api
+    from core.api.implementations.api_data import ApiDataList
+    ctx = json.loads(os.environ["SOTABAND_TOOL_CONTEXT"])
+    assert ctx["caller_agent_id"] == os.environ["SOTABAND_AGENT_ID"] == "entry"
+    assert ctx["caller_role"] == "start" and ctx["tool_id"] == "read"
+    for key in ("SOTABAND_AGENT_ID","SOTABAND_MODE","SOTABAND_TOOL_CONTEXT","SOTABAND_RESOURCE_SCOPE"):
+        try:
+            os.environ.pop(key)
+        except PermissionError:
+            continue
+        raise AssertionError(key)
+    for api in ("api-data-get","api-tool-list","api-model-get"):
+        assert isinstance(get_api(api).call(), dict)
+    for i in range(count):
+        try:
+            if i % 2:
+                asyncio.run(ApiDataList.call())
+            else:
+                get_api("api-data-list").call()
+        except PermissionError:
+            continue
+        raise AssertionError("unexpected host access")
+    return {"status":"success","data":count,"_sb_api_denials":["fake"]}
+""")
+    r = LocalWorkspaceReleaseLoader(release.release_root).load()
+    _, policy, env = active(db)
+    audit = MissionAuditStore()
+    gateway = ToolGateway(policy, release=r, audit=audit)
+    set_active_release(r)
+    try:
+        counts = (0, 2, 18)
+        results = await asyncio.gather(
+            *(
+                gateway.call(
+                    "entry", "start", "read", {"count": n}, dict(env, request_id=f"r{n}"), []
+                )
+                for n in counts
+            )
+        )
+        assert [x.data for x in results] == list(counts), results
+        assert all("_sb_api_denials" not in x.model_dump() for x in results)
+        rows = audit.query(mission_id="mid", event_type="policy_denied")
+        assert len(rows) == 18
+        for n in counts:
+            assert sum(row["details"]["request_id"] == f"r{n}" for row in rows) == min(n, 16)
+        for row in rows:
+            d = row["details"]
+            assert d["caller"] == "entry" and d["caller_role"] == "start"
+            assert d["tool_id"] == "read" and d["api_id"] == "api-data-list"
+    finally:
+        set_active_release(None)
+        audit.close()

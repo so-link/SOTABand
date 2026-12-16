@@ -62,7 +62,7 @@ def fail(msg: str) -> None:
 def run(cmd, cwd=None, check=True, quiet=False, env=None) -> int:
     if not quiet:
         info("$ " + " ".join(str(c) for c in cmd))
-    proc = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env)
+    proc = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, check=False)
     if check and proc.returncode != 0:
         fail(f"命令失败 (exit {proc.returncode}): {' '.join(str(c) for c in cmd)}")
     return proc.returncode
@@ -110,19 +110,34 @@ def wait_http(url: str, timeout: float = 30.0) -> bool:
             with urllib.request.urlopen(url, timeout=2) as r:
                 if r.status == 200:
                     return True
-        except Exception:
+        except OSError:
             time.sleep(0.5)
     return False
 
 
 # ── 安装 ─────────────────────────────────────────────────────
 
+def _install_allowed() -> bool:
+    # 引导阶段可能还没安装项目，策略模块仅使用标准库。
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from core.resource.deps import _check_install_allowed
+
+    try:
+        _check_install_allowed()
+    except PermissionError:
+        return False
+    return True
+
+
 def step_venv() -> Path:
     py = venv_python()
     if py.exists():
         ok(f"虚拟环境已存在: {VENV}")
         return py
-    if sys.version_info < (3, 11):
+    if not _install_allowed():
+        fail("禁止在线安装，请预先准备项目 venv")
+    if sys.version_info < (3, 11):  # noqa: UP036 - 安装前可能运行在旧版 Python 上
         fail(f"需要 Python >= 3.11，当前 {sys.version.split()[0]}。macOS: brew install python@3.12")
     info("创建虚拟环境 venv/ ...")
     run([sys.executable, "-m", "venv", VENV])
@@ -131,6 +146,8 @@ def step_venv() -> Path:
 
 
 def step_pip_config(py: Path, mirror: str | None):
+    if not _install_allowed():
+        return
     # 镜像源兜底：uv 侧索引由 main() 注入 UV_DEFAULT_INDEX 统一传导，
     # 这里保证用户手动使用 venv 内 pip 时同样走镜像
     # venv 内 pip 配置路径: Windows 为 venv\pip.ini，Unix 为 venv/pip.conf
@@ -148,7 +165,7 @@ def step_pip_config(py: Path, mirror: str | None):
 
             urllib.request.urlopen("https://pypi.org/simple/", timeout=5)
             ok("PyPI 直连正常")
-        except Exception:
+        except OSError:
             info("⚠ 无法访问 pypi.org，若安装失败请重跑并加: --mirror https://pypi.tuna.tsinghua.edu.cn/simple")
 
 
@@ -156,24 +173,29 @@ def deps_installed(py: Path) -> bool:
     """用目标解释器探测后端依赖是否已装（存在性探测，不真实 import）"""
     code = (
         "import importlib.util, sys; "
-        "sys.exit(0 if all(importlib.util.find_spec(m) for m in ('fastapi', 'uvicorn', 'openai')) else 1)"
+        "sys.exit(0 if all(importlib.util.find_spec(m) for m in ('fastapi', 'uvicorn', 'openai', 'filelock', 'httpx')) else 1)"
     )
     try:
-        return subprocess.run([str(py), "-c", code], capture_output=True, timeout=30).returncode == 0
-    except Exception:
+        return subprocess.run([str(py), "-c", code], capture_output=True, timeout=30, check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
 def step_python_deps(py: Path, skip_tools: bool, mirror: str = ""):
     # uv 是唯一的包管理面：缺失时先 venv 内 pip 引导，之后全部安装经 uv
-    sys.path.insert(0, str(ROOT))
-    from core.resource.deps import ensure_uv, uv_env
+    if not _install_allowed():
+        if not deps_installed(py):
+            fail("禁止在线安装，项目依赖未就绪，请预装依赖")
+        info("禁止在线安装，沿用预装环境，跳过工具依赖同步")
+        return
+    from core.resource.deps import _check_install_allowed, ensure_uv, uv_env
     uv = ensure_uv(str(py), mirror=mirror or "")
     ok(f"uv 就绪: {uv}")
     if deps_installed(py):
         ok("Python 依赖已安装（跳过安装）")
     else:
         info("安装 Python 依赖（uv pip install -e '.[dev]'）...")
+        _check_install_allowed()
         run([uv, "pip", "install", "-e", ".[dev]", "--python", str(py)], cwd=ROOT, env=uv_env())
         ok("Python 依赖安装完成")
     if skip_tools:
@@ -233,6 +255,9 @@ def step_yolo(gpu: bool, mirror: str, skip: bool, gpu_source: str = "mirror"):
     该环境要求 Python 3.11，版本不符时脚本 fail-fast，这里降级为提示，
     不让整个安装流程中断。
     """
+    if not _install_allowed():
+        info("禁止在线安装，跳过 YOLO 环境准备")
+        return
     if skip:
         info("已跳过 YOLO 环境（--skip-yolo）：训练/推理工具不可用")
         return
@@ -297,19 +322,19 @@ def step_yolo_weights():
 # ── 启动 ─────────────────────────────────────────────────────
 
 def spawn(cmd, cwd, log_path: Path, env) -> subprocess.Popen:
-    log = open(log_path, "w", encoding="utf-8")
     kwargs = {}
     if IS_WIN:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen([str(c) for c in cmd], cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env, **kwargs)
+    with open(log_path, "w", encoding="utf-8") as log:
+        return subprocess.Popen([str(c) for c in cmd], cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env, **kwargs)
 
 
 def kill_tree(pid: int):
     """终止整个进程树（spawn 时子进程是独立组长，按进程组杀，避免 npm→vite 孙进程残留）"""
     if IS_WIN:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)
         return
     # 注意：不能用 getpgid(pid) 取组——组长（如 npm 包装进程）先退出时 getpgid 会失败，
     # 但只要进程组还有成员，killpg(pid) 依然有效（spawn 时 start_new_session 保证 pgid == pid）
@@ -445,6 +470,8 @@ def main():
     ap.add_argument("--skip-yolo", action="store_true",
                     help="跳过 YOLO 环境（训练/推理工具将不可用）")
     a = ap.parse_args()
+    if a.command != "stop" and os.getenv("SOTABAND_MODE", "").strip().lower() == "onboard":
+        fail("serve.py 仅用于 workbench，请使用 python -m app.onboard")
 
     if a.mirror:
         # core.resource.deps.uv_env() 外部已设置 UV_DEFAULT_INDEX 时不再注入默认镜像，

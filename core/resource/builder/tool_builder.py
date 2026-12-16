@@ -25,6 +25,13 @@ def _debug_exec_timeout() -> float:
     return get_debug_exec_timeout()
 
 
+def debug_round_limit(entry: dict | None, requested: int) -> int:
+    from core.resource.governance import ToolGovernanceMeta
+
+    meta = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
+    return min(requested, 1) if meta.controlled or not meta.retryable else requested
+
+
 def _debug_max_rounds() -> int:
     """自动调试最大轮数，可通过 .env 的 DEBUG_MAX_ROUNDS 调整。"""
     return get_debug_max_rounds()
@@ -887,8 +894,10 @@ FINAL CHECKLIST (verify before output):
         # 静态安全审查（todo 3.2）：命中阻断项则拒绝执行，stderr 携带
         # 错误清单回流自动调试循环。ToolExecutor 内还有统一 choke point
         # 兜底；这一层前置的意义是让沙箱路径尽早失败、事件结构清晰。
-        from core.security.code_scan import scan_code
-        scan = scan_code(code)
+        from core.resource.registry.tool_registry import find_tool_entry
+        from core.security.trusted_boundary import scan_registered
+
+        scan = scan_registered(code, tid, (find_tool_entry(tid) or {}).get("governance"))
         if not scan.ok:
             msg = "静态安全审查未通过：\n" + "\n".join(f"- {e}" for e in scan.errors)
             return {
@@ -997,6 +1006,7 @@ FINAL CHECKLIST (verify before output):
         import asyncio
         import threading
 
+        from core.deps import import_name_for
         from core.resource import deps as _deps
 
         tool_dir = _deps.resolve_tool_dir(tool_id)
@@ -1005,8 +1015,8 @@ FINAL CHECKLIST (verify before output):
 
         bootstrap_error = ""
         try:
-            uv = _deps.uv_bin()
             if not _deps.venv_exists(tool_dir):
+                _deps._check_install_allowed()
                 tool_py = tool_dir / "tool.py"
                 code_text = tool_py.read_text(encoding="utf-8") if tool_py.exists() else ""
                 all_mods = self._extract_imports(code_text) if code_text else []
@@ -1040,10 +1050,15 @@ FINAL CHECKLIST (verify before output):
             yield {"event": "deps_done", "data": {"python": exec_python, "results": results}}
             return
 
-        def _pip_worker(dep: str, output_queue: asyncio.Queue, extra_flags: list[str] | None = None):
+        loop = asyncio.get_running_loop()
+
+        def _pip_worker(uv, dep: str, output_queue: asyncio.Queue, extra_flags: list[str]):
             """在线程中执行 uv 安装，逐行推入 queue"""
-            parts = _deps.uv_pip_install_argv(uv, exec_python, dep) + (extra_flags or [])
+            def emit(kind, value):
+                loop.call_soon_threadsafe(output_queue.put_nowait, (kind, value))
+
             try:
+                parts = _deps.uv_pip_install_argv(uv, exec_python, dep) + extra_flags
                 proc = subprocess.Popen(
                     parts,
                     stdout=subprocess.PIPE,
@@ -1054,23 +1069,39 @@ FINAL CHECKLIST (verify before output):
                 for line in proc.stdout:
                     line = line.rstrip()
                     if line:
-                        output_queue.put_nowait(("line", line))
+                        emit("line", line)
                 proc.wait()
-                output_queue.put_nowait(("done", proc.returncode))
+                emit("done", proc.returncode)
+            except PermissionError as e:
+                emit("denied", str(e))
             except Exception as e:
                 logger.debug("_pip_worker 捕获异常", exc_info=True)
-                output_queue.put_nowait(("error", str(e)))
+                emit("error", str(e))
 
         results = []
         for dep in dependencies:
             dep = dep.strip()
             if not dep: continue
 
-            module_name = dep.split("==")[0].split(">=")[0].split("<=")[0].strip()
-
-            if self._is_installed(exec_python, module_name):
+            try:
+                installed = self._is_installed(exec_python, import_name_for(dep))
+            except (OSError, subprocess.SubprocessError) as exc:
+                failure = {"dep": dep, "env": env_label, "reason": str(exc)}
+                results.append({**failure, "success": False})
+                yield {"event": "dep_failed", **failure}
+                continue
+            if installed:
                 yield {"event": "dep_already", "dep": dep, "env": env_label}
                 results.append({"dep": dep, "success": True, "env": env_label, "already": True})
+                continue
+
+            try:
+                _deps._check_install_allowed()
+                uv = _deps.uv_bin()
+            except (PermissionError, RuntimeError) as exc:
+                failure = {"dep": dep, "env": env_label, "reason": str(exc)}
+                results.append({**failure, "success": False})
+                yield {"event": "dep_failed", **failure}
                 continue
 
             yield {"event": "dep_installing", "dep": dep, "env": env_label}
@@ -1083,7 +1114,7 @@ FINAL CHECKLIST (verify before output):
             for attempt in range(max_retries + 1):
                 q = asyncio.Queue()
                 all_output = ""
-                thread = threading.Thread(target=_pip_worker, args=(current_dep, q, extra_flags), daemon=True)
+                thread = threading.Thread(target=_pip_worker, args=(uv, current_dep, q, extra_flags), daemon=True)
                 thread.start()
 
                 # 从 queue 读取输出，短超时轮询 + 停止检查
@@ -1092,7 +1123,7 @@ FINAL CHECKLIST (verify before output):
                 PIP_TOTAL_TIMEOUT = 300  # pip 总超时 5 分钟
                 while True:
                     # 检查停止信号
-                    if not is_debug_running(tool_id):
+                    if stop_event is not None and not is_debug_running(tool_id):
                         all_output += "\n[已停止] 调试已停止\n"
                         retcode = -1
                         break
@@ -1114,6 +1145,9 @@ FINAL CHECKLIST (verify before output):
                         elif kind == "done":
                             retcode = data
                             break
+                        elif kind == "denied":
+                            all_output, retcode = data, -2
+                            break
                         elif kind == "error":
                             all_output += f"\n[错误] {data}\n"
                             retcode = -1
@@ -1123,6 +1157,8 @@ FINAL CHECKLIST (verify before output):
                         continue
 
                 thread.join(timeout=5)
+                if retcode == -2:
+                    break
                 if retcode == 0:
                     yield {"event": "pip_result", "ok": True, "output": all_output[-1000:]}
                     break
@@ -1268,8 +1304,11 @@ FINAL CHECKLIST (verify before output):
         """
         import asyncio
 
+        from core.resource.registry.tool_registry import find_tool_entry
+
         if max_rounds is None:
             max_rounds = _debug_max_rounds()
+        max_rounds = debug_round_limit(find_tool_entry(tool_id), max_rounds)
 
         current_code = code
         set_debug_running(tool_id)

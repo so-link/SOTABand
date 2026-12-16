@@ -1653,12 +1653,15 @@ yield self._step("reply", "回复完成", "done")
                 stderr = "[debug] Agent 子进程无任何输出即退出"
             return {"exit_code": 1, "stdout": stdout, "stderr": stderr, "success": False}
 
+        from core.user_paths import runtime_env
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 str(paths.PROJECT_ROOT / "core" / "agent" / "entrypoint.py"),
                 "--agent-id", debug_id,
                 "--impl-path", str(impl_dir),
+                env={**_os.environ, **runtime_env()},
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

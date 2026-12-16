@@ -868,7 +868,7 @@ class SaveSpecRequest(BaseModel):
 
 @router.post("/{agent_id}/save-spec")
 async def save_agent_spec(agent_id: str, req: SaveSpecRequest):
-    """保存手工编辑后的 MD 规范文档"""
+    """保存规范。空文档只接受显式治理更新，正文与文件保持不变。"""
     entry = await _visible_agent(agent_id)
     # 就地写回命中的层：内置版本仅超级管理员可改，普通用户先 fork
     from app.api.deps import ensure_can_touch_builtin
@@ -880,7 +880,7 @@ async def save_agent_spec(agent_id: str, req: SaveSpecRequest):
             return {"saved": agent_id}
         raise HTTPException(400, "文档内容不能为空")
 
-    updates = registration(req.spec_md, req.governance, AgentGovernanceMeta, entry)
+    updates = registration(req.spec_md, req.governance or entry.get("governance"), AgentGovernanceMeta, entry)
     await registry.update(agent_id, updates)
     # 优先写回原位置（内置资源就地更新）；不存在则写私有目录
     spec_path = _locate_agent_spec_path(agent_id) or (registry._get_spec_dir() / f"{agent_id}.md")
@@ -1346,7 +1346,9 @@ async def sync_spec_from_code(agent_id: str, req: SyncSpecRequest):
     # 落盘：更新 registry 的 raw_md 与 spec 目录下的两份文档。
     # 必须就地写回原位置：读按「内置 + 私有」顺序检索，写若固定落私有目录，
     # 内置 Agent 同步出来的新文档就会被内置那份遮蔽（表现为同步没生效）。
-    await registry.update(agent_id, {"raw_md": cleaned})
+    updates = registration(cleaned, entry.get("governance"), AgentGovernanceMeta, entry)
+    cleaned = updates["raw_md"]
+    await registry.update(agent_id, updates)
     spec_path = _locate_agent_spec_path(agent_id) or (registry._get_spec_dir() / f"{agent_id}.md")
     impl_dir = _locate_agent_impl_dir(agent_id) or (registry._get_impl_dir() / agent_id)
     for p in (spec_path, impl_dir / "spec.md"):

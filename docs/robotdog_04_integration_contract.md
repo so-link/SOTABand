@@ -2,6 +2,14 @@
 
 从 `SOTABand/` 运行。先读 [可运行的方案生成器](../tests/platform_base/mocks/release.py)、[04 子进程](../tests/platform_base/mocks/mock_04_action.py) 和 [模拟 05](../tests/platform_base/mocks/mock_05_gateway.py)。首期只做原地取证。03 给意图，04 决定步骤，宿主裁决并串行派发，05 提供回执和可核对的遥测。
 
+## 调试与部署边界
+
+- **工作台直接执行可能操作真实设备。** `workbench` 的测试、执行和自动调试默认不经过板端 `ToolGateway`。先接模拟 05，勿用真机地址或凭据。受控工具以及 `trusted_boundary` 工具使用一次性进程。即使手工传入代码，也会执行静态扫描并按注册 ID 核验受信代码的 SHA-256。Agent 配置 `use_tool_gateway: true` 可显式走网关，无网关时返回失败。
+- 受控或不可重试工具的自动调试、修改并调试至多一轮。此类草稿请使用单次测试。普通工具常驻进程尚未接到请求时允许首次执行，写入管道后失联的不可重试工具禁止回退重跑。请先查单。
+- `onboard` 必须通过宿主网关。工具的 `SOTABAND_TOOL_CONTEXT` 包含宿主提供的 `caller_agent_id`、`caller_role`、`tool_id` 和本次任务标识。不要修改身份、模式和资源范围。工具与 Agent 可调用 `api-data-get`、`api-model-get`、`api-tool-list`，只有设备宿主可调用 `api-data-list`。工具捕获拒绝异常后正常返回时，宿主仍按请求记入最多 16 条 `policy_denied`。进程被强杀时无法通过结果回传。
+- 板端和禁用在线安装的工作台只使用预装依赖。已有工具虚拟环境按模块存在性探测，`dep_already` 不保证版本满足约束。缺依赖时先在研发环境准备。工作台子进程保留普通业务配置，不转交 `SOTABAND_OPS_TOKEN` 或 `SOTABAND_ONBOARD_CONFIG`。
+- 工作台的 Agent 和工具 `save-spec` 接受空白 `spec_md` 加显式 `governance`，仅更新注册表并保留文档。两者都没有时返回 400。修改治理请提交显式字段，文档反推与表格更新沿用已保存治理值。
+
 ## 1. 用临时发布目录注册
 
 `release_root` 是资源根。`runtime_dir` 独立可写，放 `host.lock`、`mission.db`、`audit.db` 和 `artifacts/`，不得嵌入发布根。先生成一份可直接检查的 HM2 样例。
@@ -162,6 +170,8 @@ def make_host(runtime, gateway):
 用 `app.onboard.main(host_factory=...)` 时工厂签名为 `(runtime, scheme_dir)`，构造宿主时透传 `scheme_dir`。默认 CLI 没有实现真机查单。05 适配工具保留 `execute(**params)`，按关联 ID 返回诸如 `{"phase":"SUCCEEDED","final":true,"code":"OK","evidence":"telemetry","quality":{"status":"LIVE"},"data":{"file_id":"f1","file_name":"visible.jpg"}}` 的原始字典交门面归一化。只有收到对应证据时才能返回该终态。
 
 ## 5. 联调与交付前检查
+
+板端验收套件 `tests/platform_base` 需要 Linux，其他系统收集时会跳过。工作台和离线策略可单独运行 `python -m pytest -q tests/unit/test_workbench_tool_policy.py tests/unit/test_offline_dependency_policy.py tests/unit/test_child_runtime_env.py tests/unit/test_governance_persistence.py`。
 
 ```bash
 SOTABAND_HOME="$(mktemp -d)" ./venv/bin/python -m pytest -q tests/platform_base/test_p0_runtime_closure.py

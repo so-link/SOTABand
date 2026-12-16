@@ -180,6 +180,7 @@ def create_tool_venv(tool_dir: Path, specs: list[str] | None = None,
     tool_dir.mkdir(parents=True, exist_ok=True)
 
     def _run(argv: list[str]):
+        _check_install_allowed()
         return subprocess.run(
             [uv] + argv, capture_output=True, text=True,
             encoding="utf-8", errors="replace",
@@ -222,6 +223,7 @@ def uv_pip_install_argv(uv: str, venv_python: str, spec: str) -> list[str]:
     迁移导入/流式安装传来的冻结 spec）在清华主索引上不存在，需要该索引供给；
     裸名 torch 经 best-match 也会自动选中 local version 更高的 +cpu 构建。
     """
+    _check_install_allowed()
     return [uv, "pip", "install", spec, "--python", venv_python,
             "--extra-index-url", "https://download.pytorch.org/whl/cpu",
             "--index-strategy", "unsafe-best-match"]

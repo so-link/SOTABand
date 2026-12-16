@@ -180,6 +180,8 @@ def runtime_env(extra: dict | None = None) -> dict:
     }
     if extra:
         env.update({k: str(v) for k, v in extra.items()})
+    # 覆盖宿主继承来的凭据，也防止子进程重新从工作台 .env 加载。
+    env.update(SOTABAND_CHILD_PROCESS="1", SOTABAND_OPS_TOKEN="", SOTABAND_ONBOARD_CONFIG="")
     if is_onboard_mode():
         runtime = settings.runtime
         env.update(
@@ -188,8 +190,7 @@ def runtime_env(extra: dict | None = None) -> dict:
             SOTABAND_OWNER_UID=runtime.device_uid, SOTABAND_USER_HOME=str(user_home()),
             SOTABAND_RUNTIME_DIR=str(runtime.runtime_dir), SOTABAND_RELEASE_ROOT=str(runtime.release_root),
             SOTABAND_ALLOW_AGENT_HTTP=str(runtime.allow_agent_http),
-            # 环境会与 os.environ 合并，不能向子进程转交宿主运维凭据或配置文件。
-            SOTABAND_ONBOARD_CONFIG="", SOTABAND_OPS_TOKEN="", PYTHONDONTWRITEBYTECODE="1",
+            PYTHONDONTWRITEBYTECODE="1",
         )
     return env
 

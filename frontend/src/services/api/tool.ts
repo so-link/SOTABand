@@ -116,6 +116,10 @@ async function _consumeSse(
   throw new Error('流意外结束，未收到 done 事件')
 }
 
+export function isControlledTool(meta: ToolGovernanceMeta) {
+  return meta.tool_class !== 'software' || meta.risk_level !== 'R0' || meta.requires_authority
+}
+
 function extractIdName(md: string) {
   const idMatch = md.match(/^id:\s*(.+)$/m)
   const nameMatch = md.match(/^name:\s*(.+)$/m)
@@ -311,8 +315,9 @@ export const toolApi = {
     return data as { code: string; params: Array<Record<string, unknown>>; modes?: Array<{ id: string; name: string; desc?: string }> }
   },
 
-  async testWithInput(specMd: string, code: string, testInputs: Record<string, string>, files?: File[], signal?: AbortSignal) {
-    const { toolId, toolName } = extractIdName(specMd)
+  async testWithInput(specMd: string, code: string, testInputs: Record<string, string>, files?: File[], signal?: AbortSignal, editingToolId?: string | null) {
+    const { toolId: parsedId, toolName } = extractIdName(specMd)
+    const toolId = editingToolId || parsedId
     const form = new FormData()
     form.append('spec_md', specMd); form.append('tool_id', toolId); form.append('tool_name', toolName)
     form.append('code', code); form.append('test_input_json', JSON.stringify(testInputs))
@@ -360,8 +365,9 @@ export const toolApi = {
     return res.json() as Promise<{ file_path: string; file_name: string }>
   },
 
-  async autoDebug(specMd: string, code: string, testInputs: Record<string, string>, files: File[] | undefined, onEvent: (type: string, data: Record<string, unknown>) => void, signal?: AbortSignal) {
-    const { toolId, toolName } = extractIdName(specMd)
+  async autoDebug(specMd: string, code: string, testInputs: Record<string, string>, files: File[] | undefined, onEvent: (type: string, data: Record<string, unknown>) => void, signal?: AbortSignal, editingToolId?: string | null) {
+    const { toolId: parsedId, toolName } = extractIdName(specMd)
+    const toolId = editingToolId || parsedId
     const form = new FormData()
     form.append('spec_md', specMd); form.append('tool_id', toolId); form.append('tool_name', toolName)
     form.append('code', code); form.append('test_input_json', JSON.stringify(testInputs))
@@ -398,8 +404,8 @@ export const toolApi = {
     }
   },
 
-  async stopAutoDebug(specMd: string) {
-    const { toolId } = extractIdName(specMd)
+  async stopAutoDebug(specMd: string, editingToolId?: string | null) {
+    const toolId = editingToolId || extractIdName(specMd).toolId
     const res = await fetch(`${BASE_URL}/api/tool/auto-debug/stop`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ tool_id: toolId }),

@@ -259,7 +259,7 @@ class BaseAgent(ABC):
         from core.resource.registry.tool_registry import find_tool_entry
         from core.user_paths import is_onboard_mode
 
-        gateway = is_onboard_mode() or self.config.get("use_tool_gateway")
+        gateway = is_onboard_mode() or self.config.get("use_tool_gateway") is True
         meta = (
             None
             if gateway
@@ -267,7 +267,7 @@ class BaseAgent(ABC):
                 (find_tool_entry(tool_id) or {}).get("governance", {})
             )
         )
-        if gateway or meta.controlled:
+        if gateway:
             if self._bus is not None:
                 options = {"step_id": step_id} if step_id else {}
                 reply = await self._bus.tool_gateway_call(tool_id, params, **options)
@@ -301,12 +301,12 @@ class BaseAgent(ABC):
         # 1) 尝试常驻路径
         runtime = self._tool_runtime
         result = None
-        if runtime is not None:
+        if runtime is not None and not meta.controlled and meta.trust_level == "standard":
             try:
                 result = await runtime.call(tool_id, params)
             except (TimeoutError, OSError) as exc:
                 result = {"status": "failed", "message": str(exc), "_runtime_error": True}
-            if not meta.retryable and (result is None or result.get("_runtime_error")):
+            if result is not None and result.get("_runtime_error") and not meta.retryable:
                 return {
                     "status": "failed",
                     "message": "常驻执行未确认，禁止重试",

@@ -81,15 +81,21 @@ class ToolExecutor:
         from core.resource.governance import ToolGovernanceMeta
         from core.resource.registry.tool_registry import find_tool_entry
         from core.security.trusted_boundary import load_manifests
+        from core.user_paths import is_onboard_mode
 
         entry = find_tool_entry(tool_id)
         meta = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
-        if meta.controlled:
+        if meta.controlled and is_onboard_mode():
             return {
                 "status": "failed",
                 "code": "POLICY_FORBIDDEN",
                 "message": "ToolGateway required",
             }
+        if meta.controlled:
+            logger.info(
+                "workbench_controlled_tool_debug",
+                extra={"tool_id": tool_id, "risk_level": meta.risk_level, "tool_class": meta.tool_class},
+            )
         if meta.trust_level == "trusted_boundary":
             return cls._security_gate(
                 code,
@@ -243,6 +249,20 @@ class ToolExecutor:
                 "\n"
             )
 
+        binding = ""
+        merge_denials = ""
+        if _settings.runtime.mode == "onboard":
+            binding = (
+                "from core.api.policy import bind_child, denial_reporter\n"
+                f"bind_child(os.environ['SOTABAND_AGENT_ID'], {tool_id!r})\n"
+                "_sec_denials = []\n"
+                "def _sec_denied(api_id):\n"
+                "    if len(_sec_denials) < 16:\n"
+                "        _sec_denials.append(str(api_id)[:128])\n"
+                "denial_reporter.set(_sec_denied)\n"
+            )
+            merge_denials = "    result['_sb_api_denials'] = _sec_denials\n"
+
         # 文件写入白名单 → 绝对路径
         # 注意：构建侧（本进程）与 hook 运行侧（子进程）同机同平台，
         # 统一 normpath+normcase 规范化，避免 Windows 反斜杠/正斜杠混用
@@ -307,7 +327,7 @@ class ToolExecutor:
             "_sec_net_enforce = " + ("True" if sec.runtime_enforce_network else "False") + "\n"
             "\n"
             "# ── 资源限制 ──\n"
-            + rlimit_block +
+            + binding + rlimit_block +
             "\n"
             "# ── 审计钩子 ──\n"
             "def _sec_audit(event, args):\n"
@@ -382,6 +402,7 @@ class ToolExecutor:
             "    \"\"\"把运行时违规合并进结果 dict\"\"\"\n"
             "    if _sec_violations:\n"
             "        result['_security_violations'] = list(_sec_violations)\n"
+            + merge_denials +
             "    return result\n"
             "\n"
         )
@@ -496,7 +517,9 @@ class ToolExecutor:
 
     # 许可仅存在于持有发布视图的宿主进程，绑定本次 task、工具、参数对象并原子消费。
     @classmethod
-    async def _execute_approved(cls, release, tool_id, params, envelope):
+    async def _execute_approved(
+        cls, release, tool_id, params, envelope, *, caller_agent_id, caller_role
+    ):
         from core.resource.governance import active_release
 
         if (
@@ -521,6 +544,7 @@ class ToolExecutor:
             )
             if key in envelope
         }
+        context.update(caller_agent_id=caller_agent_id, caller_role=caller_role, tool_id=tool_id)
         _permits[ticket] = (asyncio.current_task(), tool_id, params, release, context)
         try:
             timeout = 30 if release.tools[tool_id].risk_level == "SAFE" else None
@@ -590,11 +614,7 @@ class ToolExecutor:
                 return {"status": "failed", "message": f"工具代码不存在: {impl_file}"}
             code = impl_file.read_bytes().decode("utf-8")
 
-        blocked = (
-            cls._registry_gate(tool_id, code)
-            if from_registry
-            else cls._security_gate(code, **approval)
-        )
+        blocked = cls._security_gate(code, **approval) if permit else cls._registry_gate(tool_id, code)
         if blocked is not None:
             return blocked
 
@@ -611,6 +631,7 @@ class ToolExecutor:
         try:
             _env, _cwd = cls._launch_env_cwd()
             if permit:
+                _env["SOTABAND_AGENT_ID"] = permit[4]["caller_agent_id"]
                 _env["SOTABAND_TOOL_CONTEXT"] = json.dumps(permit[4])
                 _env["SOTABAND_RESOURCE_SCOPE"] = json.dumps(release.scope)
             proc = await asyncio.create_subprocess_exec(
@@ -699,7 +720,7 @@ class ToolExecutor:
                 return {"status": "failed", "message": f"工具代码不存在: {impl_file}"}
             code = impl_file.read_bytes().decode("utf-8")
 
-        blocked = cls._registry_gate(tool_id, code) if from_registry else cls._security_gate(code)
+        blocked = cls._registry_gate(tool_id, code)
         if blocked is not None:
             return blocked
 

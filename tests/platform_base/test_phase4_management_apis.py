@@ -1,10 +1,14 @@
 """工作台管理契约，临时用户目录、真实鉴权中间件和 SQLite。"""
 
 import json
+import sys
 from pathlib import Path
 
 import httpx
 import pytest
+
+if sys.platform != "linux":
+    pytest.skip("platform_base requires Linux onboard runtime", allow_module_level=True)
 
 from app.api.routes import mission_routes
 from app.main import app
@@ -118,6 +122,7 @@ async def test_scheme_lifecycle(client):
     ],
 )
 async def test_governance_round_trip(client, path, meta):
+    assert (await client.post(path + "/save-spec", json={"spec_md": " "})).status_code == 400
     data = {"spec_md": "", "governance": meta}
     if "tool" in path:
         data["resync_params"] = False

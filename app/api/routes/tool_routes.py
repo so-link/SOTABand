@@ -2055,7 +2055,8 @@ async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> None:
     # 统一 choke point：raw_md 落盘走「命中层就地写」，内置文档仅超级管理员可改
     from app.api.deps import ensure_can_touch_builtin
     ensure_can_touch_builtin((entry or {}).get("source"), action="修改")
-    updates: dict = {"raw_md": md}
+    updates = registration(md, entry.get("governance"), ToolGovernanceMeta, entry)
+    md = updates["raw_md"]
     param_meta, modes = _parse_params_from_spec(md, entry.get("param_meta") or [])
     if param_meta:
         updates["param_meta"] = param_meta
@@ -2475,7 +2476,9 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
 
     spec_md = req.spec_md or ""
     test_params = req.test_params or {}
-    max_rounds = 50
+    from core.resource.builder.tool_builder import debug_round_limit
+
+    max_rounds = debug_round_limit(entry, 50)
 
     builder = ToolCodeBuilder()
     project_root = str(_Path(__file__).resolve().parent.parent.parent.parent)
@@ -3251,7 +3254,7 @@ class SaveSpecRequest(BaseModel):
 
 @router.post("/{tool_id}/save-spec")
 async def save_spec(tool_id: str, req: SaveSpecRequest):
-    """保存手工编辑后的 MD 规范文档"""
+    """保存规范。空文档只接受显式治理更新，正文与文件保持不变。"""
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -3274,7 +3277,7 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
     # 解析策略：确定性解析优先（界面手工编辑是高频操作，LLM 提取既慢
     # 又可能改写参数语义），仅当确定性解析拿不到参数时才走 LLM 兜底；
     # 同名参数继承旧条目的 hints，避免编辑一次默认值就把候选值弄丢。
-    updates = registration(req.spec_md, req.governance, ToolGovernanceMeta, entry)
+    updates = registration(req.spec_md, req.governance or entry.get("governance"), ToolGovernanceMeta, entry)
     param_meta: list = []
     if req.resync_params:
         param_meta, modes = await _parse_params_from_spec_async(

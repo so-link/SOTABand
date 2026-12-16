@@ -47,6 +47,12 @@ def _load_dotenv() -> None:
         if os.getenv(key) == value:
             del os.environ[key]
     _file_values.clear()
+    child = os.getenv("SOTABAND_CHILD_PROCESS") == "1"
+    private = {"SOTABAND_OPS_TOKEN", "SOTABAND_ONBOARD_CONFIG"}
+    if child:
+        for key in private:
+            if os.getenv(key):
+                os.environ[key] = ""
     if _mode() == "onboard":
         explicit = os.getenv("SOTABAND_ONBOARD_CONFIG")
         if not explicit:
@@ -63,7 +69,9 @@ def _load_dotenv() -> None:
                 continue
             key, _, val = line.partition("=")
             key = key.strip()
-            if key and key != "SOTABAND_MODE" and key not in os.environ:
+            if child and key.upper() in private:
+                continue
+            if key and key not in {"SOTABAND_MODE", "SOTABAND_CHILD_PROCESS"} and key not in os.environ:
                 value = _strip_inline_comment(val).strip('"').strip("'")
                 os.environ[key] = _file_values[key] = value
 

@@ -83,6 +83,10 @@ class ApiDataList:
 
     @staticmethod
     async def call(**kwargs) -> dict:
+        from core.api.policy import authorize
+
+        authorize({"id": "api-data-list", "impl_module": __name__,
+                   "impl_class": "ApiDataList", "impl_method": "call"})
         # 只返回属于当前用户的数据集
         datasets = await ApiDataList.registry.list_all(owner=get_current_user_id())
         return {"datasets": datasets}

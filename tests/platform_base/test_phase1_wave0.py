@@ -11,6 +11,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+if sys.platform != "linux":
+    pytest.skip("platform_base requires Linux onboard runtime", allow_module_level=True)
+
 from config.settings import RuntimeConfig, settings
 from core import user_context, user_db, user_files, user_paths, user_prefs
 from core.agent.base import AgentContext, AgentRole, AgentSpec
@@ -206,7 +209,16 @@ def test_ops(board):
     assert not host.ready
 
 
-async def test_api_policy(board, caplog, monkeypatch):
+async def test_api_policy(board, caplog, monkeypatch, request):
+    from core.api import policy
+    from core.api.implementations.api_data import ApiDataList
+
+    policy.check_system_api_allowed("api-data-list", "onboard", None)
+    with pytest.raises(PermissionError):
+        await ApiDataList.call()
+    policy.bind_host(True)
+    request.addfinalizer(lambda: policy.bind_host(False))
+    assert "datasets" in await ApiDataList.call()
     allowed = {"api-tool-list", "api-data-list", "api-data-get", "api-model-get"}
     for spec in json.loads((ROOT / "core/api/registry.json").read_text()):
         api = get_api(spec["id"])

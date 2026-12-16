@@ -1,8 +1,10 @@
 """系统 API 的执行权限。板端按实际主体和已知实现放行，未知 API 一律拒绝。"""
 
+import json
 import logging
 import os
 import re
+import sys
 from contextvars import ContextVar
 
 from config.settings import settings
@@ -21,6 +23,78 @@ _READS = {
 
 # 数据集枚举限设备宿主。业务 Agent 及其派生工具按名称读取，不需要全量目录。
 _AGENT_READS = frozenset({"api-data-get", "api-model-get", "api-tool-list"})
+
+
+# 板端身份属于进程，不随请求或线程改变。空字符串表示无权调用，只有宿主返回 None。
+_host_pid = None
+_child = None
+_protected = (
+    "SOTABAND_AGENT_ID",
+    "SOTABAND_TOOL_CONTEXT",
+    "SOTABAND_MODE",
+    "SOTABAND_RESOURCE_SCOPE",
+)
+
+
+def bind_host(active: bool):
+    global _host_pid
+    if active and (_child or _child_marked()):
+        raise PermissionError("子进程不能声明宿主身份")
+    _host_pid = os.getpid() if active else None
+
+
+def _child_marked():
+    return any(
+        k in os.environ
+        for k in (
+            "SOTABAND_AGENT_ID",
+            "SOTABAND_TOOL_CONTEXT",
+            "TOOL_DIR",
+            "SOTABAND_CHILD_PROCESS",
+        )
+    )
+
+
+def _env_caller(tool_id=None):
+    aid = os.getenv("SOTABAND_AGENT_ID", "")
+    if tool_id or "SOTABAND_TOOL_CONTEXT" in os.environ or "TOOL_DIR" in os.environ:
+        try:
+            ctx = json.loads(os.getenv("SOTABAND_TOOL_CONTEXT", ""))
+        except ValueError:
+            return ""
+        if (
+            not isinstance(ctx, dict)
+            or ctx.get("caller_agent_id") != aid
+            or not isinstance(ctx.get("tool_id"), str)
+            or not ctx["tool_id"].strip()
+            or not isinstance(ctx.get("caller_role"), str)
+            or (tool_id and ctx["tool_id"] != tool_id)
+        ):
+            return ""
+    return aid if re.fullmatch(r"[a-zA-Z0-9_-]+", aid) else ""
+
+
+def bind_child(agent_id: str, tool_id: str | None = None):
+    """在加载业务代码前只绑定一次，并保护授权依赖的进程环境。"""
+    global _child
+    if _child or _host_pid or not agent_id or _env_caller(tool_id) != agent_id:
+        raise PermissionError("板端子进程身份无效")
+    _child = (agent_id, tuple(os.getenv(k) for k in _protected))
+
+    def guard(event, args):
+        if event in ("os.putenv", "os.unsetenv") and os.fsdecode(args[0]) in _protected:
+            raise PermissionError("禁止修改板端身份与运行模式")
+
+    sys.addaudithook(guard)
+
+
+def _caller():
+    if _child:
+        aid, values = _child
+        return aid if tuple(os.getenv(k) for k in _protected) == values else ""
+    if _child_marked():
+        return _env_caller()
+    return None if _host_pid == os.getpid() else ""
 
 
 def check_system_api_allowed(
@@ -52,6 +126,6 @@ def check_system_api_allowed(
 
 
 def authorize(spec: dict) -> None:
-    check_system_api_allowed(
-        spec.get("id", ""), settings.runtime.mode, os.getenv("SOTABAND_AGENT_ID"), spec=spec
-    )
+    mode = "onboard" if _child else settings.runtime.mode
+    if mode != "workbench":
+        check_system_api_allowed(spec.get("id", ""), mode, _caller(), spec=spec)

@@ -1,3 +1,4 @@
+import { isControlledTool } from '@/services/api/tool'
 import type { ReactNode } from 'react'
 import { ChevronRight, ShieldCheck } from 'lucide-react'
 import type { AgentGovernanceMeta, ToolGovernanceMeta } from '@/types/resources'
@@ -12,7 +13,9 @@ function Panel({
   summary,
   readonly,
   children,
+  warning,
 }: {
+  warning?: string
   title: string
   summary: string
   readonly: boolean
@@ -24,6 +27,7 @@ function Panel({
         <ChevronRight size={14} className="group-open:rotate-90" />
         <ShieldCheck size={14} className="text-maia-accent" />
         <strong>{title}</strong>
+        {warning && <span className="text-amber-600 dark:text-amber-400">{warning}</span>}
         <span className="truncate font-mono text-maia-text-muted">{summary}</span>
         {!readonly && <span className="ml-auto text-maia-text-muted">随规范文档保存</span>}
       </summary>
@@ -112,6 +116,7 @@ export function ToolGovernance({
   return (
     <Panel
       title="分级与安全治理"
+      warning={isControlledTool(v) ? '工作台调试未经过板端 ToolGateway，可能触发实际操作' : undefined}
       summary={[v.risk_level, v.tool_class, v.trust_level].join(' · ')}
       readonly={!onChange}
     >
