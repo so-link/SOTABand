@@ -1,0 +1,56 @@
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import yaml
+
+from core.scheme.models import TaskScheme
+
+
+class SchemeStore:
+    def __init__(self, directory):
+        self.directory = Path(directory)
+
+    def entries(self):
+        for file in sorted(self.directory.glob("*")):
+            if file.suffix in {".json", ".yaml", ".yml"}:
+                if not file.resolve().is_relative_to(self.directory.resolve()):
+                    raise ValueError("方案文件越界")
+                text = file.read_text(encoding="utf8")
+                yield (
+                    file,
+                    TaskScheme.model_validate(
+                        json.loads(text) if file.suffix == ".json" else yaml.safe_load(text)
+                    ),
+                )
+
+    def load(self):
+        return [scheme for _, scheme in self.entries()]
+
+    def save(self, scheme: TaskScheme, fmt="json", *, existing=None):
+        if fmt not in ("json", "yaml", "yml"):
+            raise ValueError(fmt)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = existing or self.directory / f"{scheme.scheme_id}.{fmt}"
+        if path.parent != self.directory or path.is_symlink():
+            raise ValueError("方案文件越界")
+        fmt = path.suffix[1:]
+        text = (
+            scheme.model_dump_json(indent=2)
+            if fmt == "json"
+            else yaml.safe_dump(scheme.model_dump(), allow_unicode=True)
+        )
+        with NamedTemporaryFile(dir=self.directory, mode="w", encoding="utf8", delete=False) as tmp:
+            tmp.write(text)
+        Path(tmp.name).replace(path)
+        return path
+
+
+def resource_whitelist(schemes):
+    agents, tools = set(), set()
+    for scheme in schemes:
+        if scheme.enabled:
+            for binding in scheme.roles.values():
+                agents.add(binding.agent_id)
+                tools.update(binding.allowed_tools)
+    return frozenset(agents), frozenset(tools)

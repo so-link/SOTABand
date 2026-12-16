@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-14T04:08:31+00:00",
+  "generated_at": "2026-12-16T01:26:46+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 169,
+  "count": 183,
   "routes": [
     {
       "key": "GET /",
@@ -1102,6 +1102,66 @@
       "operation_id": "import_tool_upload_api_migrate_tool_import_upload_post"
     },
     {
+      "key": "GET /api/missions",
+      "method": "GET",
+      "path": "/api/missions",
+      "tags": [
+        "missions"
+      ],
+      "summary": "List Missions",
+      "operation_id": "list_missions_api_missions_get"
+    },
+    {
+      "key": "GET /api/missions/outbox",
+      "method": "GET",
+      "path": "/api/missions/outbox",
+      "tags": [
+        "missions"
+      ],
+      "summary": "List Outbox",
+      "operation_id": "list_outbox_api_missions_outbox_get"
+    },
+    {
+      "key": "GET /api/missions/runtime-overview",
+      "method": "GET",
+      "path": "/api/missions/runtime-overview",
+      "tags": [
+        "missions"
+      ],
+      "summary": "Runtime Overview",
+      "operation_id": "runtime_overview_api_missions_runtime_overview_get"
+    },
+    {
+      "key": "GET /api/missions/{mission_id}",
+      "method": "GET",
+      "path": "/api/missions/{mission_id}",
+      "tags": [
+        "missions"
+      ],
+      "summary": "Mission Detail",
+      "operation_id": "mission_detail_api_missions__mission_id__get"
+    },
+    {
+      "key": "POST /api/missions/{mission_id}/abort",
+      "method": "POST",
+      "path": "/api/missions/{mission_id}/abort",
+      "tags": [
+        "missions"
+      ],
+      "summary": "Abort Mission",
+      "operation_id": "abort_mission_api_missions__mission_id__abort_post"
+    },
+    {
+      "key": "GET /api/missions/{mission_id}/audit",
+      "method": "GET",
+      "path": "/api/missions/{mission_id}/audit",
+      "tags": [
+        "missions"
+      ],
+      "summary": "Mission Audit",
+      "operation_id": "mission_audit_api_missions__mission_id__audit_get"
+    },
+    {
       "key": "GET /api/model/list",
       "method": "GET",
       "path": "/api/model/list",
@@ -1155,6 +1215,86 @@
       ],
       "summary": "Get Model",
       "operation_id": "get_model_api_model__model_id__get"
+    },
+    {
+      "key": "GET /api/schemes",
+      "method": "GET",
+      "path": "/api/schemes",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "List Schemes",
+      "operation_id": "list_schemes_api_schemes_get"
+    },
+    {
+      "key": "POST /api/schemes",
+      "method": "POST",
+      "path": "/api/schemes",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Create Scheme",
+      "operation_id": "create_scheme_api_schemes_post"
+    },
+    {
+      "key": "DELETE /api/schemes/{scheme_id}",
+      "method": "DELETE",
+      "path": "/api/schemes/{scheme_id}",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Delete Scheme",
+      "operation_id": "delete_scheme_api_schemes__scheme_id__delete"
+    },
+    {
+      "key": "GET /api/schemes/{scheme_id}",
+      "method": "GET",
+      "path": "/api/schemes/{scheme_id}",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Get Scheme",
+      "operation_id": "get_scheme_api_schemes__scheme_id__get"
+    },
+    {
+      "key": "PUT /api/schemes/{scheme_id}",
+      "method": "PUT",
+      "path": "/api/schemes/{scheme_id}",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Update Scheme",
+      "operation_id": "update_scheme_api_schemes__scheme_id__put"
+    },
+    {
+      "key": "POST /api/schemes/{scheme_id}/disable",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/disable",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Disable Scheme",
+      "operation_id": "disable_scheme_api_schemes__scheme_id__disable_post"
+    },
+    {
+      "key": "POST /api/schemes/{scheme_id}/enable",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/enable",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Enable Scheme",
+      "operation_id": "enable_scheme_api_schemes__scheme_id__enable_post"
+    },
+    {
+      "key": "POST /api/schemes/{scheme_id}/validate",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/validate",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Validate Scheme",
+      "operation_id": "validate_scheme_api_schemes__scheme_id__validate_post"
     },
     {
       "key": "GET /api/task-jobs/list",

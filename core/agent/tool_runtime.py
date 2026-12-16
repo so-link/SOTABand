@@ -22,14 +22,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
-from pathlib import Path
-
 
 # 常驻 Worker 的宿主脚本：先预热常用重型库，再循环处理任务。
 # 拆成两段：安全前导（审计钩子 + 资源限制，由父进程按策略生成）注入在
 # 预热与工具加载之间，保证工具代码的 import 与执行同受审计——与
 # ToolExecutor 一次性路径的模板结构一致。
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
 _WORKER_PRELUDE = r"""
 import sys, os, json, io, traceback
 
@@ -127,6 +130,7 @@ class ToolRuntime:
         # {tool_id: {"proc": Process, "ready": bool, "load_error": str}}
         self._workers: dict[str, dict] = {}
         self._lock = asyncio.Lock()
+        self._calls: dict[str, asyncio.Lock] = {}
 
     # ── 进程探测 ──
 
@@ -138,6 +142,7 @@ class ToolRuntime:
 
             return [r / "tools" for r in _paths.resource_roots()]
         except Exception:
+            logger.debug("_tool_space_dirs 捕获异常", exc_info=True)
             from pathlib import Path as _P
 
             return [_P(__file__).resolve().parent.parent.parent / "resources" / "tools"]
@@ -172,6 +177,10 @@ class ToolRuntime:
         return status
 
     async def _start_one(self, tool_id: str) -> dict:
+        from core.user_paths import is_onboard_mode
+
+        if is_onboard_mode():
+            return {"tool_id": tool_id, "status": "blocked", "error": "ToolGateway required"}
         async with self._lock:
             w = self._workers.get(tool_id)
             if w and w["proc"].returncode is None and w.get("ready"):
@@ -188,15 +197,29 @@ class ToolRuntime:
             try:
                 tool_code = (tool_dir_path / "tool.py").read_text(encoding="utf-8")
             except Exception as e:
+                logger.debug("_start_one 捕获异常", exc_info=True)
                 return {"tool_id": tool_id, "status": "failed", "error": f"读取工具代码失败: {e}"}
+            from core.resource.governance import ToolGovernanceMeta
+            from core.resource.registry.tool_registry import find_tool_entry
+
+            meta = ToolGovernanceMeta.model_validate(
+                (find_tool_entry(tool_id) or {}).get("governance", {})
+            )
+            if meta.controlled or meta.trust_level != "standard":
+                return {"tool_id": tool_id, "status": "blocked", "error": "ToolGateway required"}
             blocked = ToolExecutor._security_gate(tool_code)
             if blocked is not None:
-                return {"tool_id": tool_id, "status": "blocked",
-                        "error": blocked.get("message", "静态安全审查未通过")}
+                return {
+                    "tool_id": tool_id,
+                    "status": "blocked",
+                    "error": blocked.get("message", "静态安全审查未通过"),
+                }
 
+            proc = None
             try:
                 tool_dir = str(tool_dir_path)
                 from core.user_paths import runtime_env, user_home
+
                 # 产物归属服务所有者：worker 全程以 owner 身份运行，不随调用方切换。
                 _home = user_home(self.owner_uid)
                 _home.mkdir(parents=True, exist_ok=True)
@@ -206,20 +229,23 @@ class ToolRuntime:
                     + _WORKER_TAIL
                 )
                 env = dict(
-                    **runtime_env({
-                        "TOOL_DIR": tool_dir,
-                        "SOTABAND_USER_HOME": str(_home),
-                        "SOTABAND_USER_ID": self.owner_uid,
-                    }),
+                    **runtime_env(
+                        {
+                            "TOOL_DIR": tool_dir,
+                            "SOTABAND_USER_HOME": str(_home),
+                            "SOTABAND_USER_ID": self.owner_uid,
+                        }
+                    ),
                     PYTHONUNBUFFERED="1",
                     PYTHONPATH=str(self.project_root),
                 )
                 proc = await asyncio.create_subprocess_exec(
                     self._python_exe(tool_id),
-                    "-c", script,
+                    "-c",
+                    script,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
                     cwd=str(_home),
                     env={**__import__("os").environ, **env},
                 )
@@ -233,9 +259,16 @@ class ToolRuntime:
                         ready = bool(evt.get("loaded"))
                         if not ready:
                             load_error = "工具加载失败（详见 Worker 预热）"
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     load_error = "预热超时"
 
+                if not ready:
+                    await ToolExecutor._reap(proc)
+                    return {
+                        "tool_id": tool_id,
+                        "status": "failed",
+                        "error": load_error or "Worker 未就绪",
+                    }
                 self._workers[tool_id] = {"proc": proc, "ready": ready, "load_error": load_error}
                 return {
                     "tool_id": tool_id,
@@ -243,17 +276,34 @@ class ToolRuntime:
                     "pid": proc.pid,
                     "error": load_error or None,
                 }
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
+                if proc is not None:
+                    await ToolExecutor._reap(proc)
+                if isinstance(e, asyncio.CancelledError):
+                    raise
+                logger.debug("_start_one 捕获异常", exc_info=True)
                 return {"tool_id": tool_id, "status": "failed", "error": str(e)}
 
     # ── 调用 ──
 
     async def call(self, tool_id: str, params: dict, timeout: float | None = 300) -> dict | None:
-        """通过常驻 Worker 调用工具；不可用时返回 None（调用方回退）。"""
+        """同一个 Worker 一次只允许一组完整请求与响应。"""
+        from core.user_paths import is_onboard_mode
+
+        if is_onboard_mode():
+            return {
+                "status": "failed",
+                "code": "POLICY_FORBIDDEN",
+                "message": "ToolGateway required",
+            }
+        async with self._calls.setdefault(tool_id, asyncio.Lock()):
+            return await self._call_locked(tool_id, params, timeout)
+
+    async def _call_locked(self, tool_id, params, timeout):
         w = self._workers.get(tool_id)
         if not w or w["proc"].returncode is not None or not w.get("ready"):
             # 尝试按需启动
-            st = await self._start_one(tool_id)
+            await self._start_one(tool_id)
             w = self._workers.get(tool_id)
             if not w or not w.get("ready"):
                 return None
@@ -270,7 +320,14 @@ class ToolRuntime:
             if evt.get("event") != "result":
                 raise RuntimeError(f"Worker 返回异常事件: {evt.get('event')}")
             return evt.get("result")
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
+            # 读被打断后旧响应不能留给下一次调用。
+            from core.executor.tool_executor import ToolExecutor
+
+            self._workers.pop(tool_id, None)
+            await ToolExecutor._reap(proc)
+            if isinstance(e, asyncio.CancelledError):
+                raise
             # 调用失败 → 标记失效，交由调用方回退
             w["ready"] = False
             return {"status": "failed", "message": f"常驻调用失败: {e}", "_runtime_error": True}
@@ -302,20 +359,20 @@ class ToolRuntime:
                     await proc.stdin.drain()
                     proc.stdin.close()
                 except Exception:
-                    pass
+                    logger.debug("stop_all 捕获异常", exc_info=True)
                 # 2) 等待退出（给模型释放留出时间）
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=8)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     # 3) 超时兜底：强制终止
                     try:
                         proc.terminate()
                         await asyncio.wait_for(proc.wait(), timeout=3)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         try:
                             proc.kill()
                         except Exception:
-                            pass
+                            logger.debug("stop_all 捕获异常", exc_info=True)
                     except Exception:
-                        pass
+                        logger.debug("stop_all 捕获异常", exc_info=True)
             self._workers.pop(tid, None)

@@ -1,12 +1,10 @@
 import { useState, useRef, useEffect } from 'react'
-import { Settings, Sun, Moon, LogIn, LogOut, User, Users, ChevronDown, ShieldCheck } from 'lucide-react'
+import { GitBranch, Radio, Settings, Sun, Moon, LogIn, LogOut, User, Users, ChevronDown, ShieldCheck } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
 import { Tooltip } from '@/components/ui/tooltip'
 import { useUIStore } from '@/stores/ui-store'
 import { useAuthStore } from '@/stores/auth-store'
 import { LoginDialog } from '@/components/topbar/LoginDialog'
-import { APP_VERSION } from '@/lib/utils'
 
 export function TopBar() {
   const { theme, toggleTheme, setActiveView } = useUIStore()
@@ -32,6 +30,13 @@ export function TopBar() {
       </div>
 
       <div className="flex items-center gap-0.5">
+        {([['orchestration', '方案装配', GitBranch], ['task-monitor', '任务监控', Radio]] as const).map(([view, label, Icon]) => (
+          <Button key={view} data-testid={`open-${view}`} variant="ghost" size="sm" title={label}
+            className="gap-1.5 px-2 h-7 text-maia-text-secondary" onClick={() => setActiveView(view)}>
+            <Icon className="h-3.5 w-3.5" /><span className="hidden sm:inline">{label}</span>
+          </Button>
+        ))}
+        <span className="mx-1 h-4 border-l border-maia-border" />
         {user ? (
           <UserMenu />
         ) : (

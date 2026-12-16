@@ -15,11 +15,12 @@
 
 import asyncio
 import json
+import logging
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
 if TYPE_CHECKING:
-    from core.agent.base import BaseAgent, AgentContext
+    from core.agent.base import BaseAgent
 
 
 def match_api_path(template: str, path: str) -> dict | None:
@@ -61,11 +62,18 @@ class WebServiceHost:
 
     async def start(self):
         """启动 HTTP 服务（asyncio 原生实现，避免额外依赖）。"""
+        from config.settings import settings
+
+        runtime = settings.runtime
+        if runtime.mode == "onboard" and not (
+            runtime.allow_agent_http and getattr(self.agent.spec, "allowed_http", False) is True
+        ):
+            raise PermissionError("onboard 未批准 Agent HTTP 服务 (allowed_http)")
         self._server = await asyncio.start_server(self._handle, self.host, self.port)
         # 记录实际监听端口（port=0 时由系统分配）
         try:
             self.actual_port = self._server.sockets[0].getsockname()[1]
-        except Exception:
+        except (AttributeError, IndexError, OSError):
             self.actual_port = self.port
         return self.actual_port
 
@@ -78,8 +86,8 @@ class WebServiceHost:
             self._server.close()
             try:
                 await self._server.wait_closed()
-            except Exception:
-                pass
+            except (OSError, RuntimeError):
+                logging.getLogger(__name__).debug("HTTP connection closed", exc_info=True)
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """极简 HTTP/1.1 请求处理：解析请求行 / 头 / 体，按 API 路由分派。"""
@@ -139,7 +147,7 @@ class WebServiceHost:
             if body:
                 try:
                     params = json.loads(body.decode("utf-8"))
-                except Exception:
+                except ValueError:
                     params = {}
             # body 可能是数组/标量：统一归为 dict，避免后面的 setdefault/update 抛错
             if not isinstance(params, dict):
@@ -157,7 +165,7 @@ class WebServiceHost:
             # 身份 = 服务所有者：HTTP 调用方可能没有平台身份，而工具产物按
             # 「服务侧归档」语义归属注册 owner（见 ToolRuntime 文档）。每个连接
             # 由独立 task 处理，contextvar 随连接结束销毁，不必 reset。
-            from core.agent.base import AgentContext
+            from core.agent.base import AgentContext, current_context
             from core.user_paths import SYSTEM_UID, set_exec_uid
 
             # 宿主按 BaseAgent 约定工作，但允许测试桩/第三方实现只提供
@@ -165,6 +173,10 @@ class WebServiceHost:
             owner = getattr(self.agent, "owner_uid", "") or SYSTEM_UID
             set_exec_uid(owner)
             ctx = AgentContext(agent_id=self.agent.agent_id, session_id="http", user_id=owner)
+            current_context.set(ctx)
+            activity = getattr(self.agent, "_activity", None)
+            if activity is not None:
+                activity.track(asyncio.current_task(), ctx)
             response = None
             # result 事件可选回传 HTTP 状态码（Agent 自己表达 400/404/409/500），
             # 未提供时保持 200，既有 Agent 行为不变。
@@ -186,16 +198,17 @@ class WebServiceHost:
                 response if response is not None else {"status": "ok"},
             )
         except Exception as e:
+            logging.getLogger(__name__).debug("HTTP handler failed", exc_info=True)
             try:
                 await self._respond(writer, 500, {"error": str(e)})
-            except Exception:
-                pass
+            except (OSError, RuntimeError):
+                logging.getLogger(__name__).debug("HTTP connection closed", exc_info=True)
         finally:
             try:
                 writer.close()
                 await writer.wait_closed()
-            except Exception:
-                pass
+            except (OSError, RuntimeError):
+                logging.getLogger(__name__).debug("HTTP connection closed", exc_info=True)
 
     async def _respond(self, writer: asyncio.StreamWriter, status: int, payload: dict):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -211,6 +224,6 @@ class WebServiceHost:
             f"Content-Type: application/json; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"Connection: close\r\n\r\n"
-        ).encode("utf-8")
+        ).encode()
         writer.write(header + body)
         await writer.drain()

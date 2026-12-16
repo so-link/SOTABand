@@ -1,3 +1,4 @@
+import { AgentGovernance } from './GovernancePanel'
 import { useState, useRef, useEffect, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Highlight, themes } from 'prism-react-renderer'
@@ -161,6 +162,7 @@ export function AgentEditorView() {
         )}
       </div>
 
+      {store.step !== 4 && <AgentGovernance key={store.editingAgentId ?? "new"} value={store.governance} onChange={store.setGovernance} />}
       {/* Step content */}
       <div className="flex-1 min-h-0 overflow-auto p-4 flex flex-col">
         {store.step === 1 && <Step1Description />}

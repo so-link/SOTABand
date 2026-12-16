@@ -17,9 +17,10 @@
 
 from __future__ import annotations
 
+import logging
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 try:  # 部分发行版（如 Debian 旧 libselinux/libsqlite3）系统 sqlite3 缺符号，退回自带库
     import sqlite3
@@ -39,6 +40,12 @@ def _db_path_for(uid: str | None = None) -> Path:
 Migrator = Callable[[sqlite3.Connection], None]
 
 
+def _pool_key(uid: str | None) -> str:
+    if user_paths.is_onboard_mode():
+        return str(user_paths.platform_db())
+    return current_uid() if uid is None else sanitize_uid(uid)
+
+
 class UserDbPool:
     """一个「表族」对应一个池（如对话、定时任务），按 uid 缓存连接。"""
 
@@ -54,7 +61,7 @@ class UserDbPool:
 
     def get(self, uid: str | None = None) -> sqlite3.Connection:
         """取（必要时建）该用户的库连接。uid=None 表示当前请求身份。"""
-        key = current_uid() if uid is None else sanitize_uid(uid)
+        key = _pool_key(uid)
         conn = self._conns.get(key)
         if conn is not None:
             return conn
@@ -76,7 +83,7 @@ class UserDbPool:
 
     def uid_lock(self, uid: str | None = None) -> threading.RLock:
         """该用户库的写锁。按 uid 分锁，避免一个用户的慢查询卡住其他人。"""
-        key = current_uid() if uid is None else sanitize_uid(uid)
+        key = _pool_key(uid)
         with self._lock:
             lock = self._locks.get(key)
             if lock is None:
@@ -87,14 +94,14 @@ class UserDbPool:
     def reset(self, uid: str | None = None) -> None:
         """丢弃连接（测试隔离、库文件被替换后强制重开）。uid=None 丢弃全部。"""
         with self._lock:
-            keys = list(self._conns) if uid is None else [sanitize_uid(uid)]
+            keys = list(self._conns) if uid is None else [_pool_key(uid)]
             for key in keys:
                 conn = self._conns.pop(key, None)
                 if conn is not None:
                     try:
                         conn.close()
-                    except Exception:  # noqa: BLE001 - 关闭失败不影响重置语义
-                        pass
+                    except sqlite3.Error:
+                        logging.getLogger(__name__).debug("关闭用户库失败", exc_info=True)
                 self._locks.pop(key, None)
 
 
@@ -104,6 +111,8 @@ def uids() -> list[str]:
     只认数字目录名：``USER_HOME_ROOT`` 下还有非用户目录（如共享资源根
     ``_shared``），把它们当 uid 会凭空造出 ``_shared/platform.db``。
     """
+    if user_paths.is_onboard_mode():
+        return [current_uid()]
     try:
         return sorted(
             p.name for p in user_paths.USER_HOME_ROOT.iterdir()

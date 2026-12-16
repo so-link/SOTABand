@@ -1,3 +1,4 @@
+import type { ToolGovernanceMeta } from '@/types/resources'
 import type {
   SpecOutline, RefineResult, SpecTable, TableCellUpdateResult,
 } from '@/types/spec-outline'
@@ -407,11 +408,11 @@ export const toolApi = {
     return res.json()
   },
 
-  async register(specMd: string, code: string, testInputs: Record<string, string>, demandDesc: string = '', referenceCode: string = '', tags: string[] = []) {
+  async register(specMd: string, code: string, testInputs: Record<string, string>, demandDesc: string = '', referenceCode: string = '', tags: string[] = [], governance?: ToolGovernanceMeta) {
     const { toolId, toolName } = extractIdName(specMd)
     const res = await fetch(`${BASE_URL}/api/tool/register`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ specMd, code, toolId, toolName, testData: testInputs, demandDesc, referenceCode, tags }),
+      body: JSON.stringify({ specMd, code, toolId, toolName, testData: testInputs, demandDesc, referenceCode, tags, governance }),
     })
     if (!res.ok) { const err = await res.json().catch(() => ({ detail: res.statusText })); throw new Error(err.detail) }
     return res.json() as Promise<{ tool_id: string; entry: Record<string, unknown> }>
@@ -579,10 +580,10 @@ export const toolApi = {
    * @param resyncParams 是否让后端随文档重算 param_meta/modes。
    *   改了输入规范表格时传 true（默认）；只动说明性段落传 false，
    *   避免后端把参数元数据重算一遍（解析不到时会走 LLM 提取，等于偷改语义）。 */
-  async saveSpec(toolId: string, specMd: string, resyncParams = true): Promise<{ saved: string }> {
+  async saveSpec(toolId: string, specMd: string, resyncParams = true, governance?: ToolGovernanceMeta): Promise<{ saved: string }> {
     const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/save-spec`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ spec_md: specMd, resync_params: resyncParams }),
+      body: JSON.stringify({ spec_md: specMd, resync_params: resyncParams, governance }),
     })
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }))

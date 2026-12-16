@@ -236,7 +236,7 @@ export class ApiChatService implements IChatService {
 
 /** 网关回执（confirm / cancel 共用结构） */
 export interface PlatformOpReceipt {
-  status: 'ok' | 'error'
+  status: 'ok' | 'executed' | 'error'
   op_id?: string
   tool?: string
   result?: Record<string, unknown>

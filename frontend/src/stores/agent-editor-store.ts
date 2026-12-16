@@ -1,3 +1,5 @@
+import { agentDefaults, type AgentGovernanceMeta } from '@/types/resources'
+import { useResourceStore } from './resource-store'
 import { create } from 'zustand'
 import { agentApi } from '@/services/api/agent'
 import { apiApi } from '@/services/api/api'
@@ -134,6 +136,10 @@ export function initTestInputs(specMd: string): Record<string, string> {
 }
 
 interface AgentEditorState {
+  governance: AgentGovernanceMeta
+  baselineGovernance: AgentGovernanceMeta
+  governanceError: string
+  setGovernance: (value: AgentGovernanceMeta, error?: string) => void
   step: EditorStep
   /** 新建 Agent 时选择的类型（null 表示尚未选择，需先选类型再填需求） */
   agentRole: AgentRoleChoice | null
@@ -197,6 +203,7 @@ interface AgentEditorState {
   reset: () => void
   /** 编辑一个已发布的 Agent：带齐现有 MD/代码，从「审阅」步（step 2）开始 */
   prefillFromAgent: (opts: {
+    governance?: AgentGovernanceMeta
     agentId: string
     agentName: string
     description: string
@@ -241,7 +248,7 @@ export const useAgentEditorStore = create<AgentEditorState>((set, get) => ({
   editingAgentId: null,
   editingAgentName: '',
   baselineCode: '',
-  baselineMd: '',
+  baselineMd: '', governance: agentDefaults, baselineGovernance: agentDefaults, governanceError: '',
   baselineDescription: '',
   saveState: 'idle',
   saveError: null,
@@ -269,6 +276,10 @@ export const useAgentEditorStore = create<AgentEditorState>((set, get) => ({
     get().notifyEdit()
   },
 
+  setGovernance: (governance, governanceError = '') => {
+    set({ governance, governanceError })
+    get().notifyEdit()
+  },
   setGeneratedMd: (md) => { set({ generatedMd: md }); get().notifyEdit() },
 
   setGeneratedCode: (code) => { set({ generatedCode: code }); get().notifyEdit() },
@@ -296,7 +307,7 @@ export const useAgentEditorStore = create<AgentEditorState>((set, get) => ({
       editingAgentId: null,
       editingAgentName: '',
       baselineCode: '',
-      baselineMd: '',
+      baselineMd: '', governance: agentDefaults, baselineGovernance: agentDefaults, governanceError: '',
       baselineDescription: '',
       testInputs: {},
       debugRounds: [],
@@ -306,7 +317,7 @@ export const useAgentEditorStore = create<AgentEditorState>((set, get) => ({
 
   // 编辑已发布 Agent：保留现有 MD 与代码，直接从 step 2（审阅）开始，
   // 避免每次微调都被迫从「重新描述需求」走一遍。
-  prefillFromAgent: ({ agentId, agentName, description, specMd, code }) =>
+  prefillFromAgent: ({ governance = agentDefaults, agentId, agentName, description, specMd, code }) =>
     set({
       step: 2,
       editingAgentId: agentId,
@@ -316,7 +327,7 @@ export const useAgentEditorStore = create<AgentEditorState>((set, get) => ({
       generatedMd: specMd,
       generatedCode: code,
       baselineCode: code,
-      baselineMd: specMd,
+      baselineMd: specMd, governance, baselineGovernance: governance, governanceError: '',
       sandboxResults: null,
       registeredId: agentId,
       error: null,
@@ -410,7 +421,7 @@ export const useAgentEditorStore = create<AgentEditorState>((set, get) => ({
     if (!s.editingAgentId) return { step1: false, spec: false, code: false }
     return {
       step1: s.description !== s.baselineDescription,
-      spec: s.generatedMd !== s.baselineMd,
+      spec: s.generatedMd !== s.baselineMd || !!s.governanceError || JSON.stringify(s.governance) !== JSON.stringify(s.baselineGovernance),
       code: s.generatedCode !== s.baselineCode,
     }
   },
@@ -438,9 +449,12 @@ export const useAgentEditorStore = create<AgentEditorState>((set, get) => ({
         return
       }
       if (part === 'spec') {
-        if (!d.spec || !s.generatedMd.trim()) return
-        await agentApi.saveSpec(agentId, s.generatedMd)
-        set({ baselineMd: s.generatedMd })
+        if (!d.spec) return
+        if (!s.generatedMd.trim() && s.baselineMd.trim()) throw new Error('文档内容不能为空')
+        if (s.governanceError) throw new Error(s.governanceError)
+        await agentApi.saveSpec(agentId, s.generatedMd, s.governance)
+        void useResourceStore.getState().fetchAgentsFromApi()
+        set({ baselineMd: s.generatedMd, baselineGovernance: s.governance })
         settle()
         return
       }
@@ -477,9 +491,12 @@ export const useAgentEditorStore = create<AgentEditorState>((set, get) => ({
       }
     } catch (e) { errs.push(`需求描述: ${String(e)}`) }
     try {
-      if (d.spec && md.trim()) {
-        await agentApi.saveSpec(agentId, md)
-        set({ baselineMd: md })
+      if (d.spec) {
+        if (!md.trim() && s.baselineMd.trim()) throw new Error('文档内容不能为空')
+        if (s.governanceError) throw new Error(s.governanceError)
+        await agentApi.saveSpec(agentId, md, s.governance)
+        void useResourceStore.getState().fetchAgentsFromApi()
+        set({ baselineMd: md, baselineGovernance: s.governance })
       }
     } catch (e) { errs.push(`文档: ${String(e)}`) }
     try {
@@ -715,14 +732,14 @@ export const useAgentEditorStore = create<AgentEditorState>((set, get) => ({
 
     set({ isRegistering: true, error: null })
     try {
-      const result = await agentApi.register(generatedMd, generatedCode, get().description)
+      if (get().governanceError) throw new Error(get().governanceError)
+      const result = await agentApi.register(generatedMd, generatedCode, get().description, get().governance)
       set({
         registeredId: result.agent_id,
         step: 4,
         isRegistering: false,
       })
       // 刷新左侧 Agent 空间列表
-      const { useResourceStore } = await import('@/stores/resource-store')
       useResourceStore.getState().fetchAgentsFromApi()
     } catch (e) { set({ error: String(e), isRegistering: false }) }
   },

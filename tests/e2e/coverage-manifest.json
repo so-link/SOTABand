@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T04:08:31+00:00",
+  "generated_at": "2026-12-16T01:26:46+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -91,6 +91,16 @@
       "tags": [
         "model",
         "model"
+      ]
+    },
+    "DELETE /api/schemes/{scheme_id}": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "DELETE",
+      "path": "/api/schemes/{scheme_id}",
+      "tags": [
+        "schemes"
       ]
     },
     "DELETE /api/task/{task_id}": {
@@ -630,6 +640,56 @@
         "migrate"
       ]
     },
+    "GET /api/missions": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/missions",
+      "tags": [
+        "missions"
+      ]
+    },
+    "GET /api/missions/outbox": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/missions/outbox",
+      "tags": [
+        "missions"
+      ]
+    },
+    "GET /api/missions/runtime-overview": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/missions/runtime-overview",
+      "tags": [
+        "missions"
+      ]
+    },
+    "GET /api/missions/{mission_id}": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/missions/{mission_id}",
+      "tags": [
+        "missions"
+      ]
+    },
+    "GET /api/missions/{mission_id}/audit": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/missions/{mission_id}/audit",
+      "tags": [
+        "missions"
+      ]
+    },
     "GET /api/model/list": {
       "mode": "ui-consume",
       "spec": "test_02_resource_browser.py",
@@ -650,6 +710,26 @@
       "tags": [
         "model",
         "model"
+      ]
+    },
+    "GET /api/schemes": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/schemes",
+      "tags": [
+        "schemes"
+      ]
+    },
+    "GET /api/schemes/{scheme_id}": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/schemes/{scheme_id}",
+      "tags": [
+        "schemes"
       ]
     },
     "GET /api/task-jobs/list": {
@@ -1283,6 +1363,16 @@
         "migrate"
       ]
     },
+    "POST /api/missions/{mission_id}/abort": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/missions/{mission_id}/abort",
+      "tags": [
+        "missions"
+      ]
+    },
     "POST /api/model/purge-missing": {
       "mode": "excluded",
       "spec": "",
@@ -1303,6 +1393,46 @@
       "tags": [
         "model",
         "model"
+      ]
+    },
+    "POST /api/schemes": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/schemes",
+      "tags": [
+        "schemes"
+      ]
+    },
+    "POST /api/schemes/{scheme_id}/disable": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/disable",
+      "tags": [
+        "schemes"
+      ]
+    },
+    "POST /api/schemes/{scheme_id}/enable": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/enable",
+      "tags": [
+        "schemes"
+      ]
+    },
+    "POST /api/schemes/{scheme_id}/validate": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/validate",
+      "tags": [
+        "schemes"
       ]
     },
     "POST /api/task-jobs/{task_id}/cancel": {
@@ -1693,6 +1823,16 @@
       "path": "/api/file/workspace/tree",
       "tags": [
         "file"
+      ]
+    },
+    "PUT /api/schemes/{scheme_id}": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "PUT",
+      "path": "/api/schemes/{scheme_id}",
+      "tags": [
+        "schemes"
       ]
     }
   }

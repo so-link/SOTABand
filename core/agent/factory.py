@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import inspect
 import json
+import logging
 import os
 import re
 import sys
 import time
+from collections.abc import AsyncGenerator
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import AsyncGenerator
+
+from config.settings import settings
+from core.agent.protocol import make_frame
+from core.user_paths import current_uid, is_onboard_mode
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -55,26 +63,21 @@ def _role_from_spec(impl_dir: Path | None, agent_id: str) -> str | None:
         # 同根定义目录：<root>/agents/implementations/<id>/ → <root>/agents/definitions/<id>.md
         # 这比全局扫 resource_roots() 更可靠：多用户部署下私有根是按用户隔离的
         # （/root/SB-USER/<uid>），主进程当前用户未必是 Agent 的归属者。
-        try:
-            candidates.append(impl_dir.parent.parent / "definitions" / f"{agent_id}.md")
-        except Exception:
-            pass
-    try:
-        from core.resource import paths as _paths
+        candidates.append(impl_dir.parent.parent / "definitions" / f"{agent_id}.md")
+    from core.resource import paths as _paths
 
-        candidates.extend(
-            r / "agents" / "definitions" / f"{agent_id}.md"
-            for r in _paths.resource_roots()
-        )
-    except Exception:
-        pass
+    candidates.extend(
+        r / "agents" / "definitions" / f"{agent_id}.md"
+        for r in _paths.resource_roots()
+    )
 
     for f in candidates:
         try:
             if not f.is_file():
                 continue
             text = f.read_text(encoding="utf-8", errors="replace")
-        except Exception:
+        except OSError:
+            logger.debug("Cannot read %s", f, exc_info=True)
             continue
 
         m = _re.search(r"^\s*role\s*:\s*([a-zA-Z_\-]+)", text, _re.MULTILINE)
@@ -98,7 +101,7 @@ def _role_from_code(agent_file: Path) -> str | None:
     """
     try:
         code = agent_file.read_text(encoding="utf-8", errors="replace")
-    except Exception:
+    except OSError:
         return None
 
     m = re.search(r"role\s*=\s*AgentRole\.([A-Za-z_]+)", code)
@@ -112,175 +115,244 @@ def _role_from_code(agent_file: Path) -> str | None:
     return mapping.get(m.group(1).upper())
 
 
+logger = logging.getLogger("sotaband.core.agent")
+
+
+@dataclass(eq=False)
+class AgentInstanceRecord:
+    """路由持有本代记录本身。相同 instance_id 的下一代绝不复用其可变状态。"""
+
+    instance_id: str
+    agent_id: str
+    role_id: str
+    generation: int
+    proc: asyncio.subprocess.Process
+    impl_path: str
+    allowed_http: bool = False
+    owner_uid: str = ""
+    state: str = "starting"
+    output_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(512))
+    deliveries: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(64))
+    ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+    exec_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    reader_task: asyncio.Task | None = None
+    stderr_task: asyncio.Task | None = None
+    delivery_task: asyncio.Task | None = None
+    delivering: dict | None = None
+    queued: dict[str, dict] = field(default_factory=dict)
+    routes: dict[asyncio.Task, dict] = field(default_factory=dict)
+    caller_uids: dict[str, str] = field(default_factory=dict)
+    subscriptions: set[str] = field(default_factory=set)
+    # 每个控制请求有独立的应答通道，绝不与普通事件争抢或共用丢弃策略。
+    controls: dict[str, asyncio.Queue] = field(default_factory=dict)
+    stderr_tail: str = ""
+    error: str = ""
+    execute_req: str | None = None
+    dropped: int = 0
+
+    @property
+    def key(self):
+        return self.instance_id, self.generation
+
+    def emit(self, event):
+        if self.output_queue.full():
+            self.output_queue.get_nowait()
+            self.dropped += 1
+        self.output_queue.put_nowait(event)
+
+
 class AgentFactory:
-    """Agent 工厂 — 管理 Agent 子进程的完整生命周期
-
-    同时是 Agent 间通信（todo 4.5）的**主进程路由中枢**：
-    每个子进程绑定一个后台 reader，逐行解析 stdout——普通事件进入该 Agent
-    的输出队列（execute_stream 消费），通信帧（core/agent/protocol.py）
-    在此路由：订阅表维护、bus_publish 扇出、agent_call 转发与超时兜底。
-    """
-
     def __init__(self):
-        self._processes: dict[str, asyncio.subprocess.Process] = {}
-        # web-service Agent 的 HTTP 服务信息：{agent_id: {"host":..., "port":..., "apis":[...]}}
-        self._services: dict[str, dict] = {}
-        # 启动期由子进程上报的错误（如 spec/代码加载失败、端口被占）：
-        # {agent_id: message}。start() 把它带回响应，避免"点了启动没反应"。
-        self._startup_errors: dict[str, str] = {}
-        # 后台补探任务：{agent_id: asyncio.Task}。慢启动 Agent 的就绪事件晚于
-        # start() 的短等待，由它继续等；stop/重启/进程退出时必须取消，否则悬挂。
-        self._service_probe_tasks: dict[str, asyncio.Task] = {}
-        # ── 通信总线路由状态（todo 4.5）──
-        # 订阅表：{channel: {agent_id}}；随进程退出清理
+        self.owner_loop = None
+        self._instances: dict[str, AgentInstanceRecord] = {}
+        self._generations: dict[str, int] = {}
+        self._lifecycle: dict[str, asyncio.Lock] = {}
+        # workbench 的当前代索引。只有安装和摘除当前记录时才更换。
+        self._processes = {}
+        self._outputs = {}
+        self._services = {}
+        self._startup_errors = {}
+        self._service_probe_tasks = {}
         self._subscribers: dict[str, set[str]] = {}
-        # 悬挂的 RPC 请求：{req_id: (from_agent, loop, asyncio.Future)}
-        self._bus_pending: dict[str, tuple] = {}
-        # execute 事件输出队列 / 后台 reader 任务 / 实现目录（restart 复用）
-        self._outputs: dict[str, asyncio.Queue] = {}
-        self._readers: dict[str, asyncio.Task] = {}
-        self._impl_paths: dict[str, str] = {}
-        # 同一 Agent 的 execute 轮次串行化（事件流不互相穿插）
-        self._exec_locks: dict[str, asyncio.Lock] = {}
-        # 帧身份登记表：{agent_id: 最近一次 execute 投递时的 user_id}。
-        # platform_call / workspace_audit 帧的身份以此为准——帧经子进程
-        # stdout 传回，子进程代码可任意伪造帧内 user_id，不可信。
-        # 保留上一轮值不清理：重启窗口/常驻场景下仍是最新的服务端事实。
-        self._exec_uid: dict[str, str] = {}
-        # ── 防卡死：轮次中断状态 ──
-        # 子进程对 cancel 的回执（由 _route_reader 拦截，不进事件队列，
-        # 避免与并发的 execute_stream 争抢同一个事件）
-        self._round_acks: dict[str, asyncio.Event] = {}
-        self._round_cleared: dict[str, bool] = {}
-        # 心跳探活：等待 pong 的信号（由 _route_reader 拦截 pong 后置位）
-        self._pong_events: dict[str, asyncio.Event] = {}
-        # 正在中断中的 Agent，防止停止/超时/断开多路并发重复重启
-        self._interrupt_tasks: dict[str, asyncio.Task] = {}
+        self._bus_pending = {}
+        self._exec_uid = {}
+        self._pong_events = {}
+        self._interrupt_tasks = {}
         self._req_seq = 0
+        self._rpc_interceptor = None
+        self._publish_interceptor = None
+        self._tool_handler = None
+        self._api_denial_handler = None
 
-    # ══════════════════════════════════════════════════════════
-    # 通信总线路由（todo 4.5 本地通信）
-    # ══════════════════════════════════════════════════════════
+    def set_api_denial_handler(self, callback):
+        self._api_denial_handler = callback
 
-    def _next_req(self) -> str:
+    def set_rpc_interceptor(self, callback):
+        """callback(frame) 可异步，返回 False 或抛出异常拒绝，允许时可补全 mission。"""
+        self._rpc_interceptor = callback
+
+    def set_publish_interceptor(self, callback):
+        """逐目标校验，frame 含可信 from、mission 与实际 to。"""
+        self._publish_interceptor = callback
+
+    def set_tool_gateway_handler(self, callback):
+        """callback(frame) 返回工具结果字典。未挂接时默认拒绝。"""
+        self._tool_handler = callback
+
+    @staticmethod
+    async def _invoke(callback, frame):
+        result = callback(frame)
+        if inspect.isawaitable(result):
+            result = await result
+        if result is False:
+            raise PermissionError("policy denied")
+        return result
+
+    def _next_req(self):
         self._req_seq += 1
         return f"main#{self._req_seq}"
 
-    def _bind_reader(self, agent_id: str, proc: asyncio.subprocess.Process):
-        """为子进程绑定后台 stdout reader：事件入队，通信帧走路由。"""
-        q: asyncio.Queue = asyncio.Queue()
-        self._outputs[agent_id] = q
-        self._readers[agent_id] = asyncio.ensure_future(
-            self._route_reader(agent_id, proc, q))
+    def _current(self, rec):
+        return self._instances.get(rec.instance_id) is rec and rec.state in ("starting", "ready")
 
-    async def _route_reader(self, agent_id: str, proc, q: asyncio.Queue):
-        """后台逐行读子进程 stdout，分发普通事件与通信帧。
+    def _launch_route(self, rec, coro, frame):
+        task = asyncio.create_task(coro)
+        if rec:
+            rec.routes[task] = frame
 
-        EOF 时：放入 None 哨兵唤醒等待中的 execute_stream；若该进程仍是
-        当前代（崩溃路径，无人调用 stop），顺带清理路由状态。restart 时
-        旧 reader 的清理被代际检查跳过——此时 stop() 已清理过，且
-        self._outputs/_readers 可能已指向新一代，不能误删。
-        """
-        from core.agent.protocol import is_bus_frame, is_frame
+        def finished(done):
+            if rec:
+                rec.routes.pop(done, None)
+            if not done.cancelled() and (exc := done.exception()):
+                logger.error("Agent route failed", exc_info=exc)
 
+        task.add_done_callback(finished)
+
+    async def _drain_stderr(self, rec):
+        while chunk := await rec.proc.stderr.read(8192):
+            line = chunk.decode(errors="replace")
+            rec.stderr_tail = (rec.stderr_tail + line)[-2048:]
+            logger.warning("agent_stderr instance=%s generation=%d message=%r",
+                           *rec.key, line.rstrip())
+
+    async def _route_reader(self, rec):
+        from core.agent.protocol import is_frame
+
+        aid = rec.instance_id
         try:
-            while True:
-                line = await proc.stdout.readline()
-                if not line:
-                    break
-                line = line.strip()
-                if not line:
+            while line := await rec.proc.stdout.readline():
+                if not self._current(rec):
                     continue
                 try:
-                    obj = json.loads(line.decode("utf-8", "replace"))
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                try:
-                    if is_bus_frame(obj) and obj.get("dir") == "o":
-                        await self._route_frame(agent_id, obj)
-                    elif is_frame(obj) and obj.get("dir") == "o":
-                        pass  # 未知 v1 帧：丢弃，避免混入事件流
-                    elif obj.get("event") == "round_cancelled":
-                        # cancel 回执单独留信号：中断流程在本协程等待，
-                        # 不能塞进事件队列被其他 execute_stream 消费掉。
-                        self._round_cleared[agent_id] = bool(
-                            obj.get("data", {}).get("cleared"))
-                        ev = self._round_acks.get(agent_id)
-                        if ev is not None:
-                            ev.set()
-                    elif obj.get("event") == "pong":
-                        ev = self._pong_events.get(agent_id)
-                        if ev is not None:
-                            ev.set()
+                    obj = json.loads(line)
+                    if not isinstance(obj, dict):
+                        continue
+                    if is_frame(obj):
+                        if obj.get("dir") == "o":
+                            await self._route_frame(aid, obj)
+                        continue
+                    name = obj.get("event")
+                    data = obj.get("data") or {}
+                    if name == "pong":
+                        if pong := self._pong_events.get(aid):
+                            pong.set()
+                    elif name == "service_ready":
+                        self._services[aid] = {"host": "127.0.0.1", "port": data.get("port"),
+                                               "apis": data.get("apis", [])}
+                    elif name == "error" and rec.state == "starting":
+                        rec.error = data.get("message") or "启动失败"
+                        rec.ready_event.set()
                     else:
-                        await q.put(obj)
-                except Exception:
-                    pass
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
+                        rec.emit(obj)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    logger.debug("Invalid stdout from %s", rec.key, exc_info=True)
+        except (ValueError, OSError) as exc:
+            rec.error = str(exc)
         finally:
-            q.put_nowait(None)
-            if self._processes.get(agent_id) is proc:
-                self._cleanup_agent_routes(agent_id)
+            if self._current(rec):
+                # 通道关闭即失去路由资格。即便只关 stdout 未退出，也不能遗留失控进程。
+                if rec.proc.returncode is None:
+                    with suppress(ProcessLookupError):
+                        rec.proc.kill()
+                    await rec.proc.wait()
+                self._cleanup_agent_routes(rec)
 
-    def _cleanup_agent_routes(self, agent_id: str):
-        """清理订阅表、悬挂 RPC、输出队列与 reader 任务（按代际安全弹出）。"""
-        for chans in self._subscribers.values():
-            chans.discard(agent_id)
-        self._subscribers = {c: s for c, s in self._subscribers.items() if s}
-        for req, (from_agent, loop, fut, to_agent) in list(self._bus_pending.items()):
-            if (from_agent == agent_id or to_agent == agent_id) and not fut.done():
-                fut.set_result({"ok": False, "error": "通信通道已关闭"})
-            if from_agent == agent_id or to_agent == agent_id:
-                self._bus_pending.pop(req, None)
-        self._outputs.pop(agent_id, None)
-        task = self._readers.pop(agent_id, None)
-        if task is not None and task is not asyncio.current_task():
+    def _cleanup_agent_routes(self, rec):
+        aid = rec.instance_id
+        rec.state = "closed"
+        rec.ready_event.set()
+        rec.emit(None)
+        for queue in rec.controls.values():
+            queue.put_nowait({"ok": False, "error": "通信通道已关闭"})
+        for task in list(rec.routes):
             task.cancel()
-        # 进程没了就不可能再回 cancel 回执：唤醒中断流程，立刻转强制路径
-        ack = self._round_acks.pop(agent_id, None)
-        if ack is not None:
-            ack.set()
-        pong = self._pong_events.pop(agent_id, None)
-        if pong is not None:
+        for task in (rec.delivery_task, rec.reader_task):
+            if task and task is not asyncio.current_task():
+                task.cancel()
+        for req, (target, fut) in list(self._bus_pending.items()):
+            if target is rec:
+                self._bus_pending.pop(req, None)
+                if not fut.done():
+                    fut.set_result({"ok": False, "error": "通信通道已关闭"})
+        if self._instances.get(aid) is not rec:
+            return
+        for ch in list(rec.subscriptions):
+            self._unsubscribe(rec, ch)
+        for index in (self._instances, self._processes, self._outputs, self._services,
+                      self._startup_errors, self._exec_uid, self._interrupt_tasks):
+            index.pop(aid, None)
+        if pong := self._pong_events.pop(aid, None):
             pong.set()
+        self._cancel_service_probe(aid)
+
+    def _unsubscribe(self, rec, ch):
+        rec.subscriptions.discard(ch)
+        subs = self._subscribers.get(ch)
+        if subs is not None:
+            subs.discard(rec.instance_id)
+            if not subs:
+                self._subscribers.pop(ch)
 
     async def _route_frame(self, src: str, frame: dict):
-        """处理子进程发来的通信帧。"""
-        t = frame.get("type")
-        if t == "bus_subscribe":
-            for ch in frame.get("channels") or []:
-                self._subscribers.setdefault(str(ch), set()).add(src)
-        elif t == "bus_unsubscribe":
-            for ch in frame.get("channels") or []:
-                s = self._subscribers.get(str(ch))
-                if s:
-                    s.discard(src)
-        elif t == "bus_publish":
-            await self._fanout(frame)
-        elif t == "agent_call":
-            asyncio.ensure_future(self._proxy_call(src, frame))
-        elif t == "agent_reply":
-            entry = self._bus_pending.pop(frame.get("req"), None)
-            if entry is not None:
-                _from, loop, fut, _to = entry
-                if not fut.done():
-                    fut.set_result({
-                        "ok": bool(frame.get("ok")),
-                        "result": frame.get("result"),
-                        "error": frame.get("error"),
-                    })
-        elif t == "platform_call":
-            # 子进程请求平台操作：交给网关（引擎进程内、以会话用户身份执行）。
-            # 作为任务运行——网关可能耗时较长（生成类操作），不能阻塞读循环。
-            asyncio.ensure_future(self._handle_platform_call(src, frame))
-        elif t == "workspace_audit":
-            # 子进程上报工作空间工具生命周期事件 → 主进程写 chat_ops。
-            # 审计是短 SQL，直接同步落库；失败只打印，绝不影响事件路由。
+        rec = self._instances.get(src)
+        kind, req = frame.get("type"), frame.get("req")
+        if kind == "agent_ready" and rec and rec.state == "starting" and not rec.error:
+            rec.state = "ready"
+            rec.ready_event.set()
+        elif kind in ("cancel_ack", "mission_reset_ack") and rec:
+            if queue := rec.controls.get(req):
+                queue.put_nowait(frame)
+        elif kind == "agent_reply":
+            entry = self._bus_pending.get(req)
+            if entry:
+                target, fut = entry
+                if target is (rec or self._processes.get(src)) and not fut.done():
+                    fut.set_result({"ok": bool(frame.get("ok")), "result": frame.get("result"),
+                                    "error": frame.get("error")})
+        elif kind in ("bus_subscribe", "bus_unsubscribe") and rec:
+            for channel in frame.get("channels") or []:
+                ch = str(channel)
+                if kind == "bus_subscribe":
+                    rec.subscriptions.add(ch)
+                    self._subscribers.setdefault(ch, set()).add(src)
+                else:
+                    self._unsubscribe(rec, ch)
+        elif kind == "bus_publish" and rec:
+            if len(rec.routes) < 512:
+                self._launch_route(rec, self.bus_publish(
+                    str(frame.get("channel", "")), frame.get("message"), src,
+                    mission=frame.get("mission"), source=rec), frame)
+            else:
+                rec.dropped += 1
+        elif kind == "agent_call":
+            self._launch_route(rec, self._proxy_call(src, frame, rec), frame)
+        elif kind == "tool_gateway_call" and rec:
+            self._launch_route(rec, self._gateway_call(rec, frame), frame)
+        elif kind == "platform_call":
+            self._launch_route(rec, self._handle_platform_call(src, frame), frame)
+        elif kind == "api_denied" and rec and self._api_denial_handler:
+            self._api_denial_handler(rec.agent_id, frame)
+        elif kind == "workspace_audit" and not is_onboard_mode():
             self._handle_workspace_audit(frame, src)
 
     def _handle_workspace_audit(self, frame: dict, src: str = ""):
@@ -314,8 +386,8 @@ class AgentFactory:
                 duration_ms=frame.get("duration_ms"),
                 uid=owner,
             )
-        except Exception as e:
-            print(f"[agent_factory] workspace_audit 落库失败: {e}")
+        except Exception:
+            logger.exception("workspace_audit 落库失败")
 
     async def _handle_platform_call(self, src: str, frame: dict):
         """把子进程的 platform_call 帧交给 core.chat_control 网关并回执结果。
@@ -327,6 +399,11 @@ class AgentFactory:
         """
         from core.agent.protocol import FRAME_PLATFORM_CALL_RESPONSE, make_frame
         req = frame.get("req")
+        source = self._instances.get(src)
+        if is_onboard_mode():
+            await self._deliver(src, make_frame("i", FRAME_PLATFORM_CALL_RESPONSE, req=req,
+                                result={"status": "error", "error": "onboard 禁止平台操作"}))
+            return
         try:
             from core.chat_control import gateway
             claimed = str(frame.get("user_id") or "").strip()
@@ -353,25 +430,15 @@ class AgentFactory:
                     session_id=str(frame.get("session_id") or "default"),
                 )
         except Exception as e:
+            logger.debug("platform_call failed", exc_info=True)
             result = {"status": "error", "tool": frame.get("tool"),
                       "error": f"网关异常: {type(e).__name__}: {e}"}
+        if source and not self._current(source):
+            return
         await self._deliver(src, make_frame(
             "i", FRAME_PLATFORM_CALL_RESPONSE, req=req, result=result))
 
-    async def _fanout(self, frame: dict):
-        from core.agent.protocol import FRAME_BUS_MESSAGE, make_frame
-        channel = str(frame.get("channel", ""))
-        msg_frame = make_frame("i", FRAME_BUS_MESSAGE,
-                               channel=channel,
-                               message=frame.get("message") or {},
-                               frm=frame.get("src"))
-        for aid in list(self._subscribers.get(channel, ())):
-            if aid == frame.get("src"):
-                continue
-            await self._deliver(aid, msg_frame)
-
     async def _deliver(self, agent_id: str, frame: dict) -> bool:
-        """把输入帧写入目标子进程 stdin。"""
         proc = self._processes.get(agent_id)
         if proc is None or proc.returncode is not None or proc.stdin is None:
             return False
@@ -379,94 +446,260 @@ class AgentFactory:
             proc.stdin.write((json.dumps(frame, ensure_ascii=False) + "\n").encode())
             await proc.stdin.drain()
             return True
-        except Exception:
+        except (OSError, ValueError, RuntimeError):
             return False
 
-    async def _proxy_call(self, src: str, frame: dict):
-        """转发 RPC 请求到目标子进程；失败/超时回结构化错误帧。"""
-        from core.agent.protocol import FRAME_AGENT_CALL, FRAME_AGENT_REPLY, make_frame
+    async def _deliver_messages(self, rec):
+        """每个消费者最多一笔写入在途，背压只影响其自身的有界通知队列。"""
+        while self._current(rec):
+            frame = await rec.deliveries.get()
+            rec.delivering = frame
+            try:
+                if not await self._deliver(rec.instance_id, frame):
+                    return
+            finally:
+                rec.delivering = None
+                rec.deliveries.task_done()
+
+    def _envelope(self, src, mission, source, req):
+        env = dict(mission or {})
+        if source:
+            # 上游子进程仅提供关联提示。授权代次只能由宿主钩子注入。
+            env.pop("authority_epoch", None)
+            env["parent_call_id"] = env.get("req_id")
+        env.update(caller_agent_id=source.agent_id if source else src,
+                   caller_instance_id=src, role_id=source.role_id if source else "",
+                   req_id=req)
+        return env
+
+    async def _gateway_call(self, rec, frame):
         req = frame.get("req")
+        try:
+            if not self._tool_handler:
+                raise PermissionError("ToolGateway 未挂载")
+            env = self._envelope(rec.instance_id, frame.get("mission"), rec, self._next_req())
+            step = frame.get("step_id")
+            if step is not None and (not isinstance(step, str) or not 1 <= len(step) <= 128):
+                raise ValueError("invalid step_id")
+            env["step_id"] = step or env["req_id"]
+            request = make_frame(
+                "o",
+                "tool_gateway_call",
+                req=env["req_id"],
+                mission=env,
+                tool_id=frame.get("tool_id"),
+                params=frame.get("params") or {},
+            )
+            request["from"] = rec.agent_id
+            result = await self._invoke(self._tool_handler, request)
+            reply = {"ok": True, "result": result}
+        except Exception as exc:
+            logger.debug("Tool gateway failed", exc_info=True)
+            reply = {"ok": False, "error": str(exc)}
+        if self._current(rec):
+            await self._deliver(
+                rec.instance_id, make_frame("i", "tool_gateway_response", req, **reply)
+            )
+
+    async def _proxy_call(self, src: str, frame: dict, source=None):
         to = str(frame.get("to", ""))
-        timeout = float(frame.get("timeout") or 60)
-        timeout = min(max(timeout, 1.0), 300.0)
         if to == src:
             result = {"ok": False, "error": "不能调用自身"}
-        elif not self.is_running(to):
-            result = {"ok": False, "error": f"目标 Agent '{to}' 未运行"}
         else:
-            # 被调侧身份覆写取主进程登记表（调用方最近执行轮的 uid），
-            # 不透传帧内自报的 user_id——stdout 通道子进程可任意伪造。
-            fwd = make_frame("i", FRAME_AGENT_CALL, req=req,
-                             frm=src, method=frame.get("method"),
-                             params=frame.get("params") or {},
-                             user_id=self._exec_uid.get(src) or frame.get("user_id"))
-            # 先登记再投递：应答帧可能在投递后立即回到本循环，
-            # 若彼时 pending 尚未登记，应答会被当作无主帧丢弃、误报超时。
-            loop = asyncio.get_event_loop()
-            fut = loop.create_future()
-            self._bus_pending[req] = (src, loop, fut, to)
-            if not await self._deliver(to, fwd):
-                self._bus_pending.pop(req, None)
-                result = {"ok": False, "error": f"目标 Agent '{to}' 通道不可用"}
-            else:
-                try:
-                    result = await asyncio.wait_for(fut, timeout=timeout)
-                except asyncio.TimeoutError:
-                    result = {"ok": False, "error": f"调用 {to} 超时（{timeout:g}s）"}
-                except Exception as e:
-                    result = {"ok": False, "error": str(e)}
-                finally:
-                    self._bus_pending.pop(req, None)
-        await self._deliver(src, make_frame(
-            "i", "agent_call_response", req=req, **result))
+            uid = self._exec_uid.get(src) or frame.get("user_id")
+            if source:
+                parent = (frame.get("mission") or {}).get("req_id")
+                uid = source.caller_uids.get(parent) or self._exec_uid.get(src) or source.owner_uid
+            result = await self.call_agent(src, to, frame.get("method"), frame.get("params"),
+                                           frame.get("timeout") or 60, uid,
+                                           mission=frame.get("mission"), source=source)
+        if not source or self._current(source):
+            await self._deliver(src, make_frame("i", "agent_call_response", frame.get("req"), **result))
 
     async def call_agent(self, from_agent: str, to: str, method: str,
                          params: dict | None = None, timeout: float = 60,
-                         caller_uid: str | None = None) -> dict:
-        """主进程侧发起 RPC（供 API 端点与测试使用），语义同子进程侧。
-
-        caller_uid 是服务端判定的调用者身份，注入帧的 user_id 字段供被调侧
-        覆写执行身份——请求体自报的 from 只是会话标签，不参与身份。
-        """
-        from core.agent.protocol import FRAME_AGENT_CALL, make_frame
+                         caller_uid: str | None = None, *, mission=None, source=None) -> dict:
         if not self.is_running(to):
             return {"ok": False, "error": f"目标 Agent '{to}' 未运行"}
+        target = self._instances.get(to) or self._processes[to]
+        # 宿主分配线上的唯一请求号，两个实例可同时使用相同的子进程本地序号。
         req = self._next_req()
-        fwd = make_frame("i", FRAME_AGENT_CALL, req=req, frm=from_agent,
-                         method=method, params=dict(params or {}),
-                         user_id=caller_uid)
-        loop = asyncio.get_event_loop()
-        fut = loop.create_future()
-        self._bus_pending[req] = (from_agent, loop, fut, to)
-        if not await self._deliver(to, fwd):
-            self._bus_pending.pop(req, None)
-            return {"ok": False, "error": f"目标 Agent '{to}' 通道不可用"}
+        env = self._envelope(from_agent, mission, source, req)
+        if not source and mission and mission.get("req_id"):
+            env["req_id"] = mission["req_id"]
+        fwd = make_frame("i", "agent_call", req=req, method=method, params=dict(params or {}),
+                         user_id=current_uid() if is_onboard_mode() else caller_uid,
+                         mission=env, to=to)
+        fwd["from"] = env["caller_agent_id"]
+        fut = asyncio.get_running_loop().create_future()
+        self._bus_pending[req] = target, fut
+        waiting = {"mission": env}
+        if isinstance(target, AgentInstanceRecord):
+            target.queued[req] = waiting
+        dispatched = False
         try:
-            return await asyncio.wait_for(fut, timeout=min(max(timeout, 1.0), 300.0))
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(min(max(float(timeout), 0.01), 300.0)):
+                if self._rpc_interceptor:
+                    await self._invoke(self._rpc_interceptor, fwd)
+                if fut.done():
+                    return fut.result()
+                if waiting.get("cancelled"):
+                    return {"ok": False, "error": "cancelled"}
+                if source and not self._current(source):
+                    return {"ok": False, "error": "调用方已退出"}
+                if isinstance(target, AgentInstanceRecord):
+                    if not self._current(target):
+                        return {"ok": False, "error": "目标已退出"}
+                    target.queued.pop(req, None)
+                    target.caller_uids[env["req_id"]] = fwd["user_id"] or "0"
+                dispatched = True
+                if not await self._deliver(to, fwd):
+                    return {"ok": False, "error": f"目标 Agent '{to}' 通道不可用"}
+                return await fut
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            # 转发任务被上游取消时，用宿主分配的下游请求号继续撤销，不能只丢 Future。
+            if dispatched and isinstance(target, AgentInstanceRecord) and self._current(target):
+                cancel = self.cancel_scope(to, req_id=env["req_id"], expected=target)
+                if isinstance(exc, TimeoutError):
+                    self._launch_route(target, cancel, {})
+                else:
+                    await cancel
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             return {"ok": False, "error": f"调用 {to} 超时"}
+        except Exception as exc:
+            logger.debug("RPC failed", exc_info=True)
+            return {"ok": False, "error": str(exc)}
         finally:
+            if isinstance(target, AgentInstanceRecord):
+                target.queued.pop(req, None)
+                if dispatched:
+                    target.caller_uids.pop(env["req_id"], None)
             self._bus_pending.pop(req, None)
 
     async def bus_publish(self, channel: str, message: dict | None = None,
-                          src: str = "main",
-                          can_deliver=None) -> dict:
-        """主进程侧发布（API 端点/外部系统注入总线消息），返回投递统计。
-
-        can_deliver: 可选异步谓词 `async (agent_id) -> bool`。API 端点传入
-        按调用者可见性的过滤——他人私有 Agent 不收（delivered/failed 也不
-        列出，避免泄露其存在）。不传则全量扇出（主进程内部/Agent 间路由）。
-        """
-        from core.agent.protocol import FRAME_BUS_MESSAGE, make_frame
-        channel = str(channel)
-        frame = make_frame("i", FRAME_BUS_MESSAGE, channel=channel,
-                           message=message or {}, frm=src)
+                          src: str = "main", can_deliver=None, *, mission=None, source=None) -> dict:
+        """delivered 指进入目标队列。通知为尽力而为，满队列直接报告 failed。"""
         delivered, failed = [], []
-        for aid in list(self._subscribers.get(channel, ())):
-            if can_deliver is not None and not await can_deliver(aid):
+        targets = [(aid, self._instances.get(aid)) for aid in self._subscribers.get(channel, ())]
+        for aid, rec in targets:
+            if source and aid == src:
                 continue
-            (delivered if await self._deliver(aid, frame) else failed).append(aid)
+            if can_deliver and not await can_deliver(aid):
+                continue
+            req = self._next_req()
+            env = self._envelope(src, mission, source, req)
+            if not source and mission and mission.get("req_id"):
+                env["req_id"] = mission["req_id"]
+            frame = make_frame("i", "bus_message", req=req, channel=channel, to=aid,
+                               message=message or {}, mission=env)
+            frame["from"] = env["caller_agent_id"]
+            waiting = {"mission": env}
+            if rec:
+                rec.queued[req] = waiting
+            try:
+                if self._publish_interceptor:
+                    await self._invoke(self._publish_interceptor, frame)
+                if source and not self._current(source):
+                    break
+                if waiting.get("cancelled"):
+                    ok = False
+                elif rec is None:
+                    ok = await self._deliver(aid, frame)
+                elif self._current(rec) and channel in rec.subscriptions:
+                    rec.deliveries.put_nowait(frame)
+                    ok = True
+                else:
+                    ok = False
+            except asyncio.QueueFull:
+                rec.dropped += 1
+                ok = False
+            except Exception:
+                logger.warning("publish rejected: %s -> %s", src, aid, exc_info=True)
+                ok = False
+            finally:
+                if rec:
+                    rec.queued.pop(req, None)
+            (delivered if ok else failed).append(aid)
         return {"channel": channel, "delivered": delivered, "failed": failed}
+
+    async def _control(self, rec, kind, timeout, fields, on_ack=None):
+        req = self._next_req()
+        queue = rec.controls[req] = asyncio.Queue()
+        try:
+            async with asyncio.timeout(timeout):
+                if not await self._deliver(rec.instance_id, make_frame("i", kind, req, **fields)):
+                    return {"ok": False, "error": "通信通道不可用"}
+                while True:
+                    reply = await queue.get()
+                    if on_ack and reply.get("stage") == "accepted":
+                        on_ack(reply)
+                    if reply.get("stage") != "accepted":
+                        return reply
+        finally:
+            rec.controls.pop(req, None)
+
+    async def cancel_scope(self, agent_id, *, mission_id=None, req_id=None, timeout=10,
+                           on_ack=None, expected=None):
+        """缺省范围为本实例全部工作。超时抛 TimeoutError，绝不合成 stopped。"""
+        rec = self._instances.get(agent_id)
+        if not rec or (expected and expected is not rec) or not self._current(rec):
+            return {"ok": False, "error": "目标已退出"}
+
+        def matches(frame):
+            env = frame.get("mission") or {}
+            return ((not mission_id or env.get("mission_id") == mission_id)
+                    and (not req_id or env.get("req_id") == req_id))
+
+        # 先撤掉尚未交给子进程的普通通知以及该实例发起的在途路由。
+        if rec.delivering and matches(rec.delivering):
+            # 可能正在等待慢消费者的 drain。已写入管道的帧排在 cancel 之前。
+            rec.delivery_task.cancel()
+            rec.delivery_task = asyncio.create_task(self._deliver_messages(rec))
+        for queued in rec.queued.values():
+            if matches(queued):
+                queued["cancelled"] = True
+        for _ in range(rec.deliveries.qsize()):
+            frame = rec.deliveries.get_nowait()
+            rec.deliveries.task_done()
+            if not matches(frame):
+                rec.deliveries.put_nowait(frame)
+        routes = [task for task, frame in rec.routes.items()
+                  if frame and matches(frame) and task is not asyncio.current_task()]
+        for task in routes:
+            if not task.cancelling():
+                task.cancel()
+        fields = {"scope": "mission" if mission_id else "request" if req_id else "all",
+                  "mission_id": mission_id, "req_id": req_id}
+        async with asyncio.timeout(timeout):
+            reply = await self._control(rec, "cancel_scope", timeout, fields, on_ack)
+            if routes:
+                await asyncio.wait(routes)
+                for task in routes:
+                    if not task.cancelled() and (exc := task.exception()):
+                        raise exc
+            if on_ack and reply.get("stage") == "stopped":
+                on_ack(reply)
+            return reply
+
+    async def mission_reset(self, agent_id, mission_id, timeout=10, *, on_ack=None):
+        rec = self._instances[agent_id]
+        if not mission_id:
+            raise ValueError("mission_id 不能为空")
+        try:
+            cancelled = await self.cancel_scope(
+                agent_id, mission_id=mission_id, timeout=timeout, on_ack=on_ack
+            )
+            if cancelled.get("stage") != "stopped" or not self._current(rec):
+                return {"ok": False, "error": "任务未停止或实例已更换"}
+            result = await self._control(rec, "mission_reset", timeout, {"mission_id": mission_id})
+            if result.get("ok"):
+                return result
+        except TimeoutError:
+            result = {"ok": False, "error": "mission_reset 超时"}
+        if self._current(rec):
+            await self.restart(agent_id, graceful_timeout=1, expected=rec)
+        return result
 
     def bus_status(self) -> dict:
         """订阅表快照（调试/可观测用）。"""
@@ -499,6 +732,8 @@ class AgentFactory:
         启动」——否则第一个启动者（可能是超管 0）会成为所有用户的产物目录。
         注册 owner 是稳定语义：公共 Agent 一律 100，用户私有 Agent 是其创建者。
         """
+        if is_onboard_mode():
+            return current_uid()
         from core.user_paths import SYSTEM_UID
 
         try:
@@ -508,136 +743,151 @@ class AgentFactory:
                 if entry.get("id") == agent_id:
                     return str(entry.get("owner") or SYSTEM_UID)
         except Exception:
-            pass
+            logger.debug("Agent owner resolution failed", exc_info=True)
         return SYSTEM_UID
 
-    async def start(self, agent_id: str, impl_path: str = None) -> dict:
-        """启动 Agent 子进程。若代码缺失则尝试从 spec 自动重新生成。"""
-        if agent_id in self._processes and self._processes[agent_id].returncode is None:
-            return {"agent_id": agent_id, "status": "already_running"}
+    async def start(self, agent_id: str, impl_path: str | None = None, *,
+                    instance_id: str | None = None, role_id: str = "",
+                    ready_timeout: float = 30, allowed_http: bool = False) -> dict:
+        loop = asyncio.get_running_loop()
+        if self._instances and self.owner_loop is not loop:
+            raise RuntimeError("Agent 生命周期必须在宿主事件循环内执行")
+        self.owner_loop = loop
+        aid = instance_id or agent_id
+        async with self._lifecycle.setdefault(aid, asyncio.Lock()):
+            return await self._start(agent_id, impl_path, aid, role_id, ready_timeout, allowed_http)
 
-        if impl_path is None:
-            # 在内置 + 私有资源根中检索实现目录
-            impl_path = self._resolve_impl_path(agent_id) or f"resources/agents/implementations/{agent_id}"
+    async def _start(self, agent_id, impl_path, aid, role_id, ready_timeout, allowed_http):
+        result = {"agent_id": agent_id, "instance_id": aid, "status": "failed", "running": False}
+        if rec := self._instances.get(aid):
+            if self.is_running(aid):
+                if rec.agent_id != agent_id or rec.role_id != role_id:
+                    return {**result, "error": "instance_id 已被占用"}
+                return {
+                    **result,
+                    "status": "already_running",
+                    "running": True,
+                    "generation": rec.generation,
+                }
+            await self._stop(aid, 1)
 
-        # 检查 agent.py 是否存在
-        agent_file = PROJECT_ROOT / impl_path / "agent.py"
+        runtime = settings.runtime
+        approved_hash = None
+        if not impl_path:
+            impl_path = self._resolve_impl_path(agent_id)
+        if is_onboard_mode():
+            if (
+                not re.fullmatch(r"[A-Za-z0-9_-]+", agent_id)
+                or not impl_path
+                or agent_id in ("interactive_agent", "interactive-agent")
+            ):
+                return {**result, "error": "板端未提供该 Agent 实现"}
+            path = (PROJECT_ROOT / impl_path / "agent.py").resolve()
+            if not path.is_relative_to(runtime.release_root) or not path.is_file():
+                return {**result, "error": "Agent 代码不在发布根目录内或不存在"}
+        else:
+            impl_path = impl_path or f"resources/agents/implementations/{agent_id}"
+            path = PROJECT_ROOT / impl_path / "agent.py"
+            if not path.exists():
+                if not runtime.allow_auto_rebuild or not await self._try_rebuild(agent_id):
+                    return {**result, "error": f"Agent 代码不存在: {path}"}
+                impl_path = self._resolve_impl_path(agent_id) or impl_path
+                path = PROJECT_ROOT / impl_path / "agent.py"
+            from core.resource.registry.agent_registry import AgentRegistry
 
-        if not agent_file.exists():
-            # 尝试从 MD 规范文档重新生成代码
-            rebuilt = await self._try_rebuild(agent_id)
-            if not rebuilt:
-                return {"agent_id": agent_id, "status": "failed",
-                        "error": f"Agent 代码不存在且无法从 spec 重新生成: {agent_file}"}
+            entry = await AgentRegistry().get(agent_id)
+            governance = (entry or {}).get("governance", {})
+            code = path.read_bytes().decode("utf8")
+            if governance.get("trust_level") == "trusted_boundary":
+                import hashlib
 
-        # 预检查：验证代码质量
-        if agent_file.exists():
-            code = agent_file.read_text(encoding='utf-8')
-            issues = self._check_agent_code(code)
-            if issues:
-                # 尝试自动修复
+                from core.security.trusted_boundary import scan_registered
+
+                scan = scan_registered(code, agent_id, governance)
+                if not scan.ok:
+                    return {**result, "error": "; ".join(scan.errors)}
+                approved_hash = hashlib.sha256(code.encode("utf8")).hexdigest()
+            issues = [] if approved_hash else self._check_agent_code(code)
+            if issues and runtime.allow_auto_rebuild:
                 fixed = self._auto_fix_code(code)
                 if fixed != code:
-                    agent_file.write_text(fixed, encoding="utf-8")
-                    # 重新检查
-                    remaining = self._check_agent_code(fixed)
-                    if remaining:
-                        return {"agent_id": agent_id, "status": "failed",
-                                "error": f"Agent 代码错误（已自动修复部分但仍存在）: {'; '.join(remaining)}"}
-                else:
-                    return {"agent_id": agent_id, "status": "failed",
-                            "error": f"Agent 代码错误: {'; '.join(issues)}"}
+                    path.write_text(fixed, encoding="utf-8")
+                    issues = self._check_agent_code(fixed)
+            if issues:
+                return {**result, "error": f"Agent 代码错误: {'; '.join(issues)}"}
 
-        python = sys.executable
-        entrypoint = str(PROJECT_ROOT / "core" / "agent" / "entrypoint.py")
-
-        # Agent 子进程环境：显式注入系统根与**归属用户**目录。
-        # 模板里用 Path(__file__).parents[N] 猜项目根在私有根下会算错
-        # （/root/resources/agents/logs 事故根因），统一改为信 env。
-        # cwd 同样定为归属目录：Agent 代码里的相对路径不能落进 git 工作区。
-        #
-        # 关键：这里注入的是注册 owner，不是「点启动的人」。进程会常驻并被
-        # 多个用户复用，用启动者身份会让所有回合的初始值都指向第一个用户。
-        # 每轮真实身份由 entrypoint 用 contextvar 覆写（见 set_exec_uid）。
         from core.user_paths import runtime_env, user_home
 
-        _owner = self._agent_owner_uid(agent_id)
-        _home = user_home(_owner)
-        _home.mkdir(parents=True, exist_ok=True)
-        _proc_env = {**os.environ, **runtime_env({
-            "SOTABAND_OWNER_UID": _owner,
-            "SOTABAND_USER_HOME": str(_home),
-            "SOTABAND_USER_ID": _owner,
-        })}
+        owner = self._agent_owner_uid(agent_id)
+        home = user_home(owner)
+        home.mkdir(parents=True, exist_ok=True)
+        env = {
+            **os.environ,
+            **runtime_env(
+                {
+                    "SOTABAND_AGENT_ID": agent_id,
+                    "SOTABAND_OWNER_UID": owner,
+                    "SOTABAND_USER_HOME": str(home),
+                    "SOTABAND_USER_ID": owner,
+                }
+            ),
+        }
+        env.pop("SOTABAND_AGENT_HASH", None)
+        if approved_hash:
+            env["SOTABAND_AGENT_HASH"] = approved_hash
+        if is_onboard_mode():
+            from core.resource.governance import active_release
 
-        # 新一代启动：清掉上一代残留的启动错误与后台补探任务
-        self._startup_errors.pop(agent_id, None)
-        self._cancel_service_probe(agent_id)
-
+            release = active_release()
+            if release:
+                if agent_id not in release.agents or path != release.code_path("agent", agent_id):
+                    return {**result, "error": "Agent 不在发布白名单"}
+                env["SOTABAND_RESOURCE_SCOPE"] = json.dumps(release.scope)
+                env["SOTABAND_AGENT_HASH"] = release.hashes["agent", agent_id]
+                env["SOTABAND_AGENT_META"] = release.agents[agent_id].model_dump_json()
+            env.pop("SOTABAND_OPS_TOKEN", None)
+            env.pop("SOTABAND_ONBOARD_CONFIG", None)
+        args = [
+            sys.executable,
+            str(PROJECT_ROOT / "core/agent/entrypoint.py"),
+            "--agent-id",
+            agent_id,
+            "--impl-path",
+            str(path.parent),
+        ]
+        if allowed_http is True and runtime.allow_agent_http:
+            args.append("--allowed-http")
         try:
             proc = await asyncio.create_subprocess_exec(
-                python, entrypoint,
-                "--agent-id", agent_id,
-                "--impl-path", str(agent_file.parent),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(_home),
-                env=_proc_env,
-            )
-            self._processes[agent_id] = proc
-            # 绑定后台 reader：普通事件入输出队列，通信帧走总线路由。
-            # 此后**不允许**再直接读 proc.stdout——会与 reader 争抢字节流。
-            self._impl_paths[agent_id] = impl_path
-            self._bind_reader(agent_id, proc)
+                *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, cwd=str(home), env=env, limit=8 * 1024 * 1024)
+        except OSError as exc:
+            return {**result, "error": str(exc)}
 
-            # 等待子进程初始化
-            await asyncio.sleep(1.0)
-
-            if proc.returncode is not None:
-                # 进程已退出 → 读取 reader 已收事件 + stderr 获取错误信息
-                stderr_text = ""
-                try:
-                    err_data = await proc.stderr.read(4096)
-                    stderr_text = err_data.decode(errors="replace") if err_data else ""
-                except Exception:
-                    stderr_text = ""
-                stdout_text = ""
-                try:
-                    q = self._outputs.get(agent_id)
-                    if q is not None:
-                        try:
-                            ev = await asyncio.wait_for(q.get(), timeout=1.0)
-                            if ev:
-                                stdout_text = json.dumps(ev, ensure_ascii=False)
-                        except asyncio.TimeoutError:
-                            pass
-                except Exception:
-                    pass
-                detail = (stdout_text + "\n" + stderr_text)[:300].strip() or "进程异常退出"
-                await self._drop_process(agent_id)
-                return {"agent_id": agent_id, "status": "failed", "running": False, "error": detail}
-
-            # 仅对 web-service 类型等待 service_ready。
-            # 快 Agent（1~2s 就绪）在短等待内直接回报；慢 Agent（import torch /
-            # 加载 RKNN 模型）转后台继续等，启动接口不跟着卡十几秒，
-            # 前端通过轮询 /service 自然转成"运行中"。
-            if self._is_web_service(agent_id, impl_path):
-                await self._wait_service_ready(agent_id, timeout=2.0)
-                if agent_id not in self._services and self.is_process_alive(agent_id):
-                    self._cancel_service_probe(agent_id)
-                    self._service_probe_tasks[agent_id] = asyncio.create_task(
-                        self._await_service_ready_bg(agent_id, timeout=20.0))
-
-            result = {"agent_id": agent_id, "status": "started", "running": True}
-            if agent_id in self._services:
-                result["service"] = self._services[agent_id]
-            startup_error = self._startup_errors.get(agent_id)
-            if startup_error:
-                result["startup_error"] = startup_error
-            return result
-        except Exception as e:
-            return {"agent_id": agent_id, "status": "failed", "error": str(e)}
+        gen = self._generations[aid] = self._generations.get(aid, 0) + 1
+        rec = AgentInstanceRecord(aid, agent_id, role_id, gen, proc, str(impl_path), allowed_http, owner)
+        self.owner_loop = asyncio.get_running_loop()
+        self._instances[aid] = rec
+        self._processes[aid] = proc
+        self._outputs[aid] = rec.output_queue
+        rec.reader_task = asyncio.create_task(self._route_reader(rec))
+        rec.stderr_task = asyncio.create_task(self._drain_stderr(rec))
+        rec.delivery_task = asyncio.create_task(self._deliver_messages(rec))
+        result["generation"] = gen
+        try:
+            await asyncio.wait_for(rec.ready_event.wait(), ready_timeout)
+        except TimeoutError:
+            rec.error = f"等待 agent_ready 超时 ({ready_timeout}s)"
+        except asyncio.CancelledError:
+            await self._stop(aid, 1)
+            raise
+        if rec.error or rec.state != "ready" or proc.returncode is not None:
+            await self._stop(aid, 1)
+            return {**result, "error": rec.error or rec.stderr_tail or "agent_ready 前进程已退出"}
+        result.update(status="started", running=True)
+        if aid in self._services:
+            result["service"] = self._services[aid]
+        return result
 
     def _is_web_service(self, agent_id: str, impl_path: str | None = None) -> bool:
         """判断该 Agent 是否为 web-service 类型。
@@ -666,7 +916,7 @@ class AgentFactory:
                 return False
             code = agent_file.read_text(encoding="utf-8")
             return "AgentRole.WEB_SERVICE" in code or "web-service" in code or "web_service" in code
-        except Exception:
+        except (OSError, ValueError):
             return False
 
     async def _wait_service_ready(self, agent_id: str, timeout: float = 15.0) -> dict | None:
@@ -706,7 +956,7 @@ class AgentFactory:
                     return None
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=min(remaining, 1.0))
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     proc = self._processes.get(agent_id)
                     if proc is not None and proc.returncode is not None:
                         return None          # 进程已退出，再等也没有事件了
@@ -734,28 +984,12 @@ class AgentFactory:
                 buffered.append(ev)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except (ValueError, TypeError, AttributeError):
             return None
         finally:
             # 无论正常返回、超时还是取消，都要把读过的事件放回去
             for item in buffered:
                 q.put_nowait(item)
-
-    async def _await_service_ready_bg(self, agent_id: str, timeout: float = 20.0) -> None:
-        """后台补探：start() 已返回后继续等服务就绪，前端轮询即可看到 running。
-
-        慢 Agent 不该让"启动"按钮卡十几秒，所以短等待没拿到就转到这里。
-        """
-        try:
-            await self._wait_service_ready(agent_id, timeout=timeout)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
-        finally:
-            # 只清理"自己这一代"，避免重启后新任务被旧任务误删
-            if self._service_probe_tasks.get(agent_id) is asyncio.current_task():
-                self._service_probe_tasks.pop(agent_id, None)
 
     def _cancel_service_probe(self, agent_id: str) -> None:
         """取消该 Agent 的后台补探任务（stop / 重启 / 进程退出时调用）。"""
@@ -771,14 +1005,6 @@ class AgentFactory:
         """
         proc = self._processes.get(agent_id)
         return proc is not None and proc.returncode is None
-
-    async def _drop_process(self, agent_id: str):
-        """进程死亡后的收尾：取消 reader、清订阅/悬挂请求、唤醒等待者。"""
-        self._processes.pop(agent_id, None)
-        self._services.pop(agent_id, None)
-        self._startup_errors.pop(agent_id, None)
-        self._cancel_service_probe(agent_id)
-        self._cleanup_agent_routes(agent_id)
 
     def get_service(self, agent_id: str) -> dict | None:
         """返回 web-service Agent 的 HTTP 服务信息（未启动或非 web-service 时为 None）。"""
@@ -819,6 +1045,8 @@ class AgentFactory:
     @staticmethod
     def _auto_fix_code(code: str) -> str:
         """自动修复常见的 agent 代码问题"""
+        if is_onboard_mode() or not settings.runtime.allow_auto_rebuild:
+            return code
         fixed = code
 
         # 修复错误的 import
@@ -856,11 +1084,11 @@ class AgentFactory:
                 new_lines = []
                 for i, line in enumerate(lines):
                     new_lines.append(line)
-                    if not inserted and (line.startswith('import ') or line.startswith('from ')):
-                        # 插入在最后一个现有导入之后
-                        if i + 1 < len(lines) and not lines[i + 1].startswith('import ') and not lines[i + 1].startswith('from '):
-                            new_lines.append(imp)
-                            inserted = True
+                    if (not inserted and line.startswith(("import ", "from "))
+                            and i + 1 < len(lines)
+                            and not lines[i + 1].startswith(("import ", "from "))):
+                        new_lines.append(imp)
+                        inserted = True
                 if not inserted:
                     # 没有导入 → 在 docstring 后插入
                     new_lines = []
@@ -876,6 +1104,8 @@ class AgentFactory:
 
     async def _try_rebuild(self, agent_id: str) -> bool:
         """尝试从 MD 规范文档重新生成 agent 代码，返回是否成功"""
+        if is_onboard_mode() or not settings.runtime.allow_auto_rebuild:
+            return False
         # 在内置 + 私有资源根中查找规范文档
         from core.resource import paths as _paths
 
@@ -905,81 +1135,64 @@ class AgentFactory:
             (impl_dir / "spec.md").write_text(spec_file.read_text(encoding='utf-8'), encoding='utf-8')
             return True
         except Exception:
+            logger.exception("Agent rebuild failed")
             return False
 
     async def stop(self, agent_id: str, graceful_timeout: float = 20) -> dict:
-        """优雅停止 Agent 子进程。
+        async with self._lifecycle.setdefault(agent_id, asyncio.Lock()):
+            return await self._stop(agent_id, graceful_timeout)
 
-        顺序：发送 stop 命令 → 关闭 stdin（触发 Agent 主循环退出并执行清理，
-        如回收常驻工具进程 / 卸载模型）→ 等待其自行退出 → 超时才强制终止。
-
-        注意：**不能**在发送 stop 后立刻 terminate()——那样 Agent 子进程
-        来不及执行 on_stop() 清理，常驻工具进程与模型资源将无法被优雅释放。
-
-        graceful_timeout 可缩短：已探活确认事件循环卡死时（force 路径），
-        它不可能再执行任何清理，等满 20 秒只会让用户多等 20 秒。
-        """
-        proc = self._processes.pop(agent_id, None)
-        # 清理 web-service 服务记录 + 后台补探（否则任务会一直等一个已死的进程）
-        self._services.pop(agent_id, None)
-        self._startup_errors.pop(agent_id, None)
-        self._cancel_service_probe(agent_id)
-        if proc is None:
+    async def _stop(self, agent_id, graceful_timeout):
+        rec = self._instances.get(agent_id)
+        if not rec:
             return {"agent_id": agent_id, "status": "not_running"}
-
-        # 无条件放入哨兵：优雅退出路径下 reader 的 finally 可能晚于 proc.wait()
-        # 执行，若无此哨兵，execute_stream 会空等到空闲超时。新 start 会替换队列，
-        # 残留哨兵不会泄漏到下一代。
-        q = self._outputs.get(agent_id)
-        if q is not None:
-            q.put_nowait(None)
-
-        if proc.returncode is None:
-            # 1) 发送 stop 命令
-            try:
-                task = json.dumps({"action": "stop"}) + "\n"
-                proc.stdin.write(task.encode())
-                await proc.stdin.drain()
-            except Exception:
-                pass
-            # 2) 关闭 stdin → Agent 主循环读到 EOF 退出（会执行 on_stop 清理）
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-            # 3) 等待优雅退出（给清理留出时间；模型/显存随常驻进程退出释放）
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=graceful_timeout)
-            except asyncio.TimeoutError:
-                # 4) 超时兜底：强制终止
+        rec.state = "stopping"
+        proc = rec.proc
+        try:
+            if proc.returncode is None:
+                # 关闭 stdin 会冲刷 stop。不可在满管道上无限等待 drain。
+                with suppress(OSError, RuntimeError):
+                    proc.stdin.write(b'{"action":"stop"}\n')
+                    proc.stdin.close()
                 try:
-                    proc.terminate()
-                    await asyncio.wait_for(proc.wait(), timeout=5)
-                except asyncio.TimeoutError:
+                    await asyncio.wait_for(proc.wait(), graceful_timeout)
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), 5)
+                    except TimeoutError:
+                        with suppress(ProcessLookupError):
+                            proc.kill()
+                        await proc.wait()
+        finally:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
                     proc.kill()
-        # 路由清理：reader 的 finally 在优雅退出路径下会因代际检查跳过清理
-        # （proc 已被 pop），必须由 stop 收尾，否则订阅表/队列/任务泄漏。
-        self._cleanup_agent_routes(agent_id)
-        return {"agent_id": agent_id, "status": "stopped"}
+                await proc.wait()
+            self._cleanup_agent_routes(rec)
+            rec.stderr_task.cancel()
+            await asyncio.gather(rec.reader_task, rec.stderr_task, rec.delivery_task,
+                                 return_exceptions=True)
+        return {"agent_id": rec.agent_id, "instance_id": agent_id,
+                "generation": rec.generation, "status": "stopped"}
 
-    async def restart(self, agent_id: str, graceful_timeout: float = 20) -> dict:
-        """重启 Agent 子进程。
-
-        优先复用 start() 记录的实现目录：按 id 重新搜索会在「私有根位于项目
-        之外」「以自定义路径启动」时定位到别的目录（甚至搜不到），导致防卡死
-        的强制重启把 Agent 拉起成另一个实现或直接失败。
-        """
-        await self.stop(agent_id, graceful_timeout=graceful_timeout)
-        await asyncio.sleep(0.5)
-
-        impl_path = self._impl_paths.get(agent_id) or self._resolve_impl_path(agent_id)
-        result = await self.start(agent_id, impl_path)
-        if result.get("status") == "failed":
-            # 记录的目录已失效（目录被移动/删除）→ 退回按 id 重新定位
-            fallback = self._resolve_impl_path(agent_id)
-            if fallback and fallback != impl_path:
-                result = await self.start(agent_id, fallback)
-        return result
+    async def restart(self, agent_id: str, graceful_timeout: float = 20, *, expected=None) -> dict:
+        async with self._lifecycle.setdefault(agent_id, asyncio.Lock()):
+            rec = self._instances.get(agent_id)
+            if expected is not None and rec is not expected:
+                return {"agent_id": agent_id, "status": "superseded"}
+            if rec is None:
+                return await self._start(agent_id, None, agent_id, "", 30, False)
+            await self._stop(agent_id, graceful_timeout)
+            result = await self._start(rec.agent_id, rec.impl_path, agent_id, rec.role_id,
+                                       30, rec.allowed_http)
+            if result["status"] == "failed" and not is_onboard_mode():
+                fallback = self._resolve_impl_path(rec.agent_id)
+                if fallback and fallback != rec.impl_path:
+                    return await self._start(rec.agent_id, fallback, agent_id, rec.role_id,
+                                             30, rec.allowed_http)
+            return result
 
     def _ensure_interrupt_task(
         self, agent_id: str, reason: str, restart: bool, force: bool = False
@@ -1001,13 +1214,13 @@ class AgentFactory:
         except RuntimeError:
             return None
         task = loop.create_task(
-            self._interrupt_round_impl(agent_id, reason, restart, force))
+            self._interrupt_round_impl(agent_id, reason, restart, force, self._instances.get(agent_id)))
         self._interrupt_tasks[agent_id] = task
         return task
 
     def start_interrupt(
         self, agent_id: str, reason: str = "", restart: bool = True
-    ) -> "asyncio.Task | None":
+    ) -> asyncio.Task | None:
         """投递中断任务并立即返回该任务（不等待完成）。
 
         供 HTTP 接口使用：温和取消通常瞬时完成，但强制重启要等优雅退出，
@@ -1024,23 +1237,21 @@ class AgentFactory:
             → 无 pong，此时温和取消也必然无效，只能立即强制重启。
         没有这一步，后者要等到空闲上限（默认 1 小时）才被发现。
         """
+        if self._processes.get(agent_id) is not proc:
+            return False
         ev: asyncio.Event = asyncio.Event()
         self._pong_events[agent_id] = ev
         try:
-            proc.stdin.write((json.dumps({"action": "ping"}) + "\n").encode())
-            await proc.stdin.drain()
-        except Exception:
-            self._pong_events.pop(agent_id, None)
-            return False
-        try:
-            await asyncio.wait_for(ev.wait(), timeout=10)
-            return True
-        except asyncio.TimeoutError:
-            return False
-        except Exception:
+            async with asyncio.timeout(10):
+                if not await self._deliver(agent_id, {"action": "ping"}):
+                    return False
+                await ev.wait()
+                return self._processes.get(agent_id) is proc
+        except TimeoutError:
             return False
         finally:
-            self._pong_events.pop(agent_id, None)
+            if self._pong_events.get(agent_id) is ev:
+                self._pong_events.pop(agent_id, None)
 
     async def _await_interrupt_idle(self, agent_id: str, timeout: float = 20.0):
         """等待该 Agent 正在进行的后台中断收尾。
@@ -1053,10 +1264,8 @@ class AgentFactory:
             return
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
+        except TimeoutError:
+            logger.warning("Agent %s interrupt still pending", agent_id)
 
     async def interrupt_round(
         self, agent_id: str, reason: str = "", restart: bool = True
@@ -1081,55 +1290,29 @@ class AgentFactory:
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            logger.exception("Interrupt failed")
             return {"agent_id": agent_id, "ok": False, "mode": "error",
                     "reason": str(e)}
 
-    async def _interrupt_round_impl(
-        self, agent_id: str, reason: str, restart: bool, force: bool = False
-    ) -> dict:
+    async def _interrupt_round_impl(self, agent_id, reason, restart, force, rec):
         try:
-            proc = self._processes.get(agent_id)
-            if proc is None or proc.returncode is not None:
+            if not rec or not self._current(rec):
                 return {"agent_id": agent_id, "ok": True, "mode": "not_running"}
-
-            ack: asyncio.Event = asyncio.Event()
-            self._round_acks[agent_id] = ack
-            self._round_cleared.pop(agent_id, None)
-            cleared = None
-            try:
-                if not force:
-                    try:
-                        proc.stdin.write((json.dumps({"action": "cancel"}) + "\n").encode())
-                        await proc.stdin.drain()
-                    except Exception:
-                        ack.set()  # 管道已断：直接走强制路径
-
-                    # 温和取消的等待窗口。子进程回执 data.cleared 表明任务是否真的结束。
-                    grace = max(1, _runtime_limit("AGENT_CANCEL_GRACE", 10))
-                    try:
-                        await asyncio.wait_for(ack.wait(), timeout=grace)
-                        cleared = self._round_cleared.get(agent_id)
-                    except asyncio.TimeoutError:
-                        pass
-            finally:
-                self._round_acks.pop(agent_id, None)
-
-            if cleared:
-                # 子进程确认槽位已释放且仍能读 stdin，无需重启。
-                return {"agent_id": agent_id, "ok": True,
-                        "mode": "cancel", "reason": reason}
-
-            print(f"[SOTABand] Agent {agent_id} 未能取消轮次（{reason or '未说明原因'}），"
-                  f"强制重启子进程", flush=True)
+            if not force:
+                try:
+                    ack = await self.cancel_scope(
+                        agent_id, req_id=rec.execute_req, timeout=max(1, _runtime_limit("AGENT_CANCEL_GRACE", 10)))
+                    if ack.get("stage") == "stopped":
+                        return {"agent_id": agent_id, "ok": True, "mode": "cancel", "reason": reason}
+                except TimeoutError:
+                    pass
             if not restart:
-                return {"agent_id": agent_id, "ok": False, "mode": "stuck",
-                        "reason": reason}
-            await self.restart(agent_id, graceful_timeout=3 if force else 20)
-            return {"agent_id": agent_id, "ok": True, "mode": "restart",
-                    "reason": reason}
+                return {"agent_id": agent_id, "ok": False, "mode": "stuck", "reason": reason}
+            result = await self.restart(agent_id, graceful_timeout=3 if force else 20, expected=rec)
+            return {"agent_id": agent_id, "ok": result["status"] == "started",
+                    "mode": "restart", "reason": reason}
         finally:
-            cur = self._interrupt_tasks.get(agent_id)
-            if isinstance(cur, asyncio.Task) and asyncio.current_task() is cur:
+            if self._interrupt_tasks.get(agent_id) is asyncio.current_task():
                 self._interrupt_tasks.pop(agent_id, None)
 
     async def execute(
@@ -1175,32 +1358,34 @@ class AgentFactory:
 
         # 同一 Agent 的子进程一次只跑一个 execute 轮次：并发请求排队执行，
         # 避免两路调用的事件流互相穿插（与旧 readline 独占读的行为等价）。
-        lock = self._exec_locks.setdefault(agent_id, asyncio.Lock())
-        if lock.locked():
-            yield {"event": "notice",
-                   "data": {"message": "该 Agent 正在执行其他任务，已排队等待"}}
-        async with lock:
-            proc = self._processes.get(agent_id)
-            q = self._outputs.get(agent_id)
-            if proc is None or proc.returncode is not None or q is None:
-                yield {"event": "error", "data": {"message": f"Agent '{agent_id}' 未运行"}}
-                return
-            # 上一轮被中断时，子进程会先补发 done、再回 cancel 回执。必须等
-            # 中断流程彻底结束再取事件，否则那条迟到的 done 会混进本轮，
-            # 让本轮「秒结束」却什么都没有。
+        rec = self._instances[agent_id]
+        lock = rec.exec_lock
+        ticket = self._next_req()
+        waiting = rec.queued[ticket] = {"mission": dict((context or {}).get("mission") or {})}
+        try:
+            if lock.locked():
+                yield {"event": "notice", "data": {"message": "该 Agent 正在执行其他任务，已排队等待"}}
+            await lock.acquire()
+        except BaseException:
+            rec.queued.pop(ticket, None)
+            raise
+        try:
             await self._await_interrupt_idle(agent_id)
-            # 等待期间中断可能已把子进程强制重启——必须重取句柄，
-            # 否则会把 execute 写进已关闭的管道（表现为「进程已断开」）。
-            proc = self._processes.get(agent_id)
-            q = self._outputs.get(agent_id)
-            if proc is None or proc.returncode is not None or q is None:
-                yield {"event": "error", "data": {
-                    "message": f"Agent '{agent_id}' 刚被重启，请重新发送"}}
+            rec.queued.pop(ticket, None)
+            if waiting.get("cancelled"):
+                yield {"event": "done", "data": {"cancelled": True}}
+                return
+            if not self._current(rec) or rec.state != "ready":
+                yield {"event": "error", "data": {"message": f"Agent '{agent_id}' 已停止或未就绪"}}
                 return
 
             ctx = {"session_id": "default", "user_id": "default", "agent_id": agent_id}
             if context:
                 ctx.update(context)
+            if is_onboard_mode():
+                ctx["user_id"] = current_uid()
+            ctx["mission"] = dict(ctx.get("mission") or {})
+            rec.execute_req = ctx["mission"].setdefault("req_id", self._next_req())
             # 投递前登记本轮执行身份：后续 platform_call / workspace_audit /
             # agent_call 帧的身份一律以此为准（帧内自报字段不可信）。
             self._exec_uid[agent_id] = str(ctx.get("user_id") or "default")
@@ -1218,7 +1403,7 @@ class AgentFactory:
                             q.get_nowait()
                         except asyncio.QueueEmpty:
                             break
-                    if not await self._send_execute(proc, ctx, params):
+                    if not self._current(rec) or not await self._send_execute(proc, ctx, params):
                         outcome["why"] = "exit"
                         yield {"event": "error", "data": {"message": "Agent 进程已断开"}}
                         return
@@ -1236,6 +1421,8 @@ class AgentFactory:
                         break
                     yield {"event": "notice", "data": {
                         "message": "检测到上一轮任务残留，正在自动清理后重试"}}
+                    if not self._current(rec):
+                        return
                     task = self._ensure_interrupt_task(
                         agent_id, "残留轮次自动清理", True)
                     if task is not None:
@@ -1251,10 +1438,15 @@ class AgentFactory:
                 # done / 进程已退出之外的所有结束方式（超时、空闲、客户端断开、
                 # 异常）都必须回收子进程里的 execute 槽位——否则它会永久报
                 # 「Agent 正忙」。用独立任务执行：此处可能正处在被取消的生成器里。
-                if outcome["why"] not in ("done", "exit"):
+                if self._current(rec) and outcome["why"] not in ("done", "exit"):
                     self._schedule_interrupt(
                         agent_id, f"轮次结束于 {outcome['why']}",
                         force=outcome["why"] == "dead")
+                elif outcome["why"] == "done":
+                    rec.execute_req = None
+        finally:
+            rec.queued.pop(ticket, None)
+            lock.release()
 
     async def _send_execute(self, proc, ctx: dict, params: dict | None) -> bool:
         """向子进程投递一轮 execute。管道已断返回 False。"""
@@ -1263,7 +1455,7 @@ class AgentFactory:
             proc.stdin.write((json.dumps(task) + "\n").encode())
             await proc.stdin.drain()
             return True
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError):
             return False
 
     async def _read_round(
@@ -1311,7 +1503,7 @@ class AgentFactory:
                     wait, due = left, "timeout"
             try:
                 event = await asyncio.wait_for(q.get(), timeout=wait or None)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 if due == "timeout":
                     outcome["why"] = "timeout"
                     yield {"event": "error", "data": {
@@ -1329,7 +1521,7 @@ class AgentFactory:
                     "message": f"Agent 进程已无响应（{int(idle_cap)} 秒无输出且心跳超时），"
                                "正在强制重启"}}
                 return
-            except Exception:
+            except RuntimeError:
                 outcome["why"] = "exit"
                 return
             if event is None:  # 进程已退出（reader 哨兵）
@@ -1354,12 +1546,11 @@ class AgentFactory:
         调用点在生成器被取消时的 finally 里——那里 await 会立刻被
         CancelledError 打断，中断动作根本没机会执行。
         """
-        try:
-            self._ensure_interrupt_task(agent_id, reason, True, force)
-        except Exception:
-            pass
+        self._ensure_interrupt_task(agent_id, reason, True, force)
 
     def is_running(self, agent_id: str) -> bool:
+        if (rec := self._instances.get(agent_id)) and rec.state != "ready":
+            return False
         proc = self._processes.get(agent_id)
         return proc is not None and proc.returncode is None
 
@@ -1368,11 +1559,15 @@ class AgentFactory:
         proc = self._processes.get(agent_id)
         if proc is None:
             return {"agent_id": agent_id, "running": False, "status": "stopped", "pid": None}
-        running = proc.returncode is None
+        rec = self._instances.get(agent_id)
+        running = self.is_running(agent_id)
         return {
+            "instance_id": agent_id,
+            "generation": rec.generation if rec else None,
+            "ready": running,
             "agent_id": agent_id,
             "running": running,
-            "status": "running" if running else "stopped",
+            "status": "running" if running else rec.state if rec else "stopped",
             "pid": proc.pid if running else None,
         }
 

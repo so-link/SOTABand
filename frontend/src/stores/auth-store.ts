@@ -46,6 +46,8 @@ async function clearUserScopedData(): Promise<void> {
   useUIStore.getState().closeAllViews()
   try {
     const [
+      { useSchemeStore },
+      { useMissionMonitor },
       { useChatStore },
       { useFileTreeStore },
       { useResourceStore },
@@ -56,6 +58,8 @@ async function clearUserScopedData(): Promise<void> {
       { useDatasetEditorStore },
       { useAgentEditorStore },
     ] = await Promise.all([
+      import('@/stores/scheme-store'),
+      import('@/stores/mission-monitor-store'),
       import('@/stores/chat-store'),
       import('@/stores/file-tree-store'),
       import('@/stores/resource-store'),
@@ -66,6 +70,8 @@ async function clearUserScopedData(): Promise<void> {
       import('@/stores/dataset-editor-store'),
       import('@/stores/agent-editor-store'),
     ])
+    useSchemeStore.getState().reset()
+    useMissionMonitor.getState().reset()
     useChatStore.getState().resetForUserSwitch()
     useFileTreeStore.getState().resetForUserSwitch()
     useResourceStore.getState().resetForUserSwitch()

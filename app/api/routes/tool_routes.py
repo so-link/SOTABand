@@ -3,32 +3,46 @@
 import asyncio as _asyncio
 import hashlib
 import json as _json
+import logging
 import os as _os
 import re
-import shutil
 import threading as _threading
 import time as _time
 from contextlib import aclosing
 from datetime import datetime
 from pathlib import Path as _Path
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Request
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.schemas.tool_schemas import (
-    GenerateToolSpecRequest, GenerateToolCodeRequest, RegisterToolRequest,
-    ExecuteToolRequest, ModifyCodeRequest, ModifyAndDebugRequest,
-    ClarifyToolSpecRequest, RefineSpecChatRequest,
+    ClarifyToolSpecRequest,
+    ExecuteToolRequest,
+    GenerateToolCodeRequest,
+    GenerateToolSpecRequest,
+    ModifyAndDebugRequest,
+    ModifyCodeRequest,
+    RefineSpecChatRequest,
+    RegisterToolRequest,
 )
 from core.llm.client import create_gen_llm_client
-from core.resource.builder.tool_builder import ToolCodeBuilder, TOOL_TEMPLATE, stop_debug
-from core.resource.spec_outline import (
-    parse_markdown_outline, replace_node_content, outline_context_for_prompt,
-    parse_table, update_table_cell, replace_table_in_node,
-)
-from core.resource.registry.tool_registry import ToolRegistry
+from core.resource.builder.tool_builder import ToolCodeBuilder, stop_debug
 from core.resource.discoverer.tool_discoverer import ToolDiscoverer
+from core.resource.governance import ToolGovernanceMeta, registration
+from core.resource.registry.tool_registry import ToolRegistry
+from core.resource.spec_outline import (
+    outline_context_for_prompt,
+    parse_markdown_outline,
+    parse_table,
+    replace_node_content,
+    replace_table_in_node,
+    update_table_cell,
+)
+
+logger = logging.getLogger(__name__)
+
 
 router = APIRouter()
 builder = ToolCodeBuilder()
@@ -96,6 +110,7 @@ async def _parse_params_from_spec_async(spec_md: str, old_entries: list[dict]) -
     try:
         param_meta = await builder.extract_param_metadata(spec_md)
     except Exception:
+        logger.debug("_parse_params_from_spec_async 捕获异常", exc_info=True)
         param_meta = []
     return param_meta, modes
 
@@ -259,6 +274,7 @@ def _clarify_fast_extra_body() -> dict | None:
         try:
             value = _json.loads(raw)
         except Exception:
+            logger.debug("_clarify_fast_extra_body 捕获异常", exc_info=True)
             print("[clarify-spec] TOOL_CLARIFY_FAST_EXTRA_BODY 不是合法 JSON，已忽略")
             return None
         return value if isinstance(value, dict) else None
@@ -266,6 +282,7 @@ def _clarify_fast_extra_body() -> dict | None:
     try:
         cfg = llm.config
     except Exception:
+        logger.debug("_clarify_fast_extra_body 捕获异常", exc_info=True)
         return None
     provider = (getattr(cfg, "provider", "") or "").lower()
     model = (getattr(cfg, "model", "") or "").lower()
@@ -411,6 +428,7 @@ def _extract_json_object(text: str) -> dict | None:
             try:
                 value, _ = decoder.raw_decode(attempt)
             except Exception:
+                logger.debug("_extract_json_object 捕获异常", exc_info=True)
                 continue
             if isinstance(value, list):
                 # 模型只返回了问题数组
@@ -698,6 +716,7 @@ async def generate_spec(req: GenerateToolSpecRequest):
                     matches = re.findall(r'[\u4e00-\u9fff]{2,4}', tag_response)
                     tags = list(dict.fromkeys(matches))[:5]
             except Exception as e:
+                logger.debug("event_stream 捕获异常", exc_info=True)
                 import traceback
                 traceback.print_exc()
                 print(f"[generate-spec] 标签生成失败: {e}")
@@ -705,6 +724,7 @@ async def generate_spec(req: GenerateToolSpecRequest):
             yield {"event": "done", "data": _json.dumps({"spec_md": spec_md, "tags": tags}, ensure_ascii=False)}
 
         except Exception as exc:
+            logger.debug("event_stream 捕获异常", exc_info=True)
             detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
             yield {"event": "error", "data": _json.dumps({"detail": detail}, ensure_ascii=False)}
 
@@ -914,11 +934,12 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
         if not stream:
             yield _clarify_done(_timeout_payload())
         return
-    except (_LLMTimeout, _asyncio.TimeoutError):
+    except (TimeoutError, _LLMTimeout):
         print("[clarify-spec] 澄清超时")
         yield _clarify_done(_timeout_payload())
         return
     except Exception as exc:
+        logger.debug("_clarify_spec_events 捕获异常", exc_info=True)
         print(f"[clarify-spec] LLM 调用失败: {type(exc).__name__}: {exc}")
         payload = None
 
@@ -956,11 +977,12 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
             if not stream:
                 yield _clarify_done(_timeout_payload())
             return
-        except (_LLMTimeout, _asyncio.TimeoutError):
+        except (TimeoutError, _LLMTimeout):
             print("[clarify-spec] 澄清超时")
             yield _clarify_done(_timeout_payload())
             return
         except Exception as exc:
+            logger.debug("_clarify_spec_events 捕获异常", exc_info=True)
             print(f"[clarify-spec] JSON 重试异常: {type(exc).__name__}: {exc}")
             payload = None
 
@@ -1022,11 +1044,12 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
             if not stream:
                 yield _clarify_done(_timeout_payload())
             return
-        except (_LLMTimeout, _asyncio.TimeoutError):
+        except (TimeoutError, _LLMTimeout):
             print("[clarify-spec] 澄清超时")
             yield _clarify_done(_timeout_payload())
             return
         except Exception as exc:
+            logger.debug("_clarify_spec_events 捕获异常", exc_info=True)
             print(f"[clarify-spec] 严格重试失败: {type(exc).__name__}: {exc}")
             payload2 = None
             degraded = True
@@ -1127,6 +1150,7 @@ async def generate_code(req: GenerateToolCodeRequest):
             yield {"event": "done", "data": _json.dumps({"code": code, "params": params, "modes": modes}, ensure_ascii=False)}
 
         except Exception as exc:
+            logger.debug("event_stream 捕获异常", exc_info=True)
             detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
             yield {"event": "error", "data": _json.dumps({"detail": detail}, ensure_ascii=False)}
 
@@ -1142,14 +1166,14 @@ async def test_tool(
     tool_name: str = Form(""),
     code: str = Form(""),
     test_input_json: str = Form("{}"),
-    files: list[UploadFile] = File([]),
+    files: Annotated[list[UploadFile] | None, File()] = None,
 ):
     """沙箱测试：SSE 流式返回执行过程，支持客户端断开时强行终止子进程"""
     import asyncio as _asyncio
 
     # 处理上传文件
     test_input = _parse_test_input(test_input_json)
-    for f in files:
+    for f in files or ():
         if f.filename:
             # 只取文件名部分，防止 ../ 穿越出上传目录
             save_path = UPLOAD_DIR / _Path(f.filename).name
@@ -1167,8 +1191,9 @@ async def test_tool(
     # ── 静态安全审查门禁 ──
     # core API 约束线（core/security/review.py），与 code_scan 底线闸门并存；
     # review_mode=audit 时只记录不拦截，enforce 才阻止代码进沙箱。
-    from core.security.review import review_code as _review, block_violations as _blocks
     from config.settings import settings as _settings
+    from core.security.review import block_violations as _blocks
+    from core.security.review import review_code as _review
 
     _mode = _settings.security.review_mode_for(tool_id or None)
     _violations = _review(code) if _mode != "off" else []
@@ -1228,7 +1253,7 @@ async def test_tool(
             runner_task.cancel()
             try:
                 await _asyncio.wait_for(runner_task, timeout=3.0)
-            except (_asyncio.TimeoutError, _asyncio.CancelledError):
+            except (TimeoutError, _asyncio.CancelledError):
                 pass
 
     return EventSourceResponse(event_stream())
@@ -1237,7 +1262,7 @@ async def test_tool(
 # ── 文件上传 ──
 
 @router.post("/upload-test-file")
-async def upload_test_file(file: UploadFile = File(...)):
+async def upload_test_file(file: Annotated[UploadFile, File()]):
     """上传测试文件，返回临时路径"""
     # 只取文件名部分，防止 ../ 穿越出上传目录
     save_name = _Path(file.filename or "upload.bin").name
@@ -1270,9 +1295,10 @@ async def check_deps(tool_id: str):
 
     deps = builder._extract_imports(code)
 
+    import subprocess as _sp
+
     from core.executor.tool_executor import ToolExecutor
     from core.resource import deps as _deps
-    import subprocess as _sp
 
     python_exe = ToolExecutor._get_python_exe(tool_id)
     env_label = "tool_venv" if ".venv" in python_exe else (
@@ -1289,14 +1315,19 @@ async def check_deps(tool_id: str):
     missing: list[str] = []
     for mod in deps:
         try:
-            proc = _sp.run(
-                [python_exe, "-c", _probe, mod],
-                capture_output=True, text=True, timeout=30,
+            proc = await _asyncio.to_thread(
+                _sp.run,
+                check=False,
+                args=[python_exe, "-c", _probe, mod],
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
             if proc.returncode != 0:
                 missing.append(mod)
         except Exception:
             # 检测本身失败（超时/解释器不可用）不计入缺失，避免误报
+            logger.debug("check_deps 捕获异常", exc_info=True)
             continue
 
     return {
@@ -1333,18 +1364,17 @@ async def auto_debug(
     tool_name: str = Form(""),
     code: str = Form(""),
     test_input_json: str = Form("{}"),
-    files: list[UploadFile] = File([]),
+    files: Annotated[list[UploadFile] | None, File()] = None,
 ):
     """v2 自动调试：SSE 流式返回每轮执行结果和 LLM 分析。
     用户关闭 SSE 连接（前端 AbortController.abort()）时自动停止。
     """
-    import asyncio
 
     test_input = _parse_test_input(test_input_json)
     from core.resource import paths as _paths
     if tool_id and not _paths.is_valid_resource_id(tool_id):
         raise HTTPException(400, "tool_id 非法：只允许小写字母/数字开头，及小写字母、数字、-、_")
-    for f in files:
+    for f in files or ():
         if f.filename:
             # 只取文件名部分，防止 ../ 穿越出上传目录
             save_path = UPLOAD_DIR / _Path(f.filename).name
@@ -1388,7 +1418,7 @@ async def auto_debug(
             # 等待 producer 结束
             try:
                 await _asyncio.wait_for(producer_task, timeout=3.0)
-            except (_asyncio.TimeoutError, _asyncio.CancelledError):
+            except (TimeoutError, _asyncio.CancelledError):
                 pass
 
     return EventSourceResponse(event_stream())
@@ -1432,16 +1462,19 @@ async def register_tool(req: RegisterToolRequest):
     spec = {"raw_md": req.spec_md, "id": req.tool_id, "name": req.tool_name}
     code = req.code or (await builder.build(spec))
 
-    from core.security.code_scan import scan_code
-    scan = scan_code(code)
+    from core.security.trusted_boundary import scan_registered
+
+    data = registration(req.spec_md, req.governance, ToolGovernanceMeta, _prev)
+    scan = scan_registered(code, req.tool_id, data.get("governance"))
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
 
     # ── 静态安全审查门禁（core API 约束线，见 core/security/review.py）──
     # code_scan 是破坏性底线，这里是对 core API 的约束线；enforce 才拦截，
     # audit 模式下 warn 级违规随注册结果返回。
-    from core.security.review import review_code as _review, block_violations as _blocks
     from config.settings import settings as _settings
+    from core.security.review import block_violations as _blocks
+    from core.security.review import review_code as _review
 
     _mode = _settings.security.review_mode_for(req.tool_id)
     _violations = _review(code) if _mode != "off" else []
@@ -1457,7 +1490,7 @@ async def register_tool(req: RegisterToolRequest):
     try:
         param_meta = await builder.extract_param_metadata(req.spec_md)
     except Exception:
-        pass
+        logger.debug("register_tool 捕获异常", exc_info=True)
     if not param_meta:
         param_meta = builder._parse_spec_inputs(req.spec_md)
 
@@ -1465,8 +1498,9 @@ async def register_tool(req: RegisterToolRequest):
     modes = builder.parse_modes(req.spec_md)
 
     resource = {
+        "governance": data.get("governance"),
         "id": req.tool_id, "name": req.tool_name, "version": req.version,
-        "raw_md": req.spec_md, "code": code, "tags": req.tags,
+        "raw_md": data["raw_md"], "code": code, "tags": req.tags,
         "param_meta": param_meta,
         "modes": modes,
     }
@@ -1527,7 +1561,7 @@ async def _auto_generate_tags(tool_id: str, name: str, spec_md: str):
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3, max_tokens=200, timeout=30,
         )
-        print(f"[_auto_generate_tags] LLM返回 tool_id={tool_id}: {repr(response[:200])}")
+        print(f"[_auto_generate_tags] LLM返回 tool_id={tool_id}: {response[:200]!r}")
 
         # 多策略 JSON 解析
         tags = _extract_tags_json(response)
@@ -1547,6 +1581,7 @@ async def _auto_generate_tags(tool_id: str, name: str, spec_md: str):
         else:
             print(f"[_auto_generate_tags] 无法提取标签 tool_id={tool_id}")
     except Exception as e:
+        logger.debug("_auto_generate_tags 捕获异常", exc_info=True)
         import traceback
         traceback.print_exc()
         print(f"[_auto_generate_tags] 异常 tool_id={tool_id}: {e}")
@@ -1570,7 +1605,7 @@ def _extract_tags_json(text: str) -> list[str] | None:
             if isinstance(result, list) and all(isinstance(t, str) for t in result):
                 return result
         except Exception:
-            pass
+            logger.debug("_extract_tags_json 捕获异常", exc_info=True)
     # 策略2：正则找 [...]
     match = re.search(r'\[.*\]', text, re.DOTALL)
     if match:
@@ -1579,7 +1614,7 @@ def _extract_tags_json(text: str) -> list[str] | None:
             if isinstance(result, list) and all(isinstance(t, str) for t in result):
                 return result
         except Exception:
-            pass
+            logger.debug("_extract_tags_json 捕获异常", exc_info=True)
     # 策略3：找 [[...]] 嵌套格式
     match = re.search(r'\[\[.*?\]\]', text, re.DOTALL)
     if match:
@@ -1588,7 +1623,7 @@ def _extract_tags_json(text: str) -> list[str] | None:
             if isinstance(result, list):
                 return result
         except Exception:
-            pass
+            logger.debug("_extract_tags_json 捕获异常", exc_info=True)
     return None
 
 
@@ -1623,7 +1658,7 @@ def _read_workspace_locked() -> list[dict]:
             if isinstance(data, list):
                 return [t for t in data if isinstance(t, dict) and t.get("id")]
     except Exception:
-        pass
+        logger.debug("_read_workspace_locked 捕获异常", exc_info=True)
     return []
 
 
@@ -1898,7 +1933,7 @@ async def _fill_missing_summaries(outline, missing: list) -> None:
                     n.summary = data[i].strip()
     except Exception:
         # 补全失败不影响已有摘要
-        pass
+        logger.debug("_fill_missing_summaries 捕获异常", exc_info=True)
 
 
 def _collect_summaries(outline) -> list[str]:
@@ -1992,6 +2027,7 @@ async def _fill_node_summaries(outline) -> None:
                     n.summary = v.strip()
     except Exception as e:
         # 不静默：把原因暴露出来，否则前端只会看到一片空白
+        logger.debug("_fill_node_summaries 捕获异常", exc_info=True)
         outline.warning = f"摘要生成失败：{type(e).__name__}: {str(e)[:120]}"
 
 
@@ -2028,7 +2064,7 @@ async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> None:
     try:
         _write_def_text(tool_id, ".md", md)
     except Exception:
-        pass
+        logger.debug("_save_spec_deterministic 捕获异常", exc_info=True)
 
 
 @router.post("/{tool_id}/update-table-cell")
@@ -2108,7 +2144,7 @@ async def get_spec_table(tool_id: str, req: SpecOutlineRequest):
     if not spec_md.strip():
         raise HTTPException(400, "缺少 spec_md")
 
-    node_id = (req.spec_md or "").strip() and ""  # 占位，保持结构清晰
+    (req.spec_md or "").strip() and ""  # 占位，保持结构清晰
     outline = parse_markdown_outline(spec_md, tool_id=tool_id)
     # 找第一个含表格的节点（通常是输入规范）
     for n in outline.nodes:
@@ -2409,6 +2445,7 @@ Modified code:"""
                 {"modified_code": modified_code, "original_code": current_code},
                 ensure_ascii=False)}
         except Exception as exc:
+            logger.debug("event_stream 捕获异常", exc_info=True)
             detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
             yield {"event": "error", "data": _json.dumps({"detail": detail}, ensure_ascii=False)}
 
@@ -2418,11 +2455,13 @@ Modified code:"""
 @router.post("/{tool_id}/modify-and-debug")
 async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
     """AI 辅助修改 + 自动调试（SSE 流式）"""
-    from app.api.schemas.tool_schemas import ModifyAndDebugRequest
     from sse_starlette.sse import EventSourceResponse
+
     from core.resource.builder.tool_builder import (
-        is_debug_running, set_debug_running, set_debug_stopped,
         _debug_exec_timeout,
+        is_debug_running,
+        set_debug_running,
+        set_debug_stopped,
     )
 
     entry = await registry.get(tool_id)
@@ -2453,13 +2492,19 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
             pass
     _log_file = _log_dir / f"{tool_id}_{int(datetime.now().timestamp())}.log"
 
+    def append_log(text):
+        with _log_file.open("a",encoding="utf8") as log:
+            log.write(text)
+
     async def event_generator():
         yield {"event": "debug_start", "data": _json.dumps({"max_rounds": max_rounds, "log_file": str(_log_file)})}
 
         # 写入初始日志
-        with open(_log_file, "a", encoding="utf-8") as lf:
-            lf.write(f"=== AI 辅助修改调试日志 ===\n")
-            lf.write(f"工具ID: {tool_id}\n修改建议: {req.request}\n最大轮次: {max_rounds}\n\n")
+        await _asyncio.to_thread(
+            append_log,
+            "=== AI 辅助修改调试日志 ===\n"
+            + f"工具ID: {tool_id}\n修改建议: {req.request}\n最大轮次: {max_rounds}\n\n",
+        )
 
         base_prompt = f"""你是一个 Python 代码修改专家。根据用户的修改建议调整工具代码。
 
@@ -2485,6 +2530,7 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
 根据修改建议调整代码，保持接口签名和参数不变。**必须进行实质性修改**，不能原样返回当前代码。直接返回完整修改后的 Python 代码，不要任何解释和markdown标记。"""
 
         code = current_code
+        stdout=stderr=""
         for round_num in range(1, max_rounds + 1):
             # 检查停止标志（与 auto-debug 共用同一套状态，
             # POST /auto-debug/stop 即可停止本流）
@@ -2494,8 +2540,7 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
 
             yield {"event": "round_start", "data": _json.dumps({"round": round_num})}
 
-            with open(_log_file, "a", encoding="utf-8") as lf:
-                lf.write(f"\n{'─'*50}\n[第{round_num}轮]\n{'─'*50}\n")
+            await _asyncio.to_thread(append_log, f"\n{'─'*50}\n[第{round_num}轮]\n{'─'*50}\n")
 
             # ── 步骤 1：LLM 输出原因分析和修改计划（流式显示在调试日志）──
             analysis_text = ""
@@ -2513,10 +2558,10 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
                     analysis_text += token
                     yield {"event": "thinking_stream", "data": _json.dumps({"token": token})}
             except Exception:
+                logger.debug("event_generator 捕获异常", exc_info=True)
                 yield {"event": "thinking_stream", "data": _json.dumps({"token": "（正在分析...）"})}
 
-            with open(_log_file, "a", encoding="utf-8") as lf:
-                lf.write(f"分析: {analysis_text}\n\n")
+            await _asyncio.to_thread(append_log, f"分析: {analysis_text}\n\n")
 
             # ── 步骤 2：LLM 生成完整代码（只更新代码面板，不显示在日志）──
             try:
@@ -2527,13 +2572,12 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
                     temperature=0.3, max_tokens=100000,
                 )
             except Exception as e:
-                with open(_log_file, "a", encoding="utf-8") as lf:
-                    lf.write(f"❌ LLM调用失败: {e}\n")
+                logger.debug("event_generator 捕获异常", exc_info=True)
+                await _asyncio.to_thread(append_log, f"❌ LLM调用失败: {e}\n")
                 yield {"event": "error", "data": _json.dumps({"message": f"LLM调用失败: {e}"})}
                 return
 
-            with open(_log_file, "a", encoding="utf-8") as lf:
-                lf.write(f"LLM返回代码 ({len(response)}字符)\n")
+            await _asyncio.to_thread(append_log, f"LLM返回代码 ({len(response)}字符)\n")
 
             # 提取代码
             new_code = response
@@ -2561,8 +2605,7 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
             code = new_code
             yield {"event": "code_updated", "data": _json.dumps({"code": code})}
 
-            with open(_log_file, "a", encoding="utf-8") as lf:
-                lf.write(f"代码 ({len(code)}字符)\n")
+            await _asyncio.to_thread(append_log, f"代码 ({len(code)}字符)\n")
 
             # 沙箱执行（超时与工具自动调试同源，读 DEBUG_EXEC_TIMEOUT；
             # 原先硬编码 30 会让「系统设置」里调大的超时对本流程失效）
@@ -2575,17 +2618,18 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
                 exit_code = result.get("exit_code", -1)
                 success = exit_code == 0 and not stderr.strip()
 
-                with open(_log_file, "a", encoding="utf-8") as lf:
-                    lf.write(f"执行: exit_code={exit_code}, success={success}\n")
-                    lf.write(f"stdout: {stdout[:500]}\nstderr: {stderr[:500]}\n")
+                await _asyncio.to_thread(
+                    append_log,
+                    f"执行: exit_code={exit_code}, success={success}\n"
+                    + f"stdout: {stdout[:500]}\nstderr: {stderr[:500]}\n",
+                )
 
                 yield {"event": "exec_result", "data": _json.dumps({
                     "stdout": stdout[:1000], "stderr": stderr[:1000], "success": success
                 })}
 
                 if success:
-                    with open(_log_file, "a", encoding="utf-8") as lf:
-                        lf.write(f"✅ 调试成功！总轮次: {round_num}\n")
+                    await _asyncio.to_thread(append_log, f"✅ 调试成功！总轮次: {round_num}\n")
                     yield {"event": "done", "data": _json.dumps({"code": code, "rounds": round_num, "success": True})}
                     return
 
@@ -2607,13 +2651,12 @@ stderr: {stderr[:500]}
 先简要分析失败原因和修复计划（50字内），然后输出完整修复后的 Python 代码。"""
 
             except Exception as e:
-                with open(_log_file, "a", encoding="utf-8") as lf:
-                    lf.write(f"❌ 沙箱执行异常: {e}\n")
+                logger.debug("event_generator 捕获异常", exc_info=True)
+                await _asyncio.to_thread(append_log, f"❌ 沙箱执行异常: {e}\n")
                 yield {"event": "error", "data": _json.dumps({"message": f"沙箱执行异常: {e}"})}
                 return
 
-        with open(_log_file, "a", encoding="utf-8") as lf:
-            lf.write(f"⚠ 达到最大轮次 {max_rounds}，调试未通过\n")
+        await _asyncio.to_thread(append_log, f"⚠ 达到最大轮次 {max_rounds}，调试未通过\n")
         yield {"event": "done", "data": _json.dumps({"code": code, "rounds": max_rounds, "success": False})}
 
     async def _managed_generator():
@@ -2727,12 +2770,12 @@ def _postprocess_refined(
             f"请缩小描述范围后重试。"
         )
 
-    m = re.search(r"<!--\s*影响提示[:：]\s*(.*?)\s*-->", new_node_md, re.S)
+    m = re.search(r"<!--\s*影响提示[:：]\s*(.*?)\s*-->", new_node_md, re.DOTALL)
     if m:
         hint = m.group(1).strip()
         impact_hint = f"{impact_hint}；{hint}" if impact_hint else hint
         new_node_md = re.sub(
-            r"<!--\s*影响提示[:：].*?-->", "", new_node_md, flags=re.S
+            r"<!--\s*影响提示[:：].*?-->", "", new_node_md, flags=re.DOTALL
         ).rstrip()
 
     updated_md = replace_node_content(spec_md, node, new_node_md)
@@ -2854,6 +2897,7 @@ async def refine_spec_node_stream(tool_id: str, req: RefineSpecNodeRequest):
                 "saved": saved,
             }, ensure_ascii=False)}
         except Exception as e:
+            logger.debug("event_generator 捕获异常", exc_info=True)
             yield {"event": "error", "data": _json.dumps(
                 {"message": f"精化失败: {str(e)[:300]}"}, ensure_ascii=False)}
 
@@ -2932,6 +2976,7 @@ async def _postprocess_spec_chat(
     try:
         changed, removed = _changed_outline_nodes(old_md, updated, tool_id)
     except Exception as exc:
+        logger.debug("_postprocess_spec_chat 捕获异常", exc_info=True)
         return "", [], [], note, f"文档结构解析失败：{exc}"
     return updated, changed, removed, note, ""
 
@@ -3032,6 +3077,7 @@ async def refine_spec_chat(tool_id: str, req: RefineSpecChatRequest, request: Re
                 "changed": bool(changed or removed),
             }, ensure_ascii=False)}
         except Exception as exc:
+            logger.debug("event_generator 捕获异常", exc_info=True)
             yield {"event": "error", "data": _json.dumps(
                 {"message": f"文档修改失败: {str(exc)[:300]}"}, ensure_ascii=False)}
 
@@ -3049,8 +3095,9 @@ async def save_code(tool_id: str, req: dict):
     code = req.get("code", "")
     if not code.strip():
         raise HTTPException(400, "代码不能为空")
-    from core.security.code_scan import scan_code
-    scan = scan_code(code)
+    from core.security.trusted_boundary import scan_registered
+
+    scan = scan_registered(code, tool_id, entry.get("governance"))
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
     # core API 约束线（review）：按 review_mode 灰度——audit 只记录，enforce 拒绝落盘。
@@ -3093,7 +3140,7 @@ def _version_diff(store, code: str, seq: int) -> str:
     try:
         current = store.code_path.read_text(encoding="utf-8")
     except Exception:
-        pass
+        logger.debug("_version_diff 捕获异常", exc_info=True)
     return "".join(difflib.unified_diff(
         current.splitlines(keepends=True),
         code.splitlines(keepends=True),
@@ -3159,8 +3206,9 @@ async def rollback_tool_version(tool_id: str, seq: int):
         raise HTTPException(404, str(e))
 
     # 历史代码可能早于当前安全规则：回滚同样过两道闸门（enforce 下拒绝）
-    from core.security.code_scan import scan_code
-    scan = scan_code(code)
+    from core.security.trusted_boundary import scan_registered
+
+    scan = scan_registered(code, tool_id, entry.get("governance"))
     if not scan.ok:
         raise HTTPException(400, "历史版本未通过静态安全审查：\n" + "\n".join(scan.errors))
     from core.security.review import gate as _review_gate
@@ -3192,6 +3240,7 @@ async def pin_tool_version(tool_id: str, seq: int, req: dict):
 
 class SaveSpecRequest(BaseModel):
     """保存工具 MD 规范文档请求"""
+    governance: ToolGovernanceMeta | None = None
     spec_md: str
     # 是否随文档重算 param_meta/modes。
     # 默认 true 保持原行为；只改了说明性段落（不动输入规范表格）时传
@@ -3211,6 +3260,10 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
     from app.api.deps import ensure_can_touch_builtin
     ensure_can_touch_builtin(entry.get("source"), action="修改")
     if not req.spec_md.strip():
+        # 旧资源可能只有注册表条目。仅更新治理元数据，保留磁盘上的文档。
+        if req.governance is not None:
+            await registry.update(tool_id, {"governance": req.governance.model_dump()})
+            return {"saved": tool_id}
         raise HTTPException(400, "文档内容不能为空")
 
     # 从新文档重新解析 param_meta / modes 一并写回 registry。
@@ -3221,7 +3274,7 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
     # 解析策略：确定性解析优先（界面手工编辑是高频操作，LLM 提取既慢
     # 又可能改写参数语义），仅当确定性解析拿不到参数时才走 LLM 兜底；
     # 同名参数继承旧条目的 hints，避免编辑一次默认值就把候选值弄丢。
-    updates: dict = {"raw_md": req.spec_md}
+    updates = registration(req.spec_md, req.governance, ToolGovernanceMeta, entry)
     param_meta: list = []
     if req.resync_params:
         param_meta, modes = await _parse_params_from_spec_async(
@@ -3232,9 +3285,11 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
 
     await registry.update(tool_id, updates)
     try:
-        _write_def_text(tool_id, ".md", req.spec_md)
+        _write_def_text(tool_id, ".md", updates["raw_md"])
+        if impl := registry.find_impl_dir(tool_id):
+            (impl / "spec.md").write_text(updates["raw_md"], encoding="utf8")
     except Exception:
-        pass
+        logger.debug("save_spec 捕获异常", exc_info=True)
     return {
         "saved": tool_id,
         "param_meta": updates.get("param_meta", entry.get("param_meta") or []),
@@ -3306,6 +3361,7 @@ async def get_fork_status(tool_id: str):
             base_available = bool(diff.get("base_available"))
             upstream_changed = any(f.get("upstream_changed") for f in diff["files"])
         except Exception:
+            logger.debug("get_fork_status 捕获异常", exc_info=True)
             up_root = _fork.upstream_root("tools", tool_id)
             if forked_from.get("builtin_hash") and up_root is not None:
                 upstream_changed = (
@@ -3586,7 +3642,9 @@ async def export_tool(tool_id: str):
     下载，不写入服务器磁盘。
     """
     import asyncio
+
     from fastapi.responses import Response
+
     from core.migration import tool_bundle
 
     try:
@@ -3606,7 +3664,7 @@ async def export_tool(tool_id: str):
 
 
 @router.post("/import")
-async def import_tool(file: UploadFile = File(...), overwrite: bool = Form(False)):
+async def import_tool(file: Annotated[UploadFile, File()], overwrite: bool = Form(False)):
     """导入 .sotatool.zip 迁移包到私有资源根。
 
     统一走迁移包导入逻辑（core.migration.tool_bundle）：落盘前做静态安全审查，
@@ -3614,6 +3672,7 @@ async def import_tool(file: UploadFile = File(...), overwrite: bool = Form(False
     overrode_builtin=true 由 UI 警示）。依赖不自动安装，由 check-deps 懒安装。
     """
     import asyncio
+
     from core.migration import tool_bundle
 
     raw_name = _Path(file.filename or "tool.zip").name

@@ -2,6 +2,8 @@
 
 from pydantic import BaseModel, Field
 
+from core.resource.governance import AgentGovernanceMeta
+
 
 class GenerateSpecRequest(BaseModel):
     """自然语言 → MD 规范文档"""
@@ -26,6 +28,7 @@ class GenerateCodeRequest(BaseModel):
 class RegisterAgentRequest(BaseModel):
     """注册 Agent"""
 
+    governance: AgentGovernanceMeta | None = None
     spec_md: str = Field(alias="specMd")
     code: str = ""
     agent_id: str = Field(alias="agentId")

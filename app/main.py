@@ -1,12 +1,19 @@
-"""SOTABand Engine — FastAPI 应用入口
+"""SOTABand Workbench — FastAPI 应用入口
 
 系统启动时自动加载交互 Agent，等待用户输入。
 """
 
-from contextlib import asynccontextmanager
+import logging
+import os
 import re
 import sys
+from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
+
+from config.settings import settings
+
+if settings.runtime.mode == "onboard" or os.getenv("SOTABAND_MODE", "").strip().lower() == "onboard":
+    raise RuntimeError("app.main 仅用于 workbench，请使用 python -m app.onboard")
 
 # Windows 中文控制台默认 GBK，编码不了 emoji（启动日志里的 ⚠ 等）：
 # print 抛 UnicodeEncodeError 会直接打断 lifespan，进程起不来。
@@ -22,22 +29,25 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from config.settings import settings
-from app.api.routes.chat_routes import router as chat_router
+from app.api.deps import require_superuser
 from app.api.routes.agent_routes import router as agent_router
-from app.api.routes.tool_routes import router as tool_router
+from app.api.routes.api_routes import router as api_list_router
+from app.api.routes.auth_routes import router as auth_router
+from app.api.routes.chat_routes import router as chat_router
+from app.api.routes.config_routes import ENV_FILE
+from app.api.routes.config_routes import router as config_router
+from app.api.routes.cron_routes import router as cron_router
 from app.api.routes.data_routes import router as data_router
 from app.api.routes.file_routes import router as file_router
-from app.api.routes.model_routes import router as model_router
-from app.api.routes.config_routes import router as config_router, ENV_FILE
-from app.api.routes.api_routes import router as api_list_router
 from app.api.routes.llm_routes import router as llm_router
-from app.api.routes.auth_routes import router as auth_router
-from app.api.routes.task_routes import router as task_router
-from app.api.routes.task_job_routes import router as task_job_router
-from app.api.routes.cron_routes import router as cron_router
-from app.api.routes.migrate_routes import router as migrate_router
 from app.api.routes.market_routes import router as market_router
+from app.api.routes.migrate_routes import router as migrate_router
+from app.api.routes.mission_routes import router as mission_router
+from app.api.routes.model_routes import router as model_router
+from app.api.routes.scheme_routes import router as scheme_router
+from app.api.routes.task_job_routes import router as task_job_router
+from app.api.routes.task_routes import router as task_router
+from app.api.routes.tool_routes import router as tool_router
 from core.auth import (
     SUPERUSER_UID,
     superuser,
@@ -45,7 +55,7 @@ from core.auth import (
     verify_token,
 )
 from core.auth.session import AuthUser, reset_current_user, set_current_user
-from app.api.deps import require_superuser
+
 
 # 单用户兼容模式下的匿名身份 = 超级用户（uid=0）。
 # 显式注入而不是"不设置身份"，是为了让 require_superuser、资源 owner、
@@ -60,11 +70,11 @@ def _anonymous_superuser() -> AuthUser:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期 — 启动时拉起系统默认交互 Agent（独立进程）"""
-    from core.agent.factory import agent_factory
     from app.api.routes.chat_routes import (
-        ensure_default_interactive_agent,
         DEFAULT_INTERACTIVE_AGENT_ID,
+        ensure_default_interactive_agent,
     )
+    from core.agent.factory import agent_factory
 
     # 启动系统默认交互 Agent：它是系统默认入口，随引擎自动拉起。
     # 注意：它同样支持被用户手动关闭 / 重启（见 agent_routes 的 start/stop）。
@@ -110,16 +120,16 @@ async def lifespan(app: FastAPI):
         cron_store.init()
         await cron_scheduler.start()
         print("[SOTABand] 定时任务调度器已启动")
-    except Exception as exc:
-        print(f"[SOTABand] 定时任务调度器启动失败（不影响其它功能）: {exc}")
+    except Exception:
+        logging.getLogger(__name__).exception("定时任务调度器启动失败（不影响其它功能）")
 
     # 对话内控制系统：建审计表 chat_ops（失败不阻塞主服务启动）
     try:
         from core.chat_control import init as chat_control_init
         chat_control_init()
         print("[SOTABand] 平台控制网关已就绪")
-    except Exception as exc:
-        print(f"[SOTABand] 平台控制网关初始化失败（不影响其它功能）: {exc}")
+    except Exception:
+        logging.getLogger(__name__).exception("平台控制网关初始化失败（不影响其它功能）")
 
     yield  # 应用运行中
 
@@ -128,12 +138,12 @@ async def lifespan(app: FastAPI):
         from core.cron import cron_scheduler
         await cron_scheduler.shutdown()
     except Exception:
-        pass
+        logging.getLogger(__name__).exception("关闭调度器失败")
     for agent_id in list(getattr(agent_factory, "_processes", {}).keys()):
         try:
             await agent_factory.stop(agent_id)
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("关闭 Agent %s 失败", agent_id)
     print("[SOTABand] 服务关闭")
 
 
@@ -333,6 +343,8 @@ app.include_router(file_router, prefix="/api/file", tags=["file"])
 app.include_router(model_router, prefix="/api/model", tags=["model"])
 app.include_router(api_list_router, prefix="/api/apis", tags=["api"])
 app.include_router(auth_router, prefix="/api/auth", tags=["auth"])
+app.include_router(scheme_router, prefix="/api/schemes", tags=["schemes"])
+app.include_router(mission_router, prefix="/api/missions", tags=["missions"])
 app.include_router(task_router, prefix="/api/task", tags=["task"])
 # 长任务队列（低氧血症等工作流提交的耗时作业），与 Agent 执行历史分开
 app.include_router(task_job_router, prefix="/api/task-jobs", tags=["task-jobs"])

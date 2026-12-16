@@ -2,6 +2,8 @@
 
 from pydantic import BaseModel, Field
 
+from core.resource.governance import ToolGovernanceMeta
+
 
 class GenerateToolSpecRequest(BaseModel):
     """自然语言 → MD 工具描述文档"""
@@ -50,6 +52,7 @@ class GenerateToolCodeRequest(BaseModel):
 
 class RegisterToolRequest(BaseModel):
     """注册工具"""
+    governance: ToolGovernanceMeta | None = None
     spec_md: str = Field(alias="specMd")
     code: str = ""
     tool_id: str = Field(alias="toolId")

@@ -7,6 +7,9 @@
 import ast
 import asyncio
 import json
+
+# ── 全局调试状态：线程安全的停止标志（与 tool_builder 同构，key=agent_id）──
+import logging
 import os as _os
 import re
 import shutil
@@ -17,13 +20,15 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-from core.resource.builder.builder_base import BaseBuilder
-from core.resource import paths
 from config.settings import get_debug_exec_timeout, get_debug_max_rounds
-from core.llm.client import create_gen_llm_client
 from core.agent.base import _extract_fenced_json
+from core.llm.client import create_gen_llm_client
+from core.resource import paths
+from core.resource.builder.builder_base import BaseBuilder
 
-# ── 全局调试状态：线程安全的停止标志（与 tool_builder 同构，key=agent_id）──
+logger = logging.getLogger(__name__)
+
+
 _debug_states: dict[str, bool] = {}
 _debug_lock = threading.Lock()
 
@@ -129,66 +134,8 @@ from core.agent.base import BaseAgent, AgentContext
 TOOL_HELPER_TEMPLATE = '''
     def _call_tool_{tool_id_safe}(self, **params) -> dict:
         """调用工具: {tool_name} (tool_id: {tool_id})"""
-        # 在「私有 + 系统公共层」资源根中定位工具实现（私有优先）。
-        # 运行时优先向 core.resource.paths 询问，失败再按 env 还原。
-        try:
-            from core.resource import paths as _paths
-            _spaces = _paths.space_dirs("tools")
-        except Exception:
-            _spaces = None
-        if not _spaces:
-            _sb = Path(os.environ.get("SOTABAND_HOME", "").strip()
-                       or str(PROJECT_ROOT.parent / "SB-USER"))
-            _uid = os.environ.get("SOTABAND_SYSTEM_UID", "100").strip() or "100"
-            _spaces = [user_home() / "tools", _sb / _uid / "tools"]
-        _tool_base = None
-        for _space in _spaces:
-            _cand = _space / "implementations" / "{tool_id}"
-            if (_cand / "tool.py").exists():
-                _tool_base = _cand
-                break
-        if _tool_base is None:
-            return {{"status": "failed", "message": f"工具不存在: {tool_id}"}}
-        impl_path = _tool_base / "tool.py"
-
-        code = impl_path.read_text(encoding='utf-8')
-        venv_python = _tool_base / ".venv" / "bin" / "python"
-        python_exe = str(venv_python) if venv_python.exists() else sys.executable
-
-        def _safe_dumps(obj):
-            return json.dumps(obj, ensure_ascii=False).encode('utf-8', errors='replace').decode('utf-8')
-
-        test_script = (
-            f"import json, sys\\n"
-            f"sys.path.insert(0, {{_safe_dumps(str(PROJECT_ROOT))}})\\n"
-            f"code = {{_safe_dumps(code)}}\\n"
-            f"exec(code)\\n"
-            f"result = execute(**{{repr(params)}})\\n"
-            f"print(json.dumps(result, default=str))\\n"
-        )
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write(test_script)
-            tmp_path = f.name
-        try:
-            proc = subprocess.run(
-                [python_exe, tmp_path],
-                capture_output=True, text=True,
-                # 用户目录一并注入：工具靠它定位产物落点，缺失会写错地方。
-                # 必须取 user_home()/current_uid()（当轮身份），不能用导入期常量。
-                env={{**os.environ, "TOOL_DIR": str(impl_path.parent),
-                      "_PROJECT_ROOT": str(PROJECT_ROOT), "SOTABAND_ROOT": str(PROJECT_ROOT),
-                      "SOTABAND_USER_HOME": str(user_home()),
-                      "SOTABAND_USER_ID": current_uid()}},
-                cwd=str(user_home()),
-            )
-            if proc.returncode == 0:
-                return json.loads(proc.stdout.strip())
-            else:
-                return {{"status": "failed", "message": proc.stderr[:300]}}
-        finally:
-            # 用 Path.unlink 而非 os.unlink：静态安全扫描把 os.unlink 列为阻断项，
-            # 否则每个引用工具的 Agent 都会在调试首轮被拦下。
-            Path(tmp_path).unlink(missing_ok=True)
+        from core.executor.tool_executor import ToolExecutor
+        return ToolExecutor.execute_sync("{tool_id}", params)
 '''
 
 # ═══════════════════════════════════════════════════════════════════
@@ -432,9 +379,7 @@ class AgentCodeBuilder(BaseBuilder):
                         "number" if cand == "number" else "string"
                     break
             req = True
-            if "可选" in (required_hint or "") or "非必填" in (required_hint or ""):
-                req = False
-            elif re.search(r"(^|\|)\s*(否|no|false)\s*(\||$)", (required_hint or ""), re.I):
+            if "可选" in (required_hint or "") or "非必填" in (required_hint or "") or re.search(r"(^|\|)\s*(否|no|false)\s*(\||$)", (required_hint or ""), re.IGNORECASE):
                 req = False
             inputs.append({"name": name, "type": t or "string",
                            "required": req, "desc": (desc or "").strip()[:120]})
@@ -490,8 +435,7 @@ class AgentCodeBuilder(BaseBuilder):
     @staticmethod
     def _loose_tool_key(name: str) -> str:
         s = re.sub(r"\s+", "", name or "").lower()
-        if s.endswith("工具"):
-            s = s[: -len("工具")]
+        s = s.removesuffix("工具")
         return s
 
     @staticmethod
@@ -508,7 +452,9 @@ class AgentCodeBuilder(BaseBuilder):
         生成代码与运行时目录拼接，最终报「工具不存在」。
         """
         from core.resource.registry.tool_registry import (
-            find_tool_entry, iter_tool_entries, resolve_tool_id,
+            find_tool_entry,
+            iter_tool_entries,
+            resolve_tool_id,
         )
 
         entry = find_tool_entry(name)
@@ -653,7 +599,7 @@ class AgentCodeBuilder(BaseBuilder):
                     if a.get("name") == name:
                         return {"id": a["id"], "params": a.get("input_schema", {})}
         except Exception:
-            pass
+            logger.debug("_lookup_api 捕获异常", exc_info=True)
         return {"id": name, "params": {}}
 
     @staticmethod
@@ -753,6 +699,7 @@ class AgentCodeBuilder(BaseBuilder):
             try:
                 by_id = {t.get("id"): t.get("name") for t in ToolRegistry()._read()}
             except Exception:
+                logger.debug("build 捕获异常", exc_info=True)
                 by_id = {}
             step_names: dict[str, str] = {}
             for step in flow:
@@ -953,8 +900,11 @@ class AgentCodeBuilder(BaseBuilder):
                 return
 
             status = result.get("status") if isinstance(result, dict) else None
+            # ToolResult 必须有成功终态。网关受理或未确认的结果不能触发下一步。
+            if isinstance(result, dict) and "phase" in result and "final" in result:
+                status = "success" if result["phase"] == "SUCCEEDED" and result["final"] is True else "failed"
             if status == "failed":
-                msg = result.get("message", "未知错误") if isinstance(result, dict) else ""
+                msg = result.get("message") or result.get("code") or "未知错误"
                 self._log_step(f"步骤{{idx}}", "工具执行失败", {{"message": msg}})
                 yield self._step(f"step{{idx}}", f"{{tool_label}} 失败", "error")
                 yield {{"event": "error", "data": {{"message": f"「{{tool_label}}」执行失败：{{msg}}"}}}}
@@ -1076,8 +1026,11 @@ class AgentCodeBuilder(BaseBuilder):
                 return
 
             status = result.get("status") if isinstance(result, dict) else None
+            # ToolResult 必须有成功终态。网关受理或未确认的结果不能触发下一步。
+            if isinstance(result, dict) and "phase" in result and "final" in result:
+                status = "success" if result["phase"] == "SUCCEEDED" and result["final"] is True else "failed"
             if status == "failed":
-                msg = result.get("message", "未知错误") if isinstance(result, dict) else ""
+                msg = result.get("message") or result.get("code") or "未知错误"
                 self._log_step(f"步骤{{idx}}", "工具执行失败", {{"message": msg}})
                 yield self._step(f"step{{idx}}", "工具执行失败", "error")
                 yield {{"event": "error", "data": {{"message": f"步骤 {{idx}} 执行失败: {{msg}}"}}}}
@@ -1539,6 +1492,7 @@ yield self._step("reply", "回复完成", "done")
             try:
                 cfg = json.loads(m.group(2))
             except Exception:
+                logger.debug("_repl 捕获异常", exc_info=True)
                 return m.group(0)
             if not isinstance(cfg, dict):
                 return m.group(0)
@@ -1572,6 +1526,7 @@ yield self._step("reply", "回复完成", "done")
             try:
                 body = e.read().decode("utf-8", "replace")
             except Exception:
+                logger.debug("_http_call 捕获异常", exc_info=True)
                 body = ""
             return e.code, body
 
@@ -1734,7 +1689,7 @@ yield self._step("reply", "回复完成", "done")
                 while True:
                     remaining = total_deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
-                        raise asyncio.TimeoutError()
+                        raise TimeoutError()
                     ev = await _next_event(min(wait, remaining))
                     wait = round_timeout
                     if ev is None:
@@ -1752,7 +1707,7 @@ yield self._step("reply", "回复完成", "done")
                 while True:
                     remaining = total_deadline - asyncio.get_event_loop().time()
                     if remaining <= 0:
-                        raise asyncio.TimeoutError()
+                        raise TimeoutError()
                     ev = await _next_event(min(30, remaining))
                     if ev is None:
                         break
@@ -1774,7 +1729,7 @@ yield self._step("reply", "回复完成", "done")
                 try:
                     _spec.parse_structured_fields()
                 except Exception:
-                    pass
+                    logger.debug("_run_agent_once 捕获异常", exc_info=True)
                 api_specs = _spec.apis or []
                 if not api_specs:
                     return _fail("spec 未声明任何 apis，无法进行 HTTP 验证")
@@ -1789,6 +1744,7 @@ yield self._step("reply", "回复完成", "done")
                             self._http_call, method, url,
                             params if method != "GET" else None, 30)
                     except Exception as e:
+                        logger.debug("_run_agent_once 捕获异常", exc_info=True)
                         return _fail(f"API {api.get('name')} 调用异常: {type(e).__name__}: {e}")
                     bodies.append(f"### API {api.get('name')} {method} {path} → {status}\n{body[:2000]}")
                     if status >= 300:
@@ -1803,7 +1759,7 @@ yield self._step("reply", "回复完成", "done")
                     await proc.stdin.drain()
                     proc.stdin.close()
                 except Exception:
-                    pass
+                    logger.debug("_run_agent_once 捕获异常", exc_info=True)
                 stdout = "\n".join(json.dumps(e, ensure_ascii=False) for e in events)
                 stdout += "\n" + "\n".join(bodies)
                 return {"exit_code": 0, "stdout": stdout,
@@ -1831,28 +1787,31 @@ yield self._step("reply", "回复完成", "done")
                     "stdout": "\n".join(json.dumps(e, ensure_ascii=False) for e in events),
                     "stderr": "".join(stderr_chunks), "success": True}
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return _fail(f"Agent 试运行超时（{int(round_timeout)}秒）")
         except Exception as e:
+            logger.debug("_run_agent_once 捕获异常", exc_info=True)
             return _fail(f"沙箱执行异常: {type(e).__name__}: {e}")
         finally:
             if proc is not None:
                 try:
                     proc.stdin.close()
                 except Exception:
-                    pass
+                    logger.debug("_run_agent_once 捕获异常", exc_info=True)
                 if proc.returncode is None:
                     try:
                         proc.terminate()
                         await asyncio.wait_for(proc.wait(), timeout=5)
                     except Exception:
+                        logger.debug("_run_agent_once 捕获异常", exc_info=True)
                         try:
                             proc.kill()
                         except Exception:
-                            pass
+                            logger.debug("_run_agent_once 捕获异常", exc_info=True)
                 try:
                     await asyncio.wait_for(stderr_task, timeout=2)
                 except Exception:
+                    logger.debug("_run_agent_once 捕获异常", exc_info=True)
                     stderr_task.cancel()
             shutil.rmtree(impl_dir, ignore_errors=True)
 
@@ -1930,13 +1889,13 @@ yield self._step("reply", "回复完成", "done")
                         lines.append("======================\n")
                 log_file.write_text("\n".join(lines), encoding="utf-8")
             except Exception:
-                pass
+                logger.debug("_write 捕获异常", exc_info=True)
 
         await asyncio.to_thread(_write)
 
     async def auto_debug_stream(self, spec_md: str, code: str, test_input: dict,
                                 agent_id: str, role: str = "task",
-                                max_rounds: int = None, stop_event=None):
+                                max_rounds: int | None = None, stop_event=None):
         """自动调试生成器：试运行→LLM分析→改代码→再试运行。
 
         事件名与工具自动调试一致（debug_start/round_start/exec_result/
@@ -2007,6 +1966,7 @@ yield self._step("reply", "回复完成", "done")
                 try:
                     exec_result = exec_task.result()
                 except Exception as e:
+                    logger.debug("_auto_debug_loop 捕获异常", exc_info=True)
                     exec_result = {"exit_code": 1, "stdout": "",
                                    "stderr": f"试运行内部异常: {type(e).__name__}: {e}",
                                    "success": False}
@@ -2014,7 +1974,7 @@ yield self._step("reply", "回复完成", "done")
                 exec_task.cancel()
                 try:
                     await asyncio.wait_for(exec_task, timeout=5.0)
-                except (asyncio.TimeoutError, asyncio.CancelledError):
+                except (TimeoutError, asyncio.CancelledError):
                     pass
                 yield {"event": "stopped", "round": round_num,
                        "message": "用户手动停止调试（试运行已中断）"}
@@ -2069,7 +2029,8 @@ yield self._step("reply", "回复完成", "done")
 
             # ── ② LLM 分析并修复代码 ──
             # 脱敏：以下内容会随 Prompt 发给第三方模型服务商，密钥混入即泄露。
-            from core.security.secrets import redact_for_prompt as _redact, scrub_mapping as _scrub_mapping
+            from core.security.secrets import redact_for_prompt as _redact
+            from core.security.secrets import scrub_mapping as _scrub_mapping
 
             _safe_test_input = json.dumps(_scrub_mapping(test_input), ensure_ascii=False, indent=2)
             _safe_stdout_full = _redact(exec_result.get("stdout", ""), max_len=3000)
@@ -2158,7 +2119,7 @@ stderr: {_safe_stderr}
                 token_q: asyncio.Queue = asyncio.Queue()
                 loop = asyncio.get_running_loop()
 
-                async def _collect_tokens():
+                async def _collect_tokens(fix_prompt=fix_prompt, token_q=token_q, _SENTINEL=_SENTINEL):
                     nonlocal llm_exception
                     try:
                         # reasoning 和 content 都推到队列：reasoning 仅用于前端展示
@@ -2171,6 +2132,7 @@ stderr: {_safe_stderr}
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        logger.debug("_collect_tokens 捕获异常", exc_info=True)
                         llm_exception = exc
                     finally:
                         token_q.put_nowait(_SENTINEL)
@@ -2255,6 +2217,7 @@ stderr: {_safe_stderr}
                     get_task.cancel()
                 raise
             except Exception as e:
+                logger.debug("_auto_debug_loop 捕获异常", exc_info=True)
                 yield {"event": "llm_error", "round": round_num,
                        "message": f"LLM调用异常: {str(e)[:200]}"}
                 continue
@@ -2280,8 +2243,7 @@ stderr: {_safe_stderr}
                 code_text = code_text[len("```python"):]
             elif code_text.startswith("```"):
                 code_text = code_text[3:]
-            if code_text.endswith("```"):
-                code_text = code_text[:-3]
+            code_text = code_text.removesuffix("```")
             code_text = code_text.strip()
             if code_text.startswith("```") and code_text.count("```") == 2:
                 parts = code_text.split("```")

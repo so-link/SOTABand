@@ -22,7 +22,6 @@
 | 项 | 立项时现状 |
 |---|---|
 | 依赖 | `pyproject.toml` 无 apscheduler / croniter / celery，且部署环境 PyPI 不可达 |
-| `core/scheduler/` | 仅 `__init__.py` 文档占位，无实现（本模块实现于新建的 `core/cron/`，不占用该包） |
 | `SchedulerConfig`（`config/settings.py`） | 是算力/GPU 调度配置，与时间调度无关，**不可复用其语义**（建议新配置类改名避免混淆） |
 | `docs/agent-types-design.md` | 已明确记录「任务式 Agent 定时触发（cron）—— 当前仅手动」，本方案即补齐该项 |
 | 生命周期 | `app/main.py` 已用 `lifespan` asynccontextmanager，startup/shutdown 钩子现成 |

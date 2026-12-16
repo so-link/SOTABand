@@ -1,3 +1,5 @@
+import { toolDefaults, type ToolGovernanceMeta } from '@/types/resources'
+import { ToolGovernance } from './GovernancePanel'
 import { useState, useEffect, useRef, useCallback } from 'react'
 import {
   Wrench, FileCode, FileText, X, Play, Loader2, Download,
@@ -73,6 +75,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   // Python 代码用 4 空格缩进
   const onCodeTabIndent = useTabIndent('    ')
 
+  const [governance, setGovernance] = useState<ToolGovernanceMeta>(toolDefaults)
   const [specMd, setSpecMd] = useState('')
   const [code, setCode] = useState('')
   const [editedCode, setEditedCode] = useState('')
@@ -128,7 +131,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   const [modifyRequest, setModifyRequest] = useState('')
   const [isDebugging, setIsDebugging] = useState(false)
   const [debugRounds, setDebugRounds] = useState<Array<{
-    round: number; stdout: string; stderr: string; success: boolean; analysis: string
+    round: number; stdout: string; stderr: string; success: boolean; analysis: string; code?: string
   }>>([])
   const [debugStream, setDebugStream] = useState('')
   const [showDebugLog, setShowDebugLog] = useState(false)
@@ -159,6 +162,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
         const c = data.code || ''
         setSpecMd(md)
         setCode(c)
+        setGovernance(data.governance ?? toolDefaults)
         setDetailSource(data.source || null)
         // 切换工具时必须无条件重置：若只在"有值"时 set，上一个工具的
         // 需求描述/参考代码会残留到没有这些内容的工具上（内容错位）
@@ -266,6 +270,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
       desc: f.desc || '',
     }))
     useToolEditorStore.getState().prefillFromTool({
+      governance,
       toolId: tool.id,
       toolName: tool.name,
       description: demandText || tool.name,
@@ -904,6 +909,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
         </div>
       </div>
 
+      <ToolGovernance value={governance} />
       <div className="flex-1 min-h-0 overflow-auto p-4 relative">
         {activeTab === 'versions' && hasCode ? (
           <div className="h-full">

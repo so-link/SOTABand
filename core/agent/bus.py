@@ -16,12 +16,14 @@ core/agent/base.py（AgentBusClient）与 core/agent/entrypoint.py。
 """
 
 import asyncio
+import logging
 from collections import defaultdict
-from typing import Callable, Awaitable
+from collections.abc import Awaitable, Callable
 
+from core.agent.base import current_context
 from core.agent.protocol import (
     FRAME_BUS_MESSAGE,
-    FRAME_BUS_PUBLISH,
+    FRAME_TOOL_GATEWAY_CALL,
     make_frame,
 )
 
@@ -43,6 +45,25 @@ class AgentBusClient:
         self._pending: dict[str, asyncio.Future] = {}
         self._handlers: dict[str, Callable[[dict], Awaitable[None]]] = {}
         self._seq = 0
+        self._subscriptions: dict[str, set[str]] = {}
+        self._resident_handlers = {}
+
+    def save_resident_handlers(self):
+        self._resident_handlers = self._handlers.copy()
+
+    async def reset_mission(self, mission_id):
+        channels = self._subscriptions.pop(mission_id, set())
+        retained = set().union(*self._subscriptions.values())
+        for ch in channels - retained:
+            self._handlers.pop(ch, None)
+        self._handlers.update(self._resident_handlers)
+        if channels - retained:
+            await self._send(make_frame("o", "bus_unsubscribe", channels=list(channels - retained)))
+
+    @staticmethod
+    def _mission():
+        ctx = current_context.get()
+        return dict(ctx.mission) if ctx else {}
 
     def bind(self, writer, handlers: dict[str, Callable[[dict], Awaitable[None]]] | None = None):
         """绑定 stdout writer 与消息处理回调（{channel: async fn(message)}）。"""
@@ -58,6 +79,9 @@ class AgentBusClient:
         return f"{self.agent_id}#{self._seq}"
 
     async def _send(self, frame: dict) -> bool:
+        ctx = current_context.get()
+        if ctx and ctx.cancel_event.is_set():
+            raise asyncio.CancelledError
         if self._writer is None:
             return False
         import json
@@ -67,11 +91,13 @@ class AgentBusClient:
                 self._writer.write(line.encode("utf-8"))
                 await self._writer.drain()
                 return True
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 return False
 
     async def subscribe(self, channels: list[str]) -> bool:
         """向主进程登记订阅（订阅表在主进程，进程退出自动失效）。"""
+        mission_id = self._mission().get("mission_id", "")
+        self._subscriptions.setdefault(mission_id, set()).update(channels)
         return await self._send(make_frame(
             "o", "bus_subscribe", channels=list(channels)))
 
@@ -79,7 +105,7 @@ class AgentBusClient:
         """发布消息到频道（尽力而为，不保证有人接收）。"""
         return await self._send(make_frame(
             "o", "bus_publish", channel=channel, message=message or {},
-            src=self.agent_id))
+            src=self.agent_id, mission=self._mission()))
 
     async def call_agent(self, target: str, method: str,
                          params: dict | None = None,
@@ -91,23 +117,38 @@ class AgentBusClient:
         覆写身份，杜绝沿用上一轮残留 uid。不能读 os.environ：那是进程级
         快照，并发 RPC 与 execute 会互相覆盖。
         """
-        from core.user_paths import current_uid
+        import os
 
+        from core.user_paths import current_uid, exec_uid, is_onboard_mode
+
+        uid = current_uid()
+        if not is_onboard_mode() and uid == "0" and not exec_uid() and not os.getenv("SOTABAND_USER_ID"):
+            from core.auth.session import current_identity
+            if not current_identity():
+                uid = None  # 未绑定身份的旧客户端；接收侧保留原有回退语义。
+        return await self._request("agent_call", timeout, to=target, method=method,
+                                   params=params or {}, user_id=uid)
+
+    async def tool_gateway_call(
+        self, tool_id: str, params: dict, timeout: float = 60, *, step_id: str | None = None
+    ) -> dict:
+        return await self._request(
+            FRAME_TOOL_GATEWAY_CALL, timeout, tool_id=tool_id, params=params, step_id=step_id
+        )
+
+    async def _request(self, kind: str, timeout: float, **fields):
         req = self._next_req()
-        loop = asyncio.get_event_loop()
-        fut = loop.create_future()
+        fut = asyncio.get_running_loop().create_future()
         self._pending[req] = fut
-        sent = await self._send(make_frame(
-            "o", "agent_call", req=req, to=target, method=method,
-            params=params or {}, timeout=timeout, src=self.agent_id,
-            user_id=current_uid()))
-        if not sent:
-            self._pending.pop(req, None)
-            return {"ok": False, "error": "通信通道不可用（stdout 已关闭）"}
         try:
+            sent = await self._send(make_frame(
+                "o", kind, req=req, src=self.agent_id, timeout=timeout,
+                mission=self._mission(), **fields))
+            if not sent:
+                return {"ok": False, "error": "通信通道不可用（stdout 已关闭）"}
             return await asyncio.wait_for(fut, timeout=timeout + 5)
-        except asyncio.TimeoutError:
-            return {"ok": False, "error": f"调用 {target} 超时（{timeout}s）"}
+        except TimeoutError:
+            return {"ok": False, "error": f"调用超时（{timeout}s）"}
         finally:
             self._pending.pop(req, None)
 
@@ -135,7 +176,7 @@ class AgentBusClient:
         try:
             # 网关侧全链路硬超时 300s，这里留 30s 余量
             return await asyncio.wait_for(fut, timeout=timeout + 30)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return {"status": "error", "tool": tool,
                     "error": f"平台调用超时（{timeout}s），操作结果以引擎审计记录为准"}
         finally:
@@ -187,12 +228,12 @@ class AgentBusClient:
         t = frame.get("type")
         if t == FRAME_BUS_MESSAGE:
             handler = self._handlers.get(frame.get("channel", ""))
-            if handler is None:
+            if handler is None or frame.get("channel") == "__call__":
                 return
             try:
                 await handler(frame.get("message") or {})
             except Exception:
-                pass  # 订阅回调异常不影响其他消息
+                logging.getLogger(__name__).exception("订阅回调失败")
         elif t == "agent_call":
             result: dict
             try:
@@ -206,7 +247,11 @@ class AgentBusClient:
                         frame.get("from", ""), frame.get("method", ""),
                         frame.get("params") or {}, frame.get("user_id"))
             except Exception as e:
+                logging.getLogger(__name__).debug("RPC handler failed", exc_info=True)
                 result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            ctx = current_context.get()
+            if ctx and ctx.cancel_event.is_set():
+                raise asyncio.CancelledError
             await self._send(make_frame(
                 "o", "agent_reply", req=frame.get("req"), **result))
 
@@ -227,7 +272,7 @@ class InProcessMessageBus:
             try:
                 await handler(message)
             except Exception:
-                pass  # 单 handler 失败不影响其他订阅者
+                logging.getLogger(__name__).exception("订阅回调失败")
 
     async def subscribe(
         self, channel: str, handler: Callable[[dict], Awaitable[None]]

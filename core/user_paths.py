@@ -42,9 +42,12 @@
 from __future__ import annotations
 
 import contextvars
+import logging
 import os
 import re
 from pathlib import Path
+
+from config.settings import settings
 
 # 项目根：代码仓库目录（只放代码与出厂种子包，不放运行数据）
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -99,19 +102,41 @@ def sanitize_uid(uid: str) -> str:
     return uid or DEFAULT_UID
 
 
+def is_onboard_mode() -> bool:
+    return settings.runtime.mode == "onboard"
+
+
+def onboard_runtime_dir() -> Path:
+    return settings.runtime.runtime_dir
+
+
+def onboard_mission_db() -> Path:
+    return onboard_runtime_dir() / "mission.db"
+
+
+def onboard_audit_db() -> Path:
+    return onboard_runtime_dir() / "audit.db"
+
+
+def onboard_artifacts_dir() -> Path:
+    return onboard_runtime_dir() / "artifacts"
+
+
 def current_uid() -> str:
     """当前用户 ID：登录身份 > 执行身份（contextvar）> SOTABAND_USER_ID > "0"。
 
     登录身份优先：Web 请求线程里 contextvar 由鉴权中间件设置，agent 子进程内
     为空，于是落到执行身份；两者都没有才回退到进程 env（兼容直跑脚本）。
     """
+    if is_onboard_mode():
+        return settings.runtime.device_uid
     try:
         from core.auth.session import current_identity
         rid = current_identity()
         if rid:
             return sanitize_uid(rid)
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("身份上下文不可用", exc_info=True)
     exec_id = _exec_uid.get()
     if exec_id:
         return sanitize_uid(exec_id)
@@ -121,11 +146,15 @@ def current_uid() -> str:
 
 def user_home(uid: str | None = None) -> Path:
     """用户目录（不自动创建；写操作前各自 mkdir）。"""
+    if is_onboard_mode():
+        return onboard_artifacts_dir()
     return USER_HOME_ROOT / (sanitize_uid(uid) if uid is not None else current_uid())
 
 
 def platform_db(uid: str | None = None) -> Path:
     """该用户的 SQLite（会话/任务/cron/审计同库）。"""
+    if is_onboard_mode():
+        return onboard_runtime_dir() / "platform.db"
     return user_home(uid) / "platform.db"
 
 
@@ -151,6 +180,17 @@ def runtime_env(extra: dict | None = None) -> dict:
     }
     if extra:
         env.update({k: str(v) for k, v in extra.items()})
+    if is_onboard_mode():
+        runtime = settings.runtime
+        env.update(
+            SOTABAND_MODE="onboard", SOTABAND_DEVICE_ID=runtime.device_id,
+            SOTABAND_DEVICE_UID=runtime.device_uid, SOTABAND_USER_ID=runtime.device_uid,
+            SOTABAND_OWNER_UID=runtime.device_uid, SOTABAND_USER_HOME=str(user_home()),
+            SOTABAND_RUNTIME_DIR=str(runtime.runtime_dir), SOTABAND_RELEASE_ROOT=str(runtime.release_root),
+            SOTABAND_ALLOW_AGENT_HTTP=str(runtime.allow_agent_http),
+            # 环境会与 os.environ 合并，不能向子进程转交宿主运维凭据或配置文件。
+            SOTABAND_ONBOARD_CONFIG="", SOTABAND_OPS_TOKEN="", PYTHONDONTWRITEBYTECODE="1",
+        )
     return env
 
 

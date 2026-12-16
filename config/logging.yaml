@@ -28,13 +28,19 @@ loggers:
     handlers: [console, file]
     propagate: false
 
-  sotaband.core.engine:
+  sotaband.core.scheme:
+    level: INFO
+
+  sotaband.core.mission:
     level: DEBUG
 
   sotaband.core.agent:
     level: DEBUG
 
-  sotaband.core.scheduler:
+  sotaband.core.runtime:
+    level: INFO
+
+  sotaband.core.policy:
     level: INFO
 
 root:

@@ -24,7 +24,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from core.user_paths import PROJECT_ROOT, SYSTEM_UID, current_uid, user_home
+from config.settings import settings
+from core.user_paths import PROJECT_ROOT, SYSTEM_UID, is_onboard_mode, user_home
 
 # 出厂种子包根（git 分发；运行期不解析，仅导入/哈希比对时引用）
 BUILTIN_ROOT = PROJECT_ROOT / "resources"
@@ -71,6 +72,8 @@ def resource_roots() -> list[Path]:
     后编辑落私有根，同名资源私有优先命中。写路径一律落可写层。
     系统用户自己（uid=100）调用时两层是同一目录，去重只保留一个。
     """
+    if is_onboard_mode():
+        return [settings.runtime.release_root]
     roots: list[Path] = [private_root(), system_root()]
     if roots[1] == roots[0]:
         roots.pop()

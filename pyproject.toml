@@ -11,6 +11,8 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "jmlv" }]
 dependencies = [
+    "httpx",
+    "filelock>=3.12",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "openai>=1.50.0",
@@ -28,7 +30,6 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio",
     "pytest-cov",
-    "httpx",          # FastAPI TestClient 依赖（进程内 SSE / 生成链路用例）
     "ruff",
     "mypy",
     "pre-commit",

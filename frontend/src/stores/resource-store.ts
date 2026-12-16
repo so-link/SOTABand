@@ -32,10 +32,10 @@ interface ResourceState {
   selectedResource: Resource | null
   cachedToolForDetail: ToolResource | null
   cachedDatasetForDetail: DataResource | null
-  dataResources: Resource[]
-  toolResources: Resource[]
+  dataResources: DataResource[]
+  toolResources: ToolResource[]
   modelResources: Resource[]
-  agentResources: Resource[]
+  agentResources: AgentResource[]
   taskResources: Resource[]
   recentAgentUsage: RecentAgentRecord[]
   isLoading: boolean
@@ -181,9 +181,10 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
     const [toolResult, agentResult, dataResult, modelResult, taskResult, recentAgentsResult] = apiResults
 
     // 工具
-    if (toolResult.status === 'fulfilled' && Array.isArray(toolResult.value?.tools) && toolResult.value.tools.length > 0) {
+    if (toolResult.status === 'fulfilled' && Array.isArray(toolResult.value?.tools)) {
       set({
         toolResources: toolResult.value.tools.map((t: Record<string, unknown>) => ({
+          governance: t.governance as ToolResource['governance'],
           id: t.id as string, name: (t.name as string) || (t.id as string), description: '', type: 'tool' as const,
           category: ((t.type as string) === 'api-wrapper' ? 'model-wrapper' : 'builtin') as ToolResource['category'],
           version: (t.version as string) || '0.1.0', status: 'active' as const, createdAt: (t.created_at as string) || '',
@@ -196,9 +197,10 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
     }
 
     // Agent
-    if (agentResult.status === 'fulfilled' && Array.isArray(agentResult.value?.agents) && agentResult.value.agents.length > 0) {
+    if (agentResult.status === 'fulfilled' && Array.isArray(agentResult.value?.agents)) {
       set({
         agentResources: agentResult.value.agents.map((a: Record<string, unknown>) => ({
+          governance: a.governance as AgentResource['governance'],
           id: a.id as string, name: (a.name as string) || (a.id as string), description: '', type: 'agent' as const,
           version: (a.version as string) || '0.1.0', status: 'active' as const, createdAt: (a.created_at as string) || '',
           updatedAt: '', tags: (a.tags as string[]) || [], role: (a.role as AgentResource['role']) || 'task',
@@ -253,8 +255,9 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
   fetchAgentsFromApi: async () => {
     try {
       const result = await agentApi.list()
-      if (Array.isArray(result.agents) && result.agents.length > 0) {
+      if (Array.isArray(result.agents)) {
         set({ agentResources: result.agents.map((a: Record<string, unknown>) => ({
+          governance: a.governance as AgentResource['governance'],
           id: a.id as string, name: (a.name as string) || (a.id as string), description: '', type: 'agent' as const,
           version: (a.version as string) || '0.1.0', status: 'active' as const, createdAt: (a.created_at as string) || '',
           updatedAt: '', tags: (a.tags as string[]) || [], role: (a.role as AgentResource['role']) || 'task',
@@ -269,8 +272,9 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
   fetchToolsFromApi: async () => {
     try {
       const result = await toolApi.list()
-      if (Array.isArray(result.tools) && result.tools.length > 0) {
+      if (Array.isArray(result.tools)) {
         set({ toolResources: result.tools.map((t: Record<string, unknown>) => ({
+          governance: t.governance as ToolResource['governance'],
           id: t.id as string, name: (t.name as string) || (t.id as string), description: '', type: 'tool' as const,
           category: ((t.type as string) === 'api-wrapper' ? 'model-wrapper' : 'builtin') as ToolResource['category'],
           version: (t.version as string) || '0.1.0', status: 'active' as const, createdAt: (t.created_at as string) || '',

@@ -18,19 +18,22 @@ Agent 是代码资产 + 编排逻辑，实现代码位于系统用户目录或�
 """
 
 import json
-import os
+import logging
 import threading
 import time
 from pathlib import Path
 
-from core.resource.registry.registry_base import BaseRegistry
 from core.resource import paths
+from core.resource.governance import AgentGovernanceMeta, normalize, visible_entries
 from core.resource.json_store import write_json_atomic
+from core.resource.registry.registry_base import BaseRegistry
 from core.user_context import (
     VISIBILITY_PRIVATE,
     VISIBILITY_PUBLIC,
     get_current_user_id,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _write_json(path: Path, data) -> None:
@@ -112,6 +115,7 @@ class AgentRegistry(BaseRegistry):
         try:
             data = json.loads(self._registry_file(visibility).read_text(encoding="utf-8"))
         except Exception:
+            logger.debug("_read_scope 捕获异常", exc_info=True)
             return []
         return [e for e in data if isinstance(e, dict) and e.get("id")]
 
@@ -142,16 +146,18 @@ class AgentRegistry(BaseRegistry):
                         e["source"] = source
                         merged[e["id"]] = e
             except Exception:
+                logger.debug("_read 捕获异常", exc_info=True)
                 continue
-        return [e for e in merged.values() if e.get("status") != DELETED]
+        return visible_entries((e for e in merged.values() if e.get("status") != DELETED), AgentGovernanceMeta)
 
     def read_from(self, root: Path) -> list[dict]:
         rf = root / "agents" / "registry.json"
         if not rf.exists():
             return []
         try:
-            return json.loads(rf.read_text(encoding="utf-8"))
+            return visible_entries(json.loads(rf.read_text(encoding="utf-8")), AgentGovernanceMeta)
         except Exception:
+            logger.debug("read_from 捕获异常", exc_info=True)
             return []
 
     def _write(self, data: list[dict]):
@@ -161,7 +167,9 @@ class AgentRegistry(BaseRegistry):
     async def register(self, resource: dict) -> str:
         agent_id = resource.get("id", f"agent-{int(time.time())}")
         visibility = resource.get("visibility") or VISIBILITY_PUBLIC
+        resource = normalize(resource, AgentGovernanceMeta)
         entry = {
+            "governance": resource["governance"],
             "id": agent_id,
             "name": resource.get("name", agent_id),
             "version": resource.get("version", "0.1.0"),
@@ -193,8 +201,7 @@ class AgentRegistry(BaseRegistry):
         if "raw_md" in resource:
             spec_path = self._get_spec_dir(visibility) / f"{agent_id}.md"
             spec_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(spec_path, "w", encoding='utf-8') as f:
-                f.write(resource["raw_md"])
+            spec_path.write_text(resource["raw_md"],encoding="utf8")
 
         return agent_id
 
@@ -223,6 +230,7 @@ class AgentRegistry(BaseRegistry):
                 try:
                     data = json.loads(rf.read_text(encoding="utf-8"))
                 except Exception:
+                    logger.debug("unregister 捕获异常", exc_info=True)
                     continue
                 next_data = [e for e in data if isinstance(e, dict) and e.get("id") != resource_id]
                 if len(next_data) != len(data):
@@ -276,6 +284,7 @@ class AgentRegistry(BaseRegistry):
         系统身份（uid=100）的私有根就是系统根，``_read_scope(private)``
         读的正是公共 registry，就地编辑公共 Agent 的结果不变。
         """
+        updates = normalize(updates, AgentGovernanceMeta, partial=True)
         with _WRITE_LOCK:
             data = self._read_scope(VISIBILITY_PRIVATE)
             for e in data:

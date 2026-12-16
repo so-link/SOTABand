@@ -1,3 +1,4 @@
+import { ToolGovernance } from './GovernancePanel'
 import { useState, useEffect, useRef, useCallback, type KeyboardEvent } from 'react'
 import { Highlight, themes } from 'prism-react-renderer'
 import { createPortal } from 'react-dom'
@@ -228,6 +229,11 @@ export function ToolEditorView() {
         )}
       </div>
 
+      {store.step !== 4 && <ToolGovernance
+        value={store.governance}
+        draft={store.boundsDraft}
+        onChange={store.setGovernance}
+      />}
       <div className="flex-1 min-h-0 overflow-auto p-4">
         {store.step === 1 && <Step1 />}
         {store.step === 2 && <Step2 />}

@@ -7,11 +7,12 @@
 配置优先级: 环境变量 > .env 文件 > 代码默认值
 """
 
-from dataclasses import dataclass, field
-from pathlib import Path
 import os
 import re
-from typing import Optional
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
 
 # 自动加载项目根目录的 .env 文件
 def _strip_inline_comment(value: str) -> str:
@@ -29,21 +30,77 @@ def _strip_inline_comment(value: str) -> str:
     return re.sub(r"\s+#.*$", "", raw).strip()
 
 
-def _load_dotenv():
-    env_file = Path(__file__).resolve().parent.parent / ".env"
-    if env_file.exists():
-        with open(env_file, encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, _, val = line.partition("=")
-                key = key.strip()
-                val = _strip_inline_comment(val).strip('"').strip("'")
-                if key and key not in os.environ:
-                    os.environ[key] = val
+_ROOT = Path(__file__).resolve().parents[1]
+_file_values: dict[str, str] = {}
+
+
+def _mode() -> Literal["workbench", "onboard"]:
+    mode = os.getenv("SOTABAND_MODE", "workbench").strip().lower()
+    if mode not in ("workbench", "onboard"):
+        raise ValueError(f"未知 SOTABAND_MODE: {mode!r}")
+    return mode
+
+
+def _load_dotenv() -> None:
+    """模式只能由启动环境指定。刷新时清除上一份文件注入且未被覆盖的值。"""
+    for key, value in _file_values.items():
+        if os.getenv(key) == value:
+            del os.environ[key]
+    _file_values.clear()
+    if _mode() == "onboard":
+        explicit = os.getenv("SOTABAND_ONBOARD_CONFIG")
+        if not explicit:
+            return
+        env_file = Path(explicit).expanduser()
+    else:
+        env_file = _ROOT / ".env"
+        if not env_file.exists():
+            return
+    with env_file.open(encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            if key and key != "SOTABAND_MODE" and key not in os.environ:
+                value = _strip_inline_comment(val).strip('"').strip("'")
+                os.environ[key] = _file_values[key] = value
+
 
 _load_dotenv()
+
+
+def _flag(name: str, default: bool) -> bool:
+    return os.getenv("SOTABAND_" + name, str(default)).strip().lower() in ("1", "true", "yes")
+
+
+@dataclass
+class RuntimeConfig:
+    mode: Literal["workbench", "onboard"] = field(default_factory=_mode)
+    device_id: str = field(default_factory=lambda: os.getenv("SOTABAND_DEVICE_ID", "robotdog-local"))
+    device_uid: str = field(default_factory=lambda: os.getenv("SOTABAND_DEVICE_UID", "device").strip())
+    release_root: Path = field(default_factory=lambda: Path(
+        os.getenv("SOTABAND_RELEASE_ROOT") or _ROOT / "resources"))
+    runtime_dir: Path = field(default_factory=lambda: Path(
+        os.getenv("SOTABAND_RUNTIME_DIR") or Path.home() / ".sotaband" / "onboard"))
+    ops_token: str = field(default_factory=lambda: os.getenv("SOTABAND_OPS_TOKEN", "").strip(),
+                           repr=False)
+    allow_auto_rebuild: bool = field(default_factory=lambda: _flag("ALLOW_AUTO_REBUILD", True))
+    allow_agent_http: bool = field(default_factory=lambda: _flag("ALLOW_AGENT_HTTP", False))
+    allow_online_pip: bool = field(default_factory=lambda: _flag("ALLOW_ONLINE_PIP", True))
+
+    def __post_init__(self):
+        self.release_root = Path(self.release_root).expanduser().resolve()
+        self.runtime_dir = Path(self.runtime_dir).expanduser().resolve()
+        if self.mode == "onboard":
+            self.allow_auto_rebuild = self.allow_online_pip = False
+            if self.device_uid in ("0", "100", ".", "..") or not re.fullmatch(
+                r"[A-Za-z0-9_.-]+", self.device_uid
+            ):
+                raise ValueError("SOTABAND_DEVICE_UID 必须是独立设备身份")
+            if self.runtime_dir.is_relative_to(self.release_root):
+                raise ValueError("runtime_dir 不能位于 release_root 内")
 
 
 # OpenAI 兼容协议的主流服务商预设表
@@ -362,7 +419,7 @@ class DoubaoConfig:
     model: str = field(default_factory=lambda: os.getenv("DOUBAO_MODEL", "doubao-pro-32k"))
 
 
-def get_llm_api_config(provider: str = None) -> dict:
+def get_llm_api_config(provider: str | None = None) -> dict:
     """API 调用：返回 LLM 配置（含 api_key）
 
     provider 缺省时使用当前默认 provider（LLM_PROVIDER 或 deepseek）。
@@ -377,7 +434,7 @@ def get_llm_api_config(provider: str = None) -> dict:
     }
 
 
-def get_llm_config(provider: str = None) -> LLMConfig:
+def get_llm_config(provider: str | None = None) -> LLMConfig:
     """根据 provider 返回对应的 LLM 配置
 
     所有 OpenAI 兼容协议的服务商统一由 LLMConfig 承载（含豆包/火山方舟，
@@ -398,7 +455,7 @@ class StorageConfig:
     database_url: str = "sqlite:///sotaband.db"
     file_store_path: str = "./data/files"
     cache_backend: str = "memory"  # memory | redis
-    redis_url: Optional[str] = None
+    redis_url: str | None = None
 
 
 @dataclass
@@ -486,7 +543,7 @@ class ObservabilityConfig:
     metrics_port: int = 9090
     tracing_enabled: bool = True
     tracing_backend: str = "otel"  # otel | jaeger | zipkin
-    alert_webhook_url: Optional[str] = None
+    alert_webhook_url: str | None = None
 
 
 # ── 调试执行阈值：全系统唯一读取入口 ─────────────────────────────
@@ -562,6 +619,7 @@ class AppConfig:
 class Settings:
     """全局配置"""
 
+    runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     app: AppConfig = field(default_factory=AppConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     doubao: DoubaoConfig = field(default_factory=DoubaoConfig)
@@ -575,3 +633,10 @@ class Settings:
 
 # 全局单例
 settings = Settings()
+
+
+def refresh_settings() -> Settings:
+    """启动或测试切换配置时使用，保留已被其他模块引用的单例。"""
+    _load_dotenv()
+    settings.__dict__.update(vars(Settings()))
+    return settings
