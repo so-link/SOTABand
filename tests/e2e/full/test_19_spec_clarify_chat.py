@@ -269,3 +269,118 @@ def test_outline_refreshes_after_doc_edit(page, api):
         )
     finally:
         api.delete(f"/api/tool/{tool_id}")
+
+
+def _step1_textarea(page):
+    return page.get_by_placeholder(re.compile("EEG带通滤波器"))
+
+
+def test_step1_os_drop_ref_file_injects_content_into_clarify(page, api):
+    """Step1 拖入 OS 文件 → 上传并插入引用标记 → 澄清请求注入文件内容。
+
+    假 LLM 规则只在「文件内容」命中（E2E_REF_SHEET_MARKER），因此问题
+    卡片出现即证明文件内容真的被后端提取并送入模型。
+    """
+    tool_id = f"e2e_refdrop_{_suffix()}"
+    _register(api, tool_id, "E2E 引用文件拖拽工具")
+    file_id = ""
+    try:
+        _open_editor_step2(page, tool_id)
+        page.get_by_role("button", name=re.compile("返回修改需求")).click()
+        ta = _step1_textarea(page)
+        ta.wait_for(state="visible", timeout=15_000)
+        ta.fill("E2E 引用文件澄清：按拖入的表格设计评估工具")
+
+        with page.expect_response(
+            lambda r: r.url.endswith("/api/file/upload")
+            and r.request.method == "POST",
+            timeout=30_000,
+        ) as upload_info:
+            page.evaluate(
+                """() => {
+                    const dt = new DataTransfer();
+                    dt.items.add(new File(
+                        ['指标,权重\\nE2E_REF_SHEET_MARKER,0.4\\n'],
+                        'e2e-ref.csv',
+                        { type: 'text/csv' },
+                    ));
+                    const ta = document.querySelector('textarea[placeholder*="EEG带通滤波器"]');
+                    if (!ta) throw new Error('description textarea missing');
+                    ta.dispatchEvent(new DragEvent('drop', {
+                        bubbles: true, cancelable: true, dataTransfer: dt,
+                    }));
+                }"""
+            )
+        assert upload_info.value.status == 200, upload_info.value.status
+
+        wait_until(
+            lambda: re.search(
+                r"\[文件: e2e-ref\.csv \(f_[0-9a-f]{12}\)\]", ta.input_value()
+            )
+            is not None,
+            timeout=15,
+            description="OS 拖入文件应上传并插入引用标记",
+        )
+        value = ta.input_value()
+        match = re.search(r"\[文件: e2e-ref\.csv \((f_[0-9a-f]{12})\)\]", value)
+        assert match, value
+        file_id = match.group(1)
+        assert "E2E 引用文件澄清" in value
+
+        with page.expect_request(
+            lambda r: "/api/tool/clarify-spec-stream" in r.url
+            and r.method == "POST"
+        ) as req_info:
+            page.get_by_role("button", name=re.compile("生成 MD 文档")).click()
+        body = req_info.value.post_data_json
+        assert file_id in body["description"], body
+
+        page.get_by_text(re.compile("E2E_CLARIFY_REF_Q1")).wait_for(
+            state="visible", timeout=20_000
+        )
+        thinking = page.get_by_text(re.compile("模型思考过程"))
+        thinking.wait_for(state="visible", timeout=15_000)
+        thinking.click()
+        page.get_by_text(re.compile("E2E_CLARIFY_REF_THINK")).wait_for(
+            state="visible", timeout=5_000
+        )
+    finally:
+        api.delete(f"/api/tool/{tool_id}")
+        if file_id:
+            api.delete(f"/api/file/{file_id}")
+
+
+def test_step1_tree_drag_inserts_ref_marker(page, api):
+    """Step1 拖入「我的文件」树节点：插入可读引用标记（不发上传请求）。"""
+    tool_id = f"e2e_treedrag_{_suffix()}"
+    token = "f_0123456789ab"
+    _register(api, tool_id, "E2E 树拖拽引用工具")
+    try:
+        _open_editor_step2(page, tool_id)
+        page.get_by_role("button", name=re.compile("返回修改需求")).click()
+        ta = _step1_textarea(page)
+        ta.wait_for(state="visible", timeout=15_000)
+        page.evaluate(
+            """(token) => {
+                const dt = new DataTransfer();
+                const node = {
+                    id: token, name: 'ref-note.md', type: 'file',
+                    category: 'upload', fileId: token,
+                };
+                dt.setData('application/json', JSON.stringify(node));
+                dt.setData('text/plain', token);
+                const ta = document.querySelector('textarea[placeholder*="EEG带通滤波器"]');
+                if (!ta) throw new Error('description textarea missing');
+                ta.dispatchEvent(new DragEvent('drop', {
+                    bubbles: true, cancelable: true, dataTransfer: dt,
+                }));
+            }""",
+            token,
+        )
+        wait_until(
+            lambda: "[文件: ref-note.md (f_0123456789ab)]" in ta.input_value(),
+            timeout=10,
+            description="树内拖入文件应插入可读引用标记",
+        )
+    finally:
+        api.delete(f"/api/tool/{tool_id}")

@@ -2667,29 +2667,12 @@ class InteractiveAgent(BaseAgent):
     def _attachment_path(file_id: str):
         """附件凭证 → 磁盘路径：平台文件（f_<id>）优先，数据集凭证兜底。
 
-        数据集内的文件原地存放、不进用户文件登记表，所以 user_files 解析
-        失败后再按 dataset:<id>[/<rel>] 交给 DataRegistry 解析。两种凭证
-        在这里收口，预览/元信息/回答追问复用同一入口。
+        公共解析统一收在 core.user_files.resolve_ref，附件预览/元信息/
+        回答追问与工具生成链路复用同一入口。
         """
-        if not file_id:
-            return None
-        try:
-            from core import user_files
+        from core import user_files
 
-            return user_files.resolve(file_id)
-        except Exception:
-            pass
-        try:
-            from core.resource.registry.data_registry import (
-                parse_dataset_ref,
-                resolve_dataset_ref,
-            )
-
-            if parse_dataset_ref(str(file_id)) is None:
-                return None
-            return resolve_dataset_ref(str(file_id))
-        except Exception:
-            return None
+        return user_files.resolve_ref(str(file_id or ""))
 
     def _attachment_local_path(self, attachments: list) -> str:
         """取第一个附件的本地绝对路径，取不到返回空串。
@@ -2863,51 +2846,19 @@ class InteractiveAgent(BaseAgent):
 
     def _inline_image_url(self, file_id: str) -> str | None:
         """小图片转 data URL 随消息发送；超过上限或非图片返回 None。"""
-        try:
-            path = self._attachment_path(file_id)
-            if path is None:
-                return None
-            if path.stat().st_size > self._INLINE_IMAGE_MAX:
-                return None
-            import base64
-            import mimetypes
-            data = base64.b64encode(path.read_bytes()).decode("ascii")
-            mime = mimetypes.guess_type(str(path))[0] or "image/png"
-            return f"data:{mime};base64,{data}"
-        except Exception:
-            return None
+        from core import user_files
+
+        return user_files.inline_image_url(file_id, max_bytes=self._INLINE_IMAGE_MAX)
 
     def _read_file_preview(self, file_id: str, limit: int = 100_000, head: int = 10_000):
         """读取文本文件内容预览（供 LLM 理解文件）；非文本返回 None。
 
-        - 小文件（≤1MB）：读全文，超 limit 截断；
-        - 大文件（>1MB）：只读头部 head 字节，让 LLM 看到表头/结构，
-          完整内容交给工具处理（避免撑爆上下文）。
-        只读用户登记表里的文件或数据集内文件（file_id / dataset:<id>），
-        不碰任意路径。
+        规则统一收在 core.user_files.read_text_preview（小文件读全文超 limit
+        截断；大文件只读头部；只读当前用户登记文件或数据集内文件）。
         """
-        try:
-            path = self._attachment_path(file_id)
-            if path is None:
-                return None
-            text_exts = {
-                ".md", ".txt", ".csv", ".json", ".jsonl", ".log", ".py",
-                ".js", ".ts", ".yaml", ".yml", ".html", ".xml", ".sql",
-                ".sh", ".rst", ".ini", ".toml",
-            }
-            if path.suffix.lower() not in text_exts:
-                return None
-            size = path.stat().st_size
-            if size > 1024 * 1024:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    text = f.read(head)
-                return f"{text}\n…（大文件 {size // 1024}KB，仅显示前 {head // 1024}KB，完整内容请用工具处理）"
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if len(text) > limit:
-                text = text[:limit] + "\n…（内容过长，已截断）"
-            return text
-        except Exception:
-            return None
+        from core import user_files
+
+        return user_files.read_text_preview(file_id, limit=limit, head=head)
 
 
 # 全局单例，开机时初始化

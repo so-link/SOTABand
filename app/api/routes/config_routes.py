@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from config.settings import (
     LLMConfig,
     PROVIDER_PRESETS,
+    env_positive_int,
     get_debug_exec_timeout,
     get_debug_max_rounds,
     resolve_gen_llm_config,
@@ -53,6 +54,10 @@ class LLMConfigUpdate(BaseModel):
     model: str   # 下拉选项的 value（<provider>:<默认模型>）
     api_key: str = ""  # 为空表示保留现有 key，不更新
     timeout: int | None = None            # LLM 请求超时（秒）
+    max_tokens: int | None = None         # 全局最大输出 tokens 上限（LLM_MAX_TOKENS）
+    # 生成模型最大输出 tokens 上限（LLM_GEN_MAX_TOKENS）：
+    # None = 本次不改动；0 = 清除覆盖、跟随全局上限；>0 = 设定
+    gen_max_tokens: int | None = None
     max_concurrency: int | None = None    # LLM 并发上限（chat 池：对话/工具调用）
     gen_concurrency: int | None = None    # 生成链并发上限（gen 池：规格/代码/图片）
     aux_concurrency: int | None = None    # 后台短任务并发上限（aux 池：标题/标签/匹配）
@@ -96,6 +101,7 @@ def _mask_key(key: str) -> str:
 
 def _gen_snapshot() -> dict:
     """生成模型当前配置（api_key 脱敏）。未配置 provider 时 follow_global=True。"""
+    override = env_positive_int("LLM_GEN_MAX_TOKENS", 0)
     if not os.getenv("LLM_GEN_PROVIDER", "").strip():
         return {
             "enabled": False,
@@ -106,6 +112,8 @@ def _gen_snapshot() -> dict:
             "base_url": "",
             "api_key": "",
             "has_api_key": False,
+            "max_tokens": settings.llm.max_tokens,
+            "max_tokens_override": override,
         }
     cfg = resolve_gen_llm_config()
     model_value = f"{cfg.provider}:{cfg.model}" if cfg.provider and cfg.model else cfg.model
@@ -118,6 +126,8 @@ def _gen_snapshot() -> dict:
         "base_url": cfg.base_url,
         "api_key": _mask_key(cfg.api_key),
         "has_api_key": bool(cfg.api_key),
+        "max_tokens": cfg.max_tokens,
+        "max_tokens_override": override,
     }
 
 
@@ -289,6 +299,7 @@ async def get_llm_config():
         "base_url": settings.llm.base_url,
         "supported_models": options,
         "timeout": settings.llm.timeout,
+        "max_tokens": settings.llm.max_tokens,
         **_concurrency_snapshot(),
         "debug_exec_timeout": get_debug_exec_timeout(),
         "debug_max_rounds": get_debug_max_rounds(),
@@ -333,9 +344,11 @@ async def update_llm_config(payload: LLMConfigUpdate):
     # api_key 为空时，保留原有 key（不覆盖）
     if api_key:
         env["LLM_API_KEY"] = api_key
-    # 可选运行时参数：超时 / 并发 / 调试执行超时 / 调试最大轮数
+    # 可选运行时参数：超时 / 输出上限 / 并发 / 调试执行超时 / 调试最大轮数
     if payload.timeout is not None:
         env["LLM_TIMEOUT"] = str(max(30, min(7200, int(payload.timeout))))
+    if payload.max_tokens is not None:
+        env["LLM_MAX_TOKENS"] = str(max(1, min(1_000_000, int(payload.max_tokens))))
     if payload.max_concurrency is not None:
         env["LLM_MAX_CONCURRENCY"] = str(max(1, min(16, int(payload.max_concurrency))))
     if payload.gen_concurrency is not None:
@@ -365,6 +378,14 @@ async def update_llm_config(payload: LLMConfigUpdate):
     if payload.platform_control_enabled is not None:
         env["SOTABAND_PLATFORM_CONTROL"] = "1" if payload.platform_control_enabled else "0"
     gen_removals = _apply_gen_update(payload, env)
+    if payload.gen_max_tokens is not None:
+        if payload.gen_max_tokens <= 0:
+            env.pop("LLM_GEN_MAX_TOKENS", None)
+            gen_removals.append("LLM_GEN_MAX_TOKENS")
+        else:
+            env["LLM_GEN_MAX_TOKENS"] = str(
+                max(1, min(1_000_000, int(payload.gen_max_tokens)))
+            )
     _write_env(env, gen_removals)
 
     # 动态刷新内存配置，使当前进程立即生效
@@ -374,6 +395,13 @@ async def update_llm_config(payload: LLMConfigUpdate):
     if "LLM_TIMEOUT" in env:
         settings.llm.timeout = int(env["LLM_TIMEOUT"])
         os.environ["LLM_TIMEOUT"] = env["LLM_TIMEOUT"]
+    if "LLM_MAX_TOKENS" in env:
+        settings.llm.max_tokens = int(env["LLM_MAX_TOKENS"])
+        os.environ["LLM_MAX_TOKENS"] = env["LLM_MAX_TOKENS"]
+    if "LLM_GEN_MAX_TOKENS" in env:
+        os.environ["LLM_GEN_MAX_TOKENS"] = env["LLM_GEN_MAX_TOKENS"]
+    if "LLM_GEN_MAX_TOKENS" in gen_removals:
+        os.environ.pop("LLM_GEN_MAX_TOKENS", None)
     for pool, key in (("chat", "LLM_MAX_CONCURRENCY"),
                       ("gen", "LLM_GEN_MAX_CONCURRENCY"),
                       ("aux", "LLM_AUX_MAX_CONCURRENCY")):
@@ -417,6 +445,7 @@ async def update_llm_config(payload: LLMConfigUpdate):
         "api_key": _mask_key(final_key),
         "has_api_key": bool(final_key),
         "timeout": settings.llm.timeout,
+        "max_tokens": settings.llm.max_tokens,
         **_concurrency_snapshot(),
         "debug_exec_timeout": get_debug_exec_timeout(),
         "debug_max_rounds": get_debug_max_rounds(),

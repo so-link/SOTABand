@@ -32,6 +32,7 @@ export function SettingsView() {
   const [saveError, setSaveError] = useState('')
   // 运行参数（可在界面调整，保存后写入 .env 并即时生效）
   const [llmTimeout, setLlmTimeout] = useState('1200')
+  const [maxTokens, setMaxTokens] = useState('100000')
   // LLM 并发三池：chat（对话主链路）/ gen（长生成链）/ aux（后台短任务）
   const [maxConcurrency, setMaxConcurrency] = useState('2')
   const [genConcurrency, setGenConcurrency] = useState('1')
@@ -49,6 +50,7 @@ export function SettingsView() {
   // 生成/推理增强模型（可选）：'' 表示跟随上面的对话模型
   const [genModel, setGenModel] = useState('')
   const [genApiKey, setGenApiKey] = useState('')
+  const [genMaxTokens, setGenMaxTokens] = useState('')
   const [showGenKey, setShowGenKey] = useState(false)
 
   useEffect(() => {
@@ -64,6 +66,7 @@ export function SettingsView() {
         // 不填入脱敏后的 key，保持空；placeholder 提示「已配置，输入新值以替换」
         setApiKey('')
         setLlmTimeout(String(cfg.timeout ?? 1200))
+        setMaxTokens(String(cfg.max_tokens ?? 100000))
         setMaxConcurrency(String(cfg.max_concurrency ?? 2))
         setGenConcurrency(String(cfg.gen_concurrency ?? 1))
         setAuxConcurrency(String(cfg.aux_concurrency ?? 4))
@@ -77,6 +80,7 @@ export function SettingsView() {
         setPlatformControl(cfg.chat?.platform_control_enabled ?? true)
         setGenModel(cfg.gen?.model ?? '')
         setGenApiKey('')
+        setGenMaxTokens(cfg.gen?.max_tokens_override ? String(cfg.gen.max_tokens_override) : '')
       } catch (e) {
         if (!cancelled) setError(String(e))
       } finally {
@@ -99,6 +103,8 @@ export function SettingsView() {
         model,
         api_key: apiKey.trim(),
         timeout: Number(llmTimeout) || undefined,
+        max_tokens: Number(maxTokens) || undefined,
+        gen_max_tokens: genMaxTokens.trim() === '' ? 0 : Number(genMaxTokens),
         max_concurrency: Number(maxConcurrency) || undefined,
         gen_concurrency: Number(genConcurrency) || undefined,
         aux_concurrency: Number(auxConcurrency) || undefined,
@@ -285,6 +291,20 @@ export function SettingsView() {
                   <span className="font-mono">LLM_GEN_MODEL</span> /{' '}
                   <span className="font-mono">LLM_GEN_API_KEY</span>
                 </p>
+                <div className="mt-3">
+                  <label className="block text-[12px] text-maia-text-muted mb-1">生成模型最大输出 tokens（可选）</label>
+                  <Input
+                    type="number" min={1} max={1000000}
+                    value={genMaxTokens}
+                    onChange={(e) => setGenMaxTokens(e.target.value)}
+                    placeholder="留空跟随对话模型上限"
+                    className="font-mono"
+                  />
+                  <p className="text-[11px] text-maia-text-muted mt-1">
+                    留空即跟随上方「最大输出 tokens 上限」；环境变量{' '}
+                    <span className="font-mono">LLM_GEN_MAX_TOKENS</span>
+                  </p>
+                </div>
               </div>
 
               {/* 运行参数：超时 / 并发 / 调试 */}
@@ -303,6 +323,20 @@ export function SettingsView() {
                     />
                     <p className="text-[11px] text-maia-text-muted mt-1">
                       长文本生成建议 ≥1200；环境变量 <span className="font-mono">LLM_TIMEOUT</span>
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-[12px] text-maia-text-muted mb-1">最大输出 tokens 上限</label>
+                    <Input
+                      type="number" min={1} max={1000000}
+                      value={maxTokens}
+                      onChange={(e) => setMaxTokens(e.target.value)}
+                      className="font-mono"
+                    />
+                    <p className="text-[11px] text-maia-text-muted mt-1">
+                      所有请求的 max_tokens 超过此值会被钳制；接本地小模型（如 vLLM
+                      max_model_len=16384）请填 ≤ max_model_len（建议 8192，给输入留余量）；环境变量{' '}
+                      <span className="font-mono">LLM_MAX_TOKENS</span>
                     </p>
                   </div>
                   <div>

@@ -300,6 +300,21 @@ def resolve_base_url(provider: str, api_key: str = "", fallback: str = "") -> st
     return fallback
 
 
+DEFAULT_MAX_TOKENS = 100000
+
+
+def env_positive_int(name: str, default: int) -> int:
+    """读取正整数环境变量；未设置 / 非数字 / <=0 时回退默认值。"""
+    raw = (os.getenv(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 @dataclass
 class LLMConfig:
     """LLM 配置 — 默认 DeepSeek v4，支持任意 OpenAI 兼容协议服务商
@@ -331,6 +346,11 @@ class LLMConfig:
     只读取该服务商的专属变量 <PROVIDER>_API_KEY 等 + 预设默认值，避免误用默认 provider 的 key。
     专属变量（如 DEEPSEEK_API_KEY）保留向后兼容。
 
+    输出上限 max_tokens（硬上限，客户端发送的 max_tokens 不会超过它）:
+        显式构造参数 > LLM_MAX_TOKENS(默认 100000) > 预设默认 100000
+        接本地小上下文模型（如 vLLM max_model_len=16384）时应调低（建议留输入余量），
+        否则 vLLM 会以 max_tokens > max_model_len 拒绝请求。
+
     支持的 provider: deepseek / openai / moonshot / zhipu / qwen /
     siliconflow / minimax / mimo / doubao，以及任意自定义名称
     （自定义 provider 同样只需 LLM_PROVIDER + LLM_API_KEY，端点用 LLM_BASE_URL 指定）。
@@ -340,7 +360,9 @@ class LLMConfig:
     api_key: str = ""
     base_url: str = ""
     model: str = ""
-    max_tokens: int = 100000
+    max_tokens: int = field(
+        default_factory=lambda: env_positive_int("LLM_MAX_TOKENS", DEFAULT_MAX_TOKENS)
+    )
     temperature: float = 0.7
     streaming: bool = True
     # LLM 请求超时（秒），可通过 .env 的 LLM_TIMEOUT 覆盖；
@@ -403,6 +425,7 @@ def resolve_gen_llm_config() -> LLMConfig:
         LLM_GEN_MODEL     模型名；留空 = <PROVIDER>_MODEL 或服务商预设默认
         LLM_GEN_API_KEY   Key；留空 = <PROVIDER>_API_KEY（复用同厂商已有 Key）
         LLM_GEN_BASE_URL  端点；留空 = 按 Key 前缀自动匹配 / 服务商预设默认
+        LLM_GEN_MAX_TOKENS 生成模型最大输出 tokens 上限；留空 = 跟随 LLM_MAX_TOKENS
 
     每次调用都重新读环境变量，因此 .env 改动后 _refresh_settings 同步
     os.environ 即可即时生效，不存在启动快照被固化的问题。
@@ -410,11 +433,14 @@ def resolve_gen_llm_config() -> LLMConfig:
     provider = os.getenv("LLM_GEN_PROVIDER", "").strip()
     if not provider:
         return settings.llm
+    gen_max_tokens = env_positive_int("LLM_GEN_MAX_TOKENS", 0)
+    extra = {"max_tokens": gen_max_tokens} if gen_max_tokens else {}
     return LLMConfig(
         provider=provider,
         api_key=os.getenv("LLM_GEN_API_KEY", "").strip(),
         base_url=os.getenv("LLM_GEN_BASE_URL", "").strip(),
         model=os.getenv("LLM_GEN_MODEL", "").strip(),
+        **extra,
     )
 
 

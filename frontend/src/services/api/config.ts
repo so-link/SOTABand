@@ -17,6 +17,10 @@ export interface GenLLMConfig {
   base_url: string
   api_key: string
   has_api_key: boolean
+  /** 生成模型当前生效的最大输出 tokens 上限 */
+  max_tokens: number
+  /** 显式设置的生成模型上限；0 = 未设置（跟随对话模型上限） */
+  max_tokens_override: number
 }
 
 export interface ChatControlConfig {
@@ -36,6 +40,8 @@ export interface LLMConfig {
   base_url: string
   supported_models: SupportedModel[]
   timeout: number
+  /** 全局最大输出 tokens 上限（LLM_MAX_TOKENS） */
+  max_tokens: number
   /** chat 池并发上限（对话/工具调用主链路） */
   max_concurrency: number
   /** gen 池并发上限（规格/代码/图片长生成链） */
@@ -55,6 +61,10 @@ export interface LLMConfigUpdatePayload {
   model: string
   api_key: string
   timeout?: number
+  /** 全局最大输出 tokens 上限（LLM_MAX_TOKENS） */
+  max_tokens?: number
+  /** 生成模型最大输出 tokens 上限：不传 = 不改，0 = 清除并跟随全局，其他 = 设定值 */
+  gen_max_tokens?: number
   /** chat 池并发上限 */
   max_concurrency?: number
   /** gen 池并发上限 */

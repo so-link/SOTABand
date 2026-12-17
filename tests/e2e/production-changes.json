@@ -130,9 +130,21 @@
     },
     {
       "file": "frontend/src/components/center-panel/TaskMonitorView.tsx",
-      "change": "占位视图外层新增 task-monitor-view",
-      "intent": "任务监控占位页定位",
-      "impact": "新增一层无语义包裹 div；无样式/行为变化"
+      "change": "根容器新增 task-monitor-view（PR #29 起为真实任务监控页，替换原占位视图）",
+      "intent": "任务监控页挂载判定与接口到 DOM 对账范围",
+      "impact": "仅新增 DOM 属性；无行为变化"
+    },
+    {
+      "file": "frontend/src/components/topbar/TopBar.tsx",
+      "change": "PR #29 新增顶栏入口 data-testid=open-orchestration / open-task-monitor",
+      "intent": "从顶栏进入方案装配与任务监控页",
+      "impact": "仅新增 DOM 属性；无行为变化"
+    },
+    {
+      "file": "frontend/src/components/center-panel/OrchestrationView.tsx",
+      "change": "根容器新增 data-testid=orchestration-view",
+      "intent": "判定方案装配页挂载并作为接口到 DOM 对账范围",
+      "impact": "仅新增 DOM 属性；无行为变化"
     },
     {
       "file": "frontend/src/components/center-panel/FilePreviewView.tsx",

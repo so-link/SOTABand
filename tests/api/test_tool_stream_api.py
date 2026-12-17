@@ -48,6 +48,51 @@ def test_generate_spec_streams_and_returns_spec(client, monkeypatch, fake_llm):
     assert "spec_md" in done, f"done 事件缺规范正文: {done}"
 
 
+def test_generate_spec_injects_referenced_file_content(client, monkeypatch, fake_llm):
+    routes = _tool_routes()
+    routes._clear_file_ref_cache()
+    S.patch_llm(monkeypatch, routes, fake_llm)
+    token = "f_a2e7d7637df8"
+    monkeypatch.setattr(routes.user_files, "extract_ref_content", lambda tok, **kw: {
+        "token": tok, "name": "bench.xlsx", "size": 12000, "suffix": ".xlsx",
+        "kind": "excel", "text": "### 工作表: 指标表\n指标 | 权重\n质检得分 | 0.4",
+        "images": [], "note": "",
+    })
+    events = S.read_sse(
+        client, "POST", "/api/tool/generate-spec",
+        json={"description": f"按 [文件: bench.xlsx ({token})] 的指标设计评估工具"},
+    )
+    flow = S.names(events)
+    assert flow[0] == "status", f"应提示正在读取引用文件: {flow}"
+    assert "error" not in flow, events
+    assert flow[-1] == "done", flow
+    user_msg = fake_llm.message_calls[0][1]
+    assert "质检得分 | 0.4" in user_msg["content"]
+    assert "bench.xlsx" in user_msg["content"]
+
+
+def test_clarify_stream_injects_referenced_file_content(client, monkeypatch, fake_llm):
+    routes = _tool_routes()
+    routes._clear_file_ref_cache()
+    S.patch_llm(monkeypatch, routes, fake_llm)
+    token = "f_b3e8c8764aef"
+    monkeypatch.setattr(routes.user_files, "extract_ref_content", lambda tok, **kw: {
+        "token": tok, "name": "bench.xlsx", "size": 12000, "suffix": ".xlsx",
+        "kind": "excel", "text": "### 工作表: 指标表\n指标 | 权重\n质检得分 | 0.4",
+        "images": [], "note": "",
+    })
+    events = S.read_sse(
+        client, "POST", "/api/tool/clarify-spec-stream",
+        json={"description": f"按 [文件: bench.xlsx ({token})] 设计评估工具"},
+    )
+    flow = S.names(events)
+    assert flow[:2] == ["begin", "status"], flow
+    assert flow[-1] == "done", flow
+    user_msg = fake_llm.last_messages[1]
+    assert "【用户引用的文件内容】" in user_msg["content"]
+    assert "质检得分 | 0.4" in user_msg["content"]
+
+
 # ────────────────────────── generate-code ──────────────────────────
 
 def test_generate_code_rejects_empty_spec(client):

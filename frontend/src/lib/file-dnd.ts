@@ -70,17 +70,38 @@ function collectFileNodes(node: FileTreeNode | null, out: FileTreeNode[] = []): 
   return out
 }
 
+/** 是否为可解析的文件引用凭证（平台文件 f_<12hex> 或数据集 dataset:...）。 */
+export function isValidRefToken(token: string | null | undefined): token is string {
+  if (!token) return false
+  return FILE_ID_RE.test(token) || (token.startsWith('dataset:') && token.length > 'dataset:'.length)
+}
+
+/** 需求描述框内的可读引用标记；凭证留在括号中供后端解析文件内容。 */
+export function formatFileRefMarker(
+  node: FileTreeNode,
+  kind: DragRefKind,
+  token: string,
+): string {
+  const label = kind === 'dataset' ? '数据集' : '文件'
+  return `[${label}: ${node.name} (${token})]`
+}
+
+/** OS 文件拖入：上传到「我的文件」，返回本次新增且带 file_id 的节点。 */
+export async function uploadDroppedOsFiles(files: FileList): Promise<FileTreeNode[]> {
+  const { useFileTreeStore } = await import('@/stores/file-tree-store')
+  const beforeIds = new Set(collectFileNodes(useFileTreeStore.getState().root).map((n) => n.id))
+  await useFileTreeStore.getState().uploadFiles(files)
+  // uploadFiles 只负责入库不返回新节点，故用「上传前后的差集」取回新增项
+  return collectFileNodes(useFileTreeStore.getState().root).filter(
+    (n) => !beforeIds.has(n.id) && n.fileId && FILE_ID_RE.test(n.fileId),
+  )
+}
+
 /** OS 文件拖入：先上传到「我的文件」，再把新增文件作为引用记入对话 */
 export async function attachDroppedOsFiles(
   files: FileList,
   addPathRef: (ref: PathRef) => void,
 ): Promise<void> {
-  const { useFileTreeStore } = await import('@/stores/file-tree-store')
-  const beforeIds = new Set(collectFileNodes(useFileTreeStore.getState().root).map((n) => n.id))
-  await useFileTreeStore.getState().uploadFiles(files)
-  // uploadFiles 只负责入库不返回新节点，故用「上传前后的差集」取回新增项
-  const added = collectFileNodes(useFileTreeStore.getState().root).filter(
-    (n) => !beforeIds.has(n.id) && n.fileId && FILE_ID_RE.test(n.fileId),
-  )
+  const added = await uploadDroppedOsFiles(files)
   added.forEach((node) => addPathRef({ name: node.name, fileId: node.fileId as string, kind: 'file' }))
 }

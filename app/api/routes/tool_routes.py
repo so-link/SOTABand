@@ -8,6 +8,7 @@ import os as _os
 import re
 import threading as _threading
 import time as _time
+from collections import OrderedDict
 from contextlib import aclosing
 from datetime import datetime
 from pathlib import Path as _Path
@@ -27,6 +28,8 @@ from app.api.schemas.tool_schemas import (
     RefineSpecChatRequest,
     RegisterToolRequest,
 )
+from core import user_files
+from core.llm import providers as provider_catalog
 from core.llm.client import create_gen_llm_client
 from core.resource.builder.tool_builder import ToolCodeBuilder, stop_debug
 from core.resource.discoverer.tool_discoverer import ToolDiscoverer
@@ -226,7 +229,8 @@ created: {日期}
 8. 参数默认值必须可移植：「默认值」列【禁止】写机器相关的绝对路径（/root/...、/home/...、C:\\...，包括从用户描述里抄来的数据集/输出目录）。数据集目录、输出目录这类路径参数默认写「无」，并在「说明」列注明「留空时运行时按数据空间注册的数据集 id 自动解析路径」——写死的绝对路径在多用户目录迁移或换机后会静默失效（工具仍返回成功，但数据写进了没人读的目录）
 8b. 【数据集定位用 id 不用目录路径】当工具要读写「数据空间里已注册的数据集」时，输入参数必须用数据集 id（如 `dataset_id`），并让工具运行时用 `_dataset_dir(dataset_id)` 解析成真实目录；【禁止】把「数据集目录的绝对路径」设计成必填参数（如 `dataset_dir`）。绝对路径用户不会填、对话里也解析不到（用户只会说数据集名称），会导致工具永远卡在「请提供目录路径」。正确做法：`dataset_id` 可选、默认「无」，说明写「留空时由用户指定或用数据空间唯一注册的数据集；运行时经 _dataset_dir 解析为目录」
 9. dataset_id 只表示「数据空间里已注册的数据集 id」，【禁止】把它写成目录下的某个文件名（如 ETTh1.csv）或凭用户描述臆造一个 id。数据集目录里通常有多个文件（例如每个标的/实体一个 CSV），具体读哪个文件属于运行期事实，应在「说明」里写「由工具在数据集目录内按扩展名/文件名选择」，而不是假设只有一个文件
-10. 时间/日期类处理必须在「运行机制」里写明「用 pandas 将时间列解析为时间类型后按字段分组」，【禁止】写「按行号推断小时/日期」这类假设数据规整的降级方案"""
+10. 时间/日期类处理必须在「运行机制」里写明「用 pandas 将时间列解析为时间类型后按字段分组」，【禁止】写「按行号推断小时/日期」这类假设数据规整的降级方案
+11. 用户消息中可能附带「用户引用的文件内容」段落（表格结构/样例行、PDF 文本、图片转写等），或随消息直接附上图片：据此推断输入参数、输出字段与处理逻辑；但【禁止】臆造文件中没有的信息，也不要把文件内容原样复制到 MD 文档中"""
 
 
 # ── 生成前的需求澄清 ────────────────────────────────────────────
@@ -319,7 +323,8 @@ CLARIFY_PROMPT = """你是一个严谨的工具需求分析师。用户准备创
 }
 
 ## 硬性规则
-- evidence 必须从用户描述、参考代码或此前已确认的答案中逐字复制；无法引用 → covered 必须为 false。
+- evidence 必须从用户描述、参考代码、用户引用的文件内容或此前已确认的答案中逐字复制；无法引用 → covered 必须为 false。
+- 用户消息中「用户引用的文件内容」及随消息附上的图片可作为需求依据（evidence 可引用其中的文字/表格片段）；已有具体细节的维度不要重复追问。
 - 只要有硬性维度（input_source / parameters / output / domain）为 false，就必须至少提出 1 个问题。
 - 禁止因为描述很短、像一句话就一路标 covered。用户只说一句目标属于严重信息不足，必须提问。
 - 问题总数 ≤ 4，按对文档影响从大到小排序；每题给 2~6 个短选项；用户可自定义回答。
@@ -460,18 +465,28 @@ def _has_concrete_hint(dim: str, corpus: str) -> bool:
 def _normalize_clarify_coverage(
     raw, description: str, reference_code: str,
     clarifications: list | None = None,
+    file_refs_text: str = "",
+    has_image_refs: bool = False,
+    has_ref_material: bool | None = None,
 ) -> dict:
     """校验模型自报的覆盖度：evidence 必须是原文子串，否则强制降级。
 
-    「原文」包含用户描述、参考代码与此前已确认的答案——模型可以引用
-    第 1 轮的答案作为第 2 轮的覆盖依据。
+    「原文」包含用户描述、参考代码、此前已确认的答案，以及用户引用文件
+    的完整可见块（标题/正文/提示行；图片直接随消息发送时没有文本语料，
+    放宽子串校验）。has_ref_material 显式标记是否真的拿到了可用内容，
+    避免文件不可用/转写失败的标题与提示行让具体性闸门被绕过。
     """
     answers = "\n".join(
         (getattr(qa, "answer", "") or "").strip()
         for qa in (clarifications or [])
         if (getattr(qa, "answer", "") or "").strip()
     )
-    corpus = _norm_ws(f"{description}\n{reference_code}\n{answers}")
+    ref_text = (file_refs_text or "").strip()
+    corpus = _norm_ws(f"{description}\n{reference_code}\n{answers}\n{ref_text}")
+    if has_ref_material is None:
+        has_material = bool(ref_text) or bool(has_image_refs)
+    else:
+        has_material = bool(has_ref_material)
     raw = raw if isinstance(raw, dict) else {}
     coverage: dict = {}
     for dim in _CLARIFY_ALL_DIMS:
@@ -487,13 +502,12 @@ def _normalize_clarify_coverage(
             }
             continue
         evidence = str(item.get("evidence") or "").strip()
-        covered = (
-            bool(item.get("covered"))
-            and bool(_norm_ws(evidence))
-            and _norm_ws(evidence) in corpus
+        evidence_ok = bool(_norm_ws(evidence)) and (
+            _norm_ws(evidence) in corpus or bool(has_image_refs)
         )
-        # 具体性闸门：参考代码已给出实现细节时不拦；否则必须出现具体线索。
-        if covered and not reference_code.strip():
+        covered = bool(item.get("covered")) and evidence_ok
+        # 具体性闸门：参考代码/引用文件内容已给出实现细节时不拦；否则必须出现具体线索。
+        if covered and not reference_code.strip() and not has_material:
             covered = _has_concrete_hint(dim, corpus)
         coverage[dim] = {"covered": covered, "evidence": evidence[:300]}
     return coverage
@@ -573,9 +587,11 @@ def _fallback_clarify_questions(
     return out
 
 
-def _is_terse_description(description: str, reference_code: str) -> bool:
-    """一句话需求的硬下限：短文本、无参考代码、且没有贴表格。"""
-    if reference_code.strip():
+def _is_terse_description(
+    description: str, reference_code: str, has_ref_material: bool = False,
+) -> bool:
+    """一句话需求的硬下限：短文本、无参考代码、无引用文件内容、且没有贴表格。"""
+    if reference_code.strip() or has_ref_material:
         return False
     text = description.strip()
     if "|" in text:  # 用户已经贴了表格/结构化参数
@@ -586,6 +602,7 @@ def _is_terse_description(description: str, reference_code: str) -> bool:
 def _clarify_user_content(
     description: str, reference_code: str,
     clarifications: list | None = None, round_no: int = 1,
+    file_refs_block: str = "",
 ) -> str:
     last_round = round_no >= CLARIFY_MAX_ROUNDS
     parts = [
@@ -596,6 +613,8 @@ def _clarify_user_content(
     if reference_code.strip():
         parts.append(
             f"【用户提供的参考代码】\n```python\n{reference_code.strip()}\n```")
+    if (file_refs_block or "").strip():
+        parts.append(f"【用户引用的文件内容】\n{file_refs_block.strip()}")
     if clarifications:
         lines = ["【此前已确认的问答（按时间顺序，后者覆盖前者）】"]
         for i, qa in enumerate(clarifications, 1):
@@ -604,6 +623,426 @@ def _clarify_user_content(
             lines.append(f"{i}. 问：{question}  答：{answer}")
         parts.append("\n".join(lines))
     return "\n\n".join(parts)
+
+
+# ── 需求描述中的引用文件凭证（前端拖入 / 历史裸 ID 兼容）──────────
+_FILE_REF_ID_RE = re.compile(r"(?<![0-9A-Za-z_])f_[0-9a-f]{12}(?![0-9a-f])")
+_FILE_REF_MARKER_DATASET_RE = re.compile(r"\[(?:文件|数据集):[^\n]*?\((dataset:[^\n]*?)\)\]")
+_FILE_REF_BARE_DATASET_RE = re.compile(
+    r"(?<![0-9A-Za-z_])dataset:[^\s\[\]()（）,，。;；]+"
+)
+_FILE_REF_TOTAL_BUDGET = 100_000
+_IMAGE_TRANSCRIBE_TIMEOUT = 45.0
+_FILE_REF_EXTRACT_TIMEOUT = 30.0
+_IMAGE_TRANSCRIBE_CONCURRENCY = 3
+_FILE_REF_CACHE_TTL = 120.0
+_FILE_REF_CACHE_MAX = 16
+_FILE_REF_CACHE: "OrderedDict[tuple, tuple[float, dict]]" = OrderedDict()
+_IMAGE_TRANSCRIBE_PROMPT = (
+    "请忠实转写这张图片中与“工具需求参考”有关的全部信息："
+    "可见文字（尤其是表格表头、行数据、字段与数值）、图表坐标轴与关键数值、"
+    "结构或版式要点。不要推测图片中没有的内容；图片中没有可读内容时如实说明。"
+)
+
+
+def _extract_file_ref_tokens(text: str) -> list[str]:
+    """扫描文本中的文件引用凭证（f_<12hex> 与 dataset:<id>[/<rel>]），有序去重。"""
+    if not text:
+        return []
+    found: list[tuple[int, str]] = []
+    for m in _FILE_REF_ID_RE.finditer(text):
+        found.append((m.start(), m.group(0)))
+    for m in _FILE_REF_MARKER_DATASET_RE.finditer(text):
+        token = (m.group(1) or "").strip()
+        if token:
+            found.append((m.start(1), token))
+    for m in _FILE_REF_BARE_DATASET_RE.finditer(text):
+        found.append((m.start(), m.group(0)))
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for _, token in sorted(found, key=lambda x: x[0]):
+        if token and token not in seen:
+            seen.add(token)
+            tokens.append(token)
+    return tokens
+
+
+def _format_file_size(size: int) -> str:
+    if size > 1048576:
+        return f"{size / 1048576:.1f}MB"
+    if size > 1024:
+        return f"{size / 1024:.1f}KB"
+    return f"{size}B"
+
+
+def _clip_ref_text(text: str, remaining: int) -> str:
+    if remaining <= 0:
+        return ""
+    if len(text) <= remaining:
+        return text
+    return text[:remaining] + "\n…（内容过长，已截断）"
+
+
+def _user_message_content(text: str, image_urls: list[str] | None = None):
+    """无图片保持纯字符串（兼容旧契约），有图片转多模态 content 数组。"""
+    urls = [u for u in (image_urls or []) if u]
+    if not urls:
+        return text
+    return [
+        {"type": "text", "text": text},
+        *[{"type": "image_url", "image_url": {"url": u}} for u in urls],
+    ]
+
+
+def _clear_file_ref_cache() -> None:
+    """清空引用文件上下文缓存（测试隔离 / 配置切换时使用）。"""
+    _FILE_REF_CACHE.clear()
+
+
+def _file_ref_fingerprint(token: str) -> tuple:
+    """凭证对应文件的轻量指纹（路径 + mtime + size），文件覆盖后缓存自动失效。"""
+    try:
+        path = user_files.resolve_ref(token)
+        if path is None:
+            return (str(token), None)
+        try:
+            st = path.stat()
+            return (str(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (str(path), None, None)
+    except Exception:
+        return (str(token), None)
+
+
+def _file_ref_cache_key(tokens: list[str], budget_chars: int, vision: dict) -> tuple:
+    try:
+        from core.user_paths import current_uid
+        uid = current_uid()
+    except Exception:
+        uid = ""
+    cred = hashlib.sha256(str(vision.get("api_key") or "").encode("utf-8")).hexdigest()[:16]
+    vision_sig = (
+        vision.get("provider") or "",
+        vision.get("model") or "",
+        bool(vision.get("direct")),
+        vision.get("vision_model") or "",
+        vision.get("base_url") or "",
+        cred,
+    )
+    return (
+        uid,
+        tuple(tokens),
+        int(budget_chars),
+        vision_sig,
+        tuple(_file_ref_fingerprint(t) for t in tokens),
+    )
+
+
+def _cache_get_ref_ctx(key: tuple) -> dict | None:
+    item = _FILE_REF_CACHE.get(key)
+    if not item:
+        return None
+    expires, ctx = item
+    if expires <= _time.time():
+        _FILE_REF_CACHE.pop(key, None)
+        return None
+    _FILE_REF_CACHE.move_to_end(key)
+    return ctx
+
+
+def _cache_put_ref_ctx(key: tuple, ctx: dict) -> None:
+    _FILE_REF_CACHE[key] = (_time.time() + _FILE_REF_CACHE_TTL, ctx)
+    _FILE_REF_CACHE.move_to_end(key)
+    while len(_FILE_REF_CACHE) > _FILE_REF_CACHE_MAX:
+        _FILE_REF_CACHE.popitem(last=False)
+
+
+def _copy_ref_ctx(ctx: dict) -> dict:
+    out = dict(ctx)
+    out["tokens"] = list(ctx.get("tokens") or [])
+    out["image_urls"] = list(ctx.get("image_urls") or [])
+    return out
+
+
+def _resolve_vision_route() -> dict:
+    """当前生成模型可看图则直发图片；否则选同厂商视觉模型并带其凭据配置转写。"""
+    try:
+        cfg = llm.config
+        provider = (getattr(cfg, "provider", "") or "").strip()
+        model = (getattr(cfg, "model", "") or "").strip()
+        api_key = (getattr(cfg, "api_key", "") or "").strip()
+        base_url = (getattr(cfg, "base_url", "") or "").strip()
+    except Exception:
+        provider = model = api_key = base_url = ""
+    if provider_catalog.model_supports_vision(provider, model):
+        return {"provider": provider, "model": model, "direct": True, "vision_model": model}
+    return {
+        "provider": provider,
+        "model": model,
+        "direct": False,
+        "vision_model": provider_catalog.pick_vision_model(provider),
+        "api_key": api_key,
+        "base_url": base_url,
+    }
+
+
+async def _transcribe_image(
+    data_url: str, name: str, provider: str, vision_model: str,
+    *, api_key: str = "", base_url: str = "",
+    timeout: float = _IMAGE_TRANSCRIBE_TIMEOUT,
+) -> tuple[str, bool]:
+    """用视觉模型把图片转写为文本；返回 (文本或失败说明, 是否成功)。
+
+    显式透传生成模型的 api_key / base_url（LLM_GEN_API_KEY / LLM_GEN_BASE_URL
+    不会被 ApiLlmChatWithConfig 的 .env 回退读取）；自定义端点仅在同时
+    有 api_key 时传入，满足该 API 的安全闸门。
+    """
+    try:
+        from core.api.implementations.api_llm import ApiLlmChatWithConfig
+
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": _IMAGE_TRANSCRIBE_PROMPT},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        }]
+        call_kwargs: dict = {
+            "messages": messages,
+            "provider": provider,
+            "model": vision_model,
+            "max_tokens": 4000,
+            "temperature": 0.1,
+        }
+        if api_key:
+            call_kwargs["api_key"] = api_key
+            if base_url:
+                call_kwargs["base_url"] = base_url
+        effective_timeout = min(_IMAGE_TRANSCRIBE_TIMEOUT, max(0.05, float(timeout or _IMAGE_TRANSCRIBE_TIMEOUT)))
+        result = await _asyncio.wait_for(
+            ApiLlmChatWithConfig.call(**call_kwargs),
+            timeout=effective_timeout,
+        )
+        if isinstance(result, dict):
+            content = (result.get("content") or "").strip()
+            if content:
+                return content, True
+            err = result.get("error") or "视觉模型返回为空"
+            return f"（图片 {name} 内容转写失败：{err}）", False
+        return f"（图片 {name} 内容转写失败：返回格式异常）", False
+    except _asyncio.TimeoutError:
+        return f"（图片 {name} 内容转写超时，未获取到图片内容）", False
+    except Exception as e:
+        return f"（图片 {name} 内容转写失败：{type(e).__name__}）", False
+
+
+async def build_file_ref_context(
+    description: str, *, budget_chars: int = _FILE_REF_TOTAL_BUDGET,
+    timeout: float = _FILE_REF_EXTRACT_TIMEOUT,
+) -> dict:
+    """扫描 description 中的文件凭证并按格式提取内容，供 prompt 组装。
+
+    返回 {tokens, text_block, text_corpus, image_urls, has_refs, has_material}：
+    - text_block：拼进 user message 的引用文件段落
+    - text_corpus：与模型实际看到的引用块一致（含标题/正文/提示行），用于 evidence 校验
+    - image_urls：需随消息直接发送的图片 data URL（仅生成模型可看图时）
+    - has_material：是否确实拿到了可用内容（成功提取的文本/转写/直接图片），
+      文件不可用、转写失败等提示行不算
+    """
+    tokens = _extract_file_ref_tokens(description or "")
+    if not tokens:
+        return {
+            "tokens": [], "text_block": "", "text_corpus": "",
+            "image_urls": [], "has_refs": False, "has_material": False,
+        }
+
+    loop = _asyncio.get_running_loop()
+    deadline = loop.time() + max(0.1, float(timeout or _FILE_REF_EXTRACT_TIMEOUT))
+    vision = _resolve_vision_route()
+    cache_key = _file_ref_cache_key(tokens, budget_chars, vision)
+    cached = _cache_get_ref_ctx(cache_key)
+    if cached is not None:
+        return _copy_ref_ctx(cached)
+
+    direct_vision = bool(vision.get("direct"))
+    vision_model = (vision.get("vision_model") or "") if not direct_vision else ""
+    remaining = max(0, int(budget_chars))
+    records: list[dict] = []
+
+    # 第一阶段：提取元数据/文本/图片 data URL（同步 IO 与解析放到线程，避免阻塞事件循环）
+    for idx, token in enumerate(tokens, 1):
+        left = deadline - loop.time()
+        if left <= 0:
+            info = {
+                "token": token, "name": token, "size": 0, "suffix": "",
+                "kind": "timeout", "text": None, "images": [],
+                "note": "引用文件提取超时，未展开",
+            }
+        else:
+            try:
+                info = await _asyncio.wait_for(
+                    _asyncio.to_thread(
+                        user_files.extract_ref_content, token, budget_chars=remaining
+                    ),
+                    timeout=left,
+                )
+            except _asyncio.TimeoutError:
+                info = {
+                    "token": token, "name": token, "size": 0, "suffix": "",
+                    "kind": "timeout", "text": None, "images": [],
+                    "note": "引用文件提取超时，未展开",
+                }
+            except Exception as e:
+                info = {
+                    "token": token, "name": token, "size": 0, "suffix": "",
+                    "kind": "unavailable", "text": None, "images": [],
+                    "note": f"内容提取失败: {type(e).__name__}",
+                }
+        name = info.get("name") or token
+        suffix = (info.get("suffix") or "").lstrip(".")
+        size = int(info.get("size") or 0)
+        meta = [token]
+        if suffix:
+            meta.append(suffix.upper())
+        if size:
+            meta.append(_format_file_size(size))
+        title = f"【用户引用的文件 {idx}】{name}（{'，'.join(meta)}）"
+        text = info.get("text")
+        records.append({
+            "token": token,
+            "title": title,
+            "name": name,
+            "info": info,
+            "images": list(info.get("images") or []),
+            "text": text,
+        })
+        if text:
+            remaining = max(0, remaining - len(text))
+
+    image_urls: list[str] = []
+    trans_results: dict[tuple[int, int], tuple[str, bool]] = {}
+    no_vision_note = (
+        "（当前生成模型不支持看图，且未找到可用的同厂商视觉模型，图片内容未读取）"
+    )
+    image_jobs: list[tuple[int, int, str]] = []
+    for r_idx, rec in enumerate(records):
+        images = rec["images"]
+        if not images:
+            continue
+        if direct_vision:
+            for data_url in images:
+                image_urls.append(data_url)
+        elif vision_model and remaining > 0:
+            for i_idx, data_url in enumerate(images):
+                image_jobs.append((r_idx, i_idx, data_url))
+
+    # 第二阶段：图片转写并发执行（信号量限流 + 共享提取总预算）
+    if image_jobs:
+        sem = _asyncio.Semaphore(_IMAGE_TRANSCRIBE_CONCURRENCY)
+        provider = vision.get("provider") or ""
+        vkey = vision.get("api_key") or ""
+        vbase = vision.get("base_url") or ""
+
+        async def _run_transcribe(r_idx: int, i_idx: int, data_url: str):
+            rec = records[r_idx]
+            async with sem:
+                left = deadline - loop.time()
+                if left <= 0:
+                    return (r_idx, i_idx, "（图片内容转写超时，未获取到图片内容）", False)
+                desc, ok = await _transcribe_image(
+                    data_url, rec["name"], provider, vision_model,
+                    api_key=vkey, base_url=vbase,
+                    timeout=min(_IMAGE_TRANSCRIBE_TIMEOUT, left),
+                )
+                return (r_idx, i_idx, desc, ok)
+
+        results = await _asyncio.gather(
+            *[_run_transcribe(r, i, u) for r, i, u in image_jobs]
+        )
+        for r_idx, i_idx, desc, ok in results:
+            trans_results[(r_idx, i_idx)] = (desc, ok)
+
+    # 第三阶段：按原始顺序组装并应用字符预算
+    blocks: list[str] = []
+    material_found = False
+    for r_idx, rec in enumerate(records):
+        body: list[str] = []
+        images = rec["images"]
+        if images:
+            if direct_vision:
+                body.append("（图片已随消息附上，可直接查看）")
+            elif not vision_model:
+                body.append(no_vision_note)
+            else:
+                for i_idx, _ in enumerate(images):
+                    if remaining <= 0:
+                        body.append("（总内容预算已用尽，图片未转写）")
+                        break
+                    desc, ok = trans_results.get(
+                        (r_idx, i_idx), ("（图片内容未获取）", False)
+                    )
+                    desc = _clip_ref_text(desc, remaining)
+                    if not desc:
+                        continue
+                    body.append(desc)
+                    if ok:
+                        material_found = True
+                        remaining = max(0, remaining - len(desc))
+
+        text = rec["text"]
+        if text:
+            body.append(text)
+            material_found = True
+        elif rec["info"].get("note"):
+            body.append(f"（{rec['info']['note']}）")
+        elif not images:
+            body.append("（未提取到文本内容）")
+
+        blocks.append(rec["title"] + ("\n" + "\n".join(body) if body else ""))
+
+    text_block = "\n\n".join(blocks)
+    if image_urls:
+        material_found = True
+    ctx = {
+        "tokens": tokens,
+        "text_block": text_block,
+        "text_corpus": text_block,
+        "image_urls": image_urls,
+        "has_refs": True,
+        "has_material": material_found,
+    }
+    # 只有未耗尽提取预算的结果才缓存：超时产物只对应本次紧预算，
+    # 不能被缓存放大到后续 clarify / generate-spec 请求里复用。
+    if loop.time() < deadline:
+        _cache_put_ref_ctx(cache_key, ctx)
+    return _copy_ref_ctx(ctx)
+
+
+def build_spec_user_content(
+    description: str, reference_code: str = "", ref_ctx: dict | None = None,
+) -> str:
+    """组装 generate-spec / create_tool 的 user message 文本。"""
+    user_content = description
+    if (reference_code or "").strip():
+        user_content += f"""
+
+---
+以下为用户提供的参考代码，请完整复制到生成的 MD 文档中「5. 运行机制」部分（用 ```python 代码块包裹）：
+
+```python
+{reference_code.strip()}
+```
+"""
+    ref_block = ((ref_ctx or {}).get("text_block") or "").strip()
+    if ref_block:
+        user_content += f"""
+
+---
+以下为用户引用的文件内容，请作为理解需求与实现设计的参考依据（不是要原样复制到 MD 的参考代码；不要臆造文件中没有的信息）：
+
+{ref_block}
+"""
+    return user_content
 
 
 # ── 生成后的对话式纠偏 ──────────────────────────────────────────
@@ -656,32 +1095,32 @@ def _parse_test_input(raw: str) -> dict:
 
 @router.post("/generate-spec")
 async def generate_spec(req: GenerateToolSpecRequest):
-    """NL → MD 规范文档（SSE 流式）。如有 reference_code，完整复制到执行流程部分。"""
+    """NL → MD 规范文档（SSE 流式）。如有 reference_code / 引用文件，一并注入。"""
     if not req.description.strip():
         raise HTTPException(400, "描述不能为空")
-
-    user_content = req.description
-    if req.reference_code.strip():
-        user_content += f"""
-
----
-以下为用户提供的参考代码，请完整复制到生成的 MD 文档中「5. 运行机制」部分（用 ```python 代码块包裹）：
-
-```python
-{req.reference_code.strip()}
-```
-"""
 
     today = datetime.now().strftime("%Y-%m-%d")
     system_prompt = SPEC_PROMPT.replace("{日期}", today)
 
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_content},
-    ]
-
     async def event_stream():
         try:
+            ref_tokens = _extract_file_ref_tokens(req.description)
+            if ref_tokens:
+                yield {"event": "status", "data": _json.dumps(
+                    {"message": "正在读取引用文件内容…"}, ensure_ascii=False)}
+            ref_ctx = (
+                await build_file_ref_context(
+                    req.description, timeout=_FILE_REF_EXTRACT_TIMEOUT
+                )
+                if ref_tokens else None
+            )
+            user_content = build_spec_user_content(
+                req.description, req.reference_code, ref_ctx)
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": _user_message_content(
+                    user_content, (ref_ctx or {}).get("image_urls"))},
+            ]
             full = ""
             async for kind, token in llm.chat_stream_events(
                 messages=messages, temperature=0.3, max_tokens=100000,
@@ -822,6 +1261,19 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
         })
         return
 
+    def _status(message: str) -> dict:
+        return {"event": "status", "data": {"message": message}}
+
+    loop = _asyncio.get_running_loop()
+    deadline = loop.time() + _tool_clarify_timeout()
+
+    ref_tokens = _extract_file_ref_tokens(description)
+    if stream:
+        # 先发一帧：SSE 响应头立刻落地，读取引用文件期间浏览器/代理不会以为挂起
+        yield {"event": "begin", "data": {"round": round_no}}
+        if ref_tokens:
+            yield _status("正在读取引用文件内容…")
+
     asked_keys = {
         _question_key(getattr(qa, "question", ""))
         for qa in clarifications
@@ -833,18 +1285,41 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
         if (getattr(qa, "dimension", "") or "").strip()
     } & set(_CLARIFY_ALL_DIMS)
 
+    # 用户引用的文件内容：提取/转写计入澄清总时限（前端固定超时为服务端超时+30s），
+    # 并只分给提取最多 30% 的预算，给后续澄清 LLM 留足余量。
+    if ref_tokens:
+        extract_timeout = min(
+            _FILE_REF_EXTRACT_TIMEOUT,
+            max(0.1, (deadline - loop.time()) * 0.3),
+        )
+        try:
+            ref_ctx = await build_file_ref_context(description, timeout=extract_timeout)
+        except Exception as e:
+            logger.debug("_clarify_spec_events 引用文件提取失败", exc_info=True)
+            ref_ctx = {
+                "tokens": ref_tokens, "text_block": f"（引用文件处理失败: {type(e).__name__}）",
+                "text_corpus": "", "image_urls": [], "has_refs": True, "has_material": False,
+            }
+    else:
+        ref_ctx = {
+            "tokens": [], "text_block": "", "text_corpus": "",
+            "image_urls": [], "has_refs": False, "has_material": False,
+        }
+    ref_image_urls = list(ref_ctx.get("image_urls") or [])
+    ref_block = ref_ctx.get("text_block") or ""
+    ref_text = ref_ctx.get("text_corpus") or ""
+    has_ref_material = bool(ref_ctx.get("has_material"))
+
     # 短描述硬下限只在第 1 轮生效；后续轮次只看真实缺口，避免反复问通用问题。
-    terse = round_no == 1 and _is_terse_description(description, reference_code)
+    terse = round_no == 1 and _is_terse_description(
+        description, reference_code, has_ref_material)
     user_content = _clarify_user_content(
-        description, reference_code, clarifications, round_no)
+        description, reference_code, clarifications, round_no, ref_block)
     # 主调用保留思考；只有解析失败后的重试才尝试关闭思考
     base_messages = [
         {"role": "system", "content": CLARIFY_PROMPT},
-        {"role": "user", "content": user_content},
+        {"role": "user", "content": _user_message_content(user_content, ref_image_urls)},
     ]
-
-    loop = _asyncio.get_running_loop()
-    deadline = loop.time() + _tool_clarify_timeout()
 
     def _remaining() -> float:
         return deadline - loop.time()
@@ -915,12 +1390,8 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
                     buf.append(token)
                     yield {"event": "delta", "data": {"token": token}}
 
-    def _status(message: str) -> dict:
-        return {"event": "status", "data": {"message": message}}
-
-    if stream:
-        # 先发一帧：SSE 响应头立刻落地，TTFT 期间浏览器/代理不会以为挂起
-        yield {"event": "begin", "data": {"round": round_no}}
+    if stream and (ref_block.strip() or ref_image_urls):
+        yield _status("已读取引用文件内容，正在判断需求完整性…")
 
     try:
         async for ev in _call(
@@ -954,7 +1425,7 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
         retry_messages = [
             {"role": "system",
              "content": CLARIFY_PROMPT + _CLARIFY_JSON_RETRY_SUFFIX},
-            {"role": "user", "content": user_content},
+            {"role": "user", "content": _user_message_content(user_content, ref_image_urls)},
         ]
         try:
             async for ev in _call(
@@ -1003,7 +1474,8 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
         return
 
     coverage = _normalize_clarify_coverage(
-        payload.get("coverage"), description, reference_code, clarifications)
+        payload.get("coverage"), description, reference_code, clarifications,
+        ref_text, bool(ref_image_urls), has_ref_material=has_ref_material)
     questions = _dedupe_clarify_questions(
         _normalize_clarify_questions(payload.get("questions"), round_no),
         asked_keys,
@@ -1020,10 +1492,10 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
                 "现在必须为每个缺失维度提出至少一个问题，questions 不得为空；"
                 "不得重复此前已确认的问题。"
             )},
-            {"role": "user", "content": user_content + (
+            {"role": "user", "content": _user_message_content(user_content + (
                 "\n\n【必须覆盖的缺失维度】"
                 + "、".join(uncovered or _CLARIFY_HARD_DIMS)
-            )},
+            ), ref_image_urls)},
         ]
         try:
             async for ev in _call(
@@ -1055,7 +1527,8 @@ async def _clarify_spec_events(request, req: ClarifyToolSpecRequest, *, stream: 
             degraded = True
         if payload2 is not None:
             coverage = _normalize_clarify_coverage(
-                payload2.get("coverage"), description, reference_code, clarifications)
+                payload2.get("coverage"), description, reference_code, clarifications,
+                ref_text, bool(ref_image_urls), has_ref_material=has_ref_material)
             questions = _dedupe_clarify_questions(
                 _normalize_clarify_questions(payload2.get("questions"), round_no),
                 asked_keys,

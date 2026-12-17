@@ -374,3 +374,438 @@ def _resolve_by_name(name: str) -> Path | None:
         return resolve(rows[0]["file_id"])
     except FileNotFoundError:
         return None
+
+
+# ── 引用文件内容提取（聊天附件与工具生成链路共用）──────────────────
+
+_TEXT_PREVIEW_EXTS = frozenset({
+    ".md", ".txt", ".csv", ".tsv", ".json", ".jsonl", ".log", ".py",
+    ".js", ".ts", ".yaml", ".yml", ".html", ".xml", ".sql",
+    ".sh", ".rst", ".ini", ".toml",
+})
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
+_EXCEL_EXTS = frozenset({".xlsx", ".xlsm"})
+INLINE_IMAGE_MAX_BYTES = 2 * 1024 * 1024
+EXCEL_MAX_SHEETS = 5
+EXCEL_MAX_ROWS = 20
+PDF_MAX_PAGES = 30
+DOCX_MAX_XML_BYTES = 8 * 1024 * 1024
+DOCX_MAX_TEXT_CHARS = 200_000
+
+
+def resolve_ref(token: str) -> Path | None:
+    """引用凭证 → 磁盘路径：平台文件（f_<id>）优先，数据集凭证兜底。
+
+    与 InteractiveAgent 附件解析同一口径；任何失败返回 None（不抛错）。
+    """
+    if not token:
+        return None
+    try:
+        return resolve(str(token))
+    except Exception:
+        pass
+    try:
+        from core.resource.registry.data_registry import (
+            parse_dataset_ref,
+            resolve_dataset_ref,
+        )
+
+        if parse_dataset_ref(str(token)) is None:
+            return None
+        return resolve_dataset_ref(str(token))
+    except Exception:
+        return None
+
+
+def read_text_preview(token: str, limit: int = 100_000, head: int = 10_000) -> str | None:
+    """读取文本文件内容预览（供 LLM 理解文件）；非文本返回 None。
+
+    - 小文件（≤1MB）：读全文，超 limit 截断；
+    - 大文件（>1MB）：只读头部 head 字符，让 LLM 看到表头/结构，
+      完整内容交给工具处理（避免撑爆上下文）。
+    只读用户登记表里的文件或数据集内文件（file_id / dataset:<id>），
+    不碰任意路径。
+    """
+    try:
+        path = resolve_ref(token)
+        if path is None or not path.is_file():
+            return None
+        if path.suffix.lower() not in _TEXT_PREVIEW_EXTS:
+            return None
+        size = path.stat().st_size
+        if size > 1024 * 1024:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read(head)
+            return f"{text}\n…（大文件 {size // 1024}KB，仅显示前 {head // 1024}KB，完整内容请用工具处理）"
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if len(text) > limit:
+            text = text[:limit] + "\n…（内容过长，已截断）"
+        return text
+    except Exception:
+        return None
+
+
+def inline_image_url(token: str, max_bytes: int = INLINE_IMAGE_MAX_BYTES) -> str | None:
+    """小图片转 data URL 随消息发送；超过上限或非图片返回 None。"""
+    try:
+        path = resolve_ref(token)
+        if path is None or not path.is_file():
+            return None
+        return _image_data_url(path, max_bytes=max_bytes)
+    except Exception:
+        return None
+
+
+def _image_data_url(path: Path, max_bytes: int = INLINE_IMAGE_MAX_BYTES) -> str | None:
+    try:
+        if path.stat().st_size > max_bytes:
+            return None
+        import base64
+
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        mime = mimetypes.guess_type(str(path))[0] or "image/png"
+        return f"data:{mime};base64,{data}"
+    except Exception:
+        return None
+
+
+def _clip_content(text: str, budget: int) -> str:
+    """按剩余字符预算裁剪提取内容，并在截断处追加说明。"""
+    if budget <= 0:
+        return ""
+    if len(text) <= budget:
+        return text
+    return text[:budget] + "\n…（内容过长，已截断）"
+
+
+def _format_cell(value) -> str:
+    if value is None:
+        return ""
+    if hasattr(value, "isoformat"):
+        try:
+            return value.isoformat()
+        except Exception:
+            pass
+    text = str(value).replace("\r\n", " ").replace("\n", " ").strip()
+    if len(text) > 200:
+        text = text[:200] + "…"
+    return text
+
+
+def _excel_extract(path: Path) -> tuple[str | None, str]:
+    """读取 xlsx/xlsm：每个 sheet 输出名称、行列数与前若干行样例。"""
+    try:
+        import openpyxl
+    except ImportError:
+        return None, "缺少 openpyxl 依赖，无法读取 Excel 内容"
+
+    def _read(data_only: bool):
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=data_only)
+        try:
+            out = []
+            for idx, ws in enumerate(wb.worksheets):
+                if idx >= EXCEL_MAX_SHEETS:
+                    break
+                rows: list[list[str]] = []
+                for row in ws.iter_rows(values_only=True):
+                    rows.append([_format_cell(v) for v in row])
+                    if len(rows) >= EXCEL_MAX_ROWS:
+                        break
+                out.append((ws.title, rows, ws.max_row, ws.max_column))
+            return out, len(wb.worksheets)
+        finally:
+            wb.close()
+
+    try:
+        sheets, total_sheets = _read(True)
+        has_value = any(
+            cell for _, rows, _, _ in sheets for row in rows for cell in row
+        )
+        if not has_value:
+            # 公式工作簿用 openpyxl 生成时可能没有缓存值：回退读公式文本
+            try:
+                alt, _ = _read(False)
+                if alt:
+                    sheets = alt
+            except Exception:
+                pass
+    except Exception as e:
+        return None, f"Excel 解析失败: {type(e).__name__}"
+
+    if not sheets:
+        return None, "Excel 中没有工作表"
+
+    parts: list[str] = []
+    for title, rows, max_row, max_col in sheets:
+        dim = ""
+        if max_row and max_col:
+            dim = f"（共 {max_row} 行 × {max_col} 列）"
+        shown = ""
+        if rows:
+            if max_row and max_row > len(rows):
+                shown = f"，展示前 {len(rows)} 行"
+            else:
+                shown = f"，共 {len(rows)} 行"
+        lines = [f"### 工作表: {title}{dim}{shown}"]
+        for row in rows:
+            cells = list(row)
+            while cells and cells[-1] == "":
+                cells.pop()
+            if not cells:
+                continue
+            lines.append(" | ".join(cells))
+        if len(lines) == 1:
+            lines.append("（空表）")
+        parts.append("\n".join(lines))
+
+    text = "\n\n".join(parts)
+    if total_sheets > EXCEL_MAX_SHEETS:
+        text += f"\n…（共 {total_sheets} 个工作表，仅读取前 {EXCEL_MAX_SHEETS} 个）"
+    return text, ""
+
+
+def _pdf_extract(path: Path, budget: int) -> tuple[str | None, str]:
+    """提取 PDF 文本层（限页数与字符预算）；扫描件返回说明。"""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return None, "缺少 pypdf 依赖，无法读取 PDF 内容"
+    try:
+        reader = PdfReader(str(path))
+        if getattr(reader, "is_encrypted", False):
+            try:
+                reader.decrypt("")
+            except Exception:
+                return None, "PDF 已加密，无法读取内容"
+        pages = reader.pages
+        total_pages = len(pages)
+        parts: list[str] = []
+        used = 0
+        truncated = False
+        for idx in range(min(total_pages, PDF_MAX_PAGES)):
+            try:
+                raw = pages[idx].extract_text() or ""
+            except Exception:
+                raw = ""
+            raw = raw.strip()
+            if not raw:
+                continue
+            block = f"[第 {idx + 1} 页]\n{raw}"
+            remaining = budget - used
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(block) > remaining:
+                parts.append(block[:remaining])
+                truncated = True
+                break
+            parts.append(block)
+            used += len(block)
+        text = "\n\n".join(parts).strip()
+        if not text:
+            return None, "扫描型 PDF 无文本层，暂无法读取（可能需要 OCR/视觉识别）"
+        notes: list[str] = []
+        if total_pages > PDF_MAX_PAGES:
+            notes.append(f"共 {total_pages} 页，仅读取前 {PDF_MAX_PAGES} 页")
+        if truncated:
+            notes.append("内容过长，已截断")
+        if notes:
+            text += "\n…（" + "；".join(notes) + "）"
+        return text, ""
+    except Exception as e:
+        return None, f"PDF 解析失败: {type(e).__name__}"
+
+
+def _docx_extract(path: Path, limit: int = DOCX_MAX_TEXT_CHARS) -> tuple[str | None, str]:
+    """用标准库（zipfile + XML）提取 docx 段落与表格文本。
+
+    增加解压体积、XML 实体声明与输出字符上限，防止恶意 zip 炸弹 /
+    XML 膨胀耗尽共享后端进程内存。
+    """
+    try:
+        import zipfile
+        from xml.etree import ElementTree as ET
+
+        with zipfile.ZipFile(path) as z:
+            if "word/document.xml" not in z.namelist():
+                return None, "DOCX 缺少正文内容"
+            info = z.getinfo("word/document.xml")
+            if info.file_size > DOCX_MAX_XML_BYTES:
+                return None, "DOCX 正文体积过大，已跳过"
+            with z.open(info) as fh:
+                xml_content = fh.read(DOCX_MAX_XML_BYTES + 1)
+        if len(xml_content) > DOCX_MAX_XML_BYTES:
+            return None, "DOCX 正文体积过大，已跳过"
+        raw_upper = xml_content.upper()
+        if b"<!DOCTYPE" in raw_upper or b"<!ENTITY" in raw_upper:
+            return None, "DOCX 含有不允许的 XML 实体声明，已拒绝解析"
+        root = ET.fromstring(xml_content)
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        lines: list[str] = []
+        used = 0
+        truncated = False
+
+        def _add_line(line: str) -> None:
+            nonlocal used, truncated
+            if truncated or not line:
+                return
+            left = limit - used
+            if left <= 0:
+                truncated = True
+                return
+            if len(line) > left:
+                lines.append(line[:left])
+                used = limit
+                truncated = True
+                return
+            lines.append(line)
+            used += len(line) + 1
+            if used >= limit:
+                truncated = True
+
+        body = root.find("w:body", ns)
+        nodes = list(body) if body is not None else root.findall(".//w:p", ns)
+        for node in nodes:
+            if truncated:
+                break
+            tag = node.tag.rsplit("}", 1)[-1]
+            if tag == "p":
+                line = "".join(
+                    (t.text or "") for t in node.findall(".//w:t", ns)
+                ).strip()
+                _add_line(line)
+            elif tag == "tbl":
+                for tr in node.findall(".//w:tr", ns):
+                    if truncated:
+                        break
+                    cells: list[str] = []
+                    for tc in tr.findall("w:tc", ns):
+                        cell = "".join(
+                            (t.text or "") for t in tc.findall(".//w:t", ns)
+                        ).strip()
+                        cells.append(cell)
+                    while cells and not cells[-1]:
+                        cells.pop()
+                    if any(cells):
+                        _add_line(" | ".join(cells))
+        text = "\n".join(lines).strip()
+        if not text:
+            return None, "DOCX 未提取到文本内容"
+        if truncated:
+            text += "\n…（内容过长，已截断）"
+        return text, ""
+    except Exception as e:
+        return None, f"DOCX 解析失败: {type(e).__name__}"
+
+
+def extract_ref_content(
+    token: str,
+    *,
+    budget_chars: int = 100_000,
+    image_max_bytes: int = INLINE_IMAGE_MAX_BYTES,
+) -> dict:
+    """按引用凭证提取可送入 LLM 的文件内容。
+
+    返回 ``{token, name, size, suffix, kind, text, images, note}``：
+    - ``text``：提取文本（受 budget_chars 约束，截断处带说明）
+    - ``images``：图片 data URL 列表（≤ image_max_bytes 才内联）
+    - ``note``：无法提取 / 未内联的原因（成功为空串）
+    """
+    budget = max(0, int(budget_chars))
+    rec = None
+    try:
+        if looks_like_file_id(str(token)):
+            rec = get(str(token))
+    except Exception:
+        rec = None
+    path = resolve_ref(str(token))
+    out: dict = {
+        "token": str(token),
+        "name": (rec or {}).get("name") or (path.name if path else str(token)),
+        "size": (rec or {}).get("size") or 0,
+        "suffix": "",
+        "kind": "unavailable",
+        "text": None,
+        "images": [],
+        "note": "",
+    }
+    if path is None:
+        out["note"] = "引用文件不可用（可能已删除或无权限）"
+        return out
+    try:
+        if path.is_dir():
+            out["kind"] = "dataset-dir"
+            out["name"] = path.name
+            out["note"] = "数据集目录，未内联文件内容"
+            return out
+        if not path.is_file():
+            out["note"] = "引用文件不可用（可能已删除或无权限）"
+            return out
+        size = path.stat().st_size
+        suffix = path.suffix.lower()
+        out.update({"size": size, "suffix": suffix})
+
+        if suffix in _IMAGE_EXTS:
+            out["kind"] = "image"
+            data_url = _image_data_url(path, max_bytes=image_max_bytes)
+            if data_url:
+                out["images"] = [data_url]
+            else:
+                out["note"] = (
+                    f"图片较大（{size // 1024}KB），超过 "
+                    f"{max(1, image_max_bytes // (1024 * 1024))}MB 上限，未发送给模型"
+                )
+            return out
+
+        if budget <= 0:
+            out["kind"] = "skipped"
+            out["note"] = "总内容预算已用尽，未展开"
+            return out
+
+        if suffix in _TEXT_PREVIEW_EXTS:
+            out["kind"] = "text"
+            text = read_text_preview(str(token))
+            if text is None:
+                out["note"] = "文件内容读取失败"
+            else:
+                out["text"] = _clip_content(text, budget)
+            return out
+
+        if suffix in _EXCEL_EXTS:
+            out["kind"] = "excel"
+            text, note = _excel_extract(path)
+            if text is None:
+                out["note"] = note or "Excel 内容提取失败"
+            else:
+                out["text"] = _clip_content(text, budget)
+            return out
+
+        if suffix == ".pdf":
+            out["kind"] = "pdf"
+            text, note = _pdf_extract(path, budget)
+            if text is None:
+                out["note"] = note or "PDF 内容提取失败"
+            else:
+                out["text"] = text
+            return out
+
+        if suffix == ".docx":
+            out["kind"] = "docx"
+            text, note = _docx_extract(path)
+            if text is None:
+                out["note"] = note or "DOCX 内容提取失败"
+            else:
+                out["text"] = _clip_content(text, budget)
+            return out
+
+        out["kind"] = "other"
+        if suffix == ".xls":
+            out["note"] = "旧版 .xls 暂不支持，请另存为 .xlsx 后重试"
+        elif suffix == ".doc":
+            out["note"] = "旧版 .doc 暂不支持，请另存为 .docx 后重试"
+        else:
+            out["note"] = f"暂不支持提取 {suffix or '该'} 格式的正文内容"
+        return out
+    except Exception as e:
+        out["note"] = f"内容提取失败: {type(e).__name__}"
+        return out

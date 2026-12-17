@@ -93,3 +93,21 @@ def test_serve_upgrade_probe(monkeypatch):
     serve.deps_installed(Path(sys.executable))
     code = run.call_args.args[0][-1]
     assert "filelock" in code and "httpx" in code
+
+
+def test_serve_file_parse_probe(monkeypatch):
+    run = Mock()
+    monkeypatch.setattr(serve.subprocess, "run", run)
+    serve.file_parse_deps_installed(Path(sys.executable))
+    code = run.call_args.args[0][-1]
+    assert "openpyxl" in code and "pypdf" in code
+
+
+def test_offline_missing_file_parse_deps_warns_not_fails(offline, monkeypatch, capsys):
+    """离线模式缺 openpyxl/pypdf 只警告并降级，不能阻止启动。"""
+    monkeypatch.setattr(serve, "deps_installed", lambda py: True)
+    monkeypatch.setattr(serve, "file_parse_deps_installed", lambda py: False)
+    serve.step_python_deps(Path(sys.executable), skip_tools=True)
+    out = capsys.readouterr().out
+    assert "openpyxl/pypdf" in out
+    assert "跳过工具依赖同步" in out

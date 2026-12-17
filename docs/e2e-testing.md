@@ -2,19 +2,19 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前基线：**2026-12-14，HEAD `ae5d06f`（工具规格澄清改 SSE 流式思考 + Step1 思考面板）**。
+> 当前基线：**2026-12-17，HEAD `1de213d`（PR #30 引用文件注入与 max_tokens 上限：`90869d5` / `b6a15bf` / `1de213d`）**。
 
 ## 0. 当前基线
 
 | 项 | 结果 |
 |---|---|
-| 浏览器/API 用例 | **52 通过 / 0 失败 / 0 跳过** |
-| 路由覆盖 | **169 操作：121 / 121 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
+| 浏览器/API 用例 | **59 通过 / 0 失败 / 0 跳过** |
+| 路由覆盖 | **183 操作：135 / 135 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
 | 工具静态冒烟 | **58 / 58 通过** |
 | 工具执行回归（fast） | **4 通过 / 0 失败**（按需，不阻断） |
-| 生产锚点改动 | 26 处（测试锚点），全部为 `data-testid` |
-| 前端类型检查 | `tsc -b` 17 个既有错误；本轮改动文件 0 新增 |
-| 耗时 | 浏览器约 42 秒；含播种/启动/门禁约 55 秒 |
+| 生产锚点改动 | 28 处（测试锚点），全部为 `data-testid` |
+| 前端类型检查 | `tsc -b --force` 0 错误（基线由 17 降为 0） |
+| 耗时 | 浏览器约 50 秒；含播种/启动/门禁约 2 分钟 |
 
 ## 1. 快速开始
 
@@ -140,7 +140,7 @@ expect_api_consumed(
 
 ### 4.3 路由台账
 
-- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（169 操作；含 V4 版本路由、V5/V6 的 fork/flow 路由、在线工具市场、工具规格流式澄清与对话式纠偏）。
+- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（183 操作；含 V4 版本路由、V5/V6 的 fork/flow 路由、在线工具市场、工具规格流式澄清与对话式纠偏、PR #29 方案装配与 Mission 监控路由）。
 - 台账：`tests/e2e/coverage-manifest.json`；模式 `ui-consume` / `ui-action` / `api` / `excluded`。
 - 运行期记录：浏览器 `page.on("request")` + API 客户端 + 播种/夹具脚本。
 - 门禁：存在 `uncovered` 或未匹配 `/api/**` 请求即失败。
@@ -156,7 +156,7 @@ expect_api_consumed(
 | `04_chat.py` | 假 LLM 流式标记渲染、新会话、停止按钮 |
 | `05_tool_agent_detail.py` | 工具/Agent 名称、规范、代码、状态渲染 |
 | `06_repository.py` | 工具仓库计数与搜索 |
-| `07_settings_users_cron.py` | 管理员设置/用户列表、定时任务视图 |
+| `07_settings_users_cron.py` | 管理员设置/用户列表、定时任务视图；设置页「最大输出 tokens 上限 / 生成模型最大输出 tokens」回显自 `GET /api/config/llm`（`max_tokens` / `gen.max_tokens_override`） |
 | `08_files_tasks.py` | 上传 Markdown → 文件树 → 双击预览内容 |
 | `09_routes_api_read.py` | 只读/分支路由：health、apis、migrate、llm config、task/task-jobs、agent 读/导出、data 读、file、tool 读、chat 平台分支、auth prefs/superuser/act-as-system |
 | `10_routes_api_write.py` | 私有工具注册/保存/标签/表格/workspace/fork/删除；临时数据集注册/删除；文件上传/删除；临时用户管理；临时 cron |
@@ -168,7 +168,9 @@ expect_api_consumed(
 | `16_business_flow.py` | V6 业务流程图接口（步骤/输入输出/异常/调用）与代码流程图（AST 结构、无调用降级、404）；工具/Agent 详情页流程图页签打开、再次点击收起、与代码页签互斥 |
 | `17_fork_sync.py` | V5 fork 三方差异（base/upstream/local）、空/不存在文件校验、本地+上游同时改的冲突与 force 覆盖、Agent 派生线（fork-sync 400/skipped、公共层不落血缘）、强制覆盖二次确认、unknown 归因与重建基准、discard 还原、详情页「上游差异」面板 |
 | `18_spec_refine_sse.py` | 85f3978：编辑器 Step2 文档节点精化 SSE，必须收到 `done` 并渲染「改前/改后」，不得出现「流意外结束」；请求必须携带当前文档全文（`spec_md`） |
-| `19_spec_clarify_chat.py` | 生成前多轮澄清（`clarify-config` 契约、第 1 轮问题渲染、第 2 轮请求带回答案与轮次）；生成后对话式纠偏（`refine-spec-chat` done 后整篇写回、改动说明不入文档）；文档编辑后要点概览按防抖刷新 |
+| `19_spec_clarify_chat.py` | 生成前多轮澄清（`clarify-config` 契约、第 1 轮问题渲染、第 2 轮请求带回答案与轮次）；生成后对话式纠偏（`refine-spec-chat` done 后整篇写回、改动说明不入文档）；文档编辑后要点概览按防抖刷新；Step1 拖入引用文件（OS 文件上传→插入 `[文件: 名称 (f_xxx)]` 标记→`clarify-spec-stream` 请求携带标记且后端把文件内容注入模型；树内拖拽插入可读标记） |
+| `20_workbench_management.py` | 工作台 API 契约：方案 CRUD/校验/启停，Mission 运行总览/列表/outbox/详情/审计/中止（outbox 列表与 abort 仍由本文件做 API 覆盖） |
+| `21_workbench_ui.py` | PR #29 浏览器 UI：方案装配（预置方案列表→自动打开首个方案→新建→静态校验失败与通过→保存→刷新读取→更新→启用/停用→确认框删除）；任务监控（临时租户 `mission.db` 种子→运行总览/列表/详情/审计时间轴/补报队列/证据产物/事件类型与执行阶段筛选） |
 | `test_chat_new_session_agent_start.py` | **live** 用例（真实 LLM/天气 Agent），默认排除 |
 
 ## 6. 工具回归
@@ -180,13 +182,13 @@ expect_api_consumed(
 
 ## 7. 生产代码锚点改动
 
-结构化清单：`tests/e2e/production-changes.json`（26 处）。
+结构化清单：`tests/e2e/production-changes.json`（28 处）。
 
 | 文件 | 锚点/改动 |
 |---|---|
 | `layouts/MainLayout.tsx` | `main-layout` |
 | `topbar/LoginDialog.tsx` | `login-dialog/username/password/submit/error` |
-| `topbar/TopBar.tsx` | `topbar-login`、`user-menu`、`logout-button`、`open-settings`、`open-users` |
+| `topbar/TopBar.tsx` | `topbar-login`、`user-menu`、`logout-button`、`open-settings`、`open-users`、`open-orchestration`、`open-task-monitor` |
 | `left-panel/LeftPanel.tsx` | `left-tab-files/resources` |
 | `left-panel/ResourceBrowser.tsx` | `resource-browser`、分区/计数/资源行、`cron-jobs-entry` |
 | `left-panel/WorkspaceFileTree.tsx` | `file-tree`、`file-node-{name}` |
@@ -208,10 +210,11 @@ expect_api_consumed(
 | `center-panel/SettingsView.tsx` | `settings-view`（两种权限分支） |
 | `center-panel/UsersView.tsx` | `users-view`（两种权限分支） |
 | `center-panel/CronJobsView.tsx` | `cron-jobs-view` |
-| `center-panel/TaskMonitorView.tsx` | `task-monitor-view`（外层无语义 div） |
+| `center-panel/TaskMonitorView.tsx` | `task-monitor-view`（PR #29 起为真实任务监控页根容器） |
+| `center-panel/OrchestrationView.tsx` | `orchestration-view`（方案装配页根容器） |
 | `center-panel/FilePreviewView.tsx` | `file-preview` |
 
-约束：只新增 `data-testid`；结构变化仅两处无语义包裹 div（`TaskMonitorView`、工具详情的业务流程页签），不影响布局。未修改任何事件、请求、接口结构。
+约束：只新增 `data-testid`；当前锚点均在根容器/元素属性上，不影响布局。未修改任何事件、请求、接口结构。
 
 ## 8. 故障注入自证
 
@@ -228,15 +231,19 @@ expect_api_consumed(
 页面可见文本摘要：E2E 数据集 正在读取文件列表…
 ```
 
-4. 恢复代码后全量通过（当时基线 31/31；当前基线 41/41）。
+4. 恢复代码后全量通过（当时基线 31/31；当前基线 59/59）。
 
 ## 9. 已知限制
 
-- `tsc -b` 仍有 17 个既有类型错误，`npm run build` 会失败；E2E 默认使用 Vite dev，不修这些错误（本轮新增锚点文件无新增错误）。
-- `pytest -q -m unit` 在本机为 218 通过 / 1 失败：`test_symlink_escape_rejected` 需要 Windows 符号链接特权（`WinError 1314`），属于环境限制，与 E2E 改造无关。
+- `tsc -b --force` 为 0 个类型错误（原 17 个既有错误已随基线收敛）；E2E 仍默认使用 Vite dev。
+- `pytest -q -m unit` 在本机为 546 通过 / 3 失败 / 5 跳过；3 个失败均非本轮改动回归：
+  - `test_symlink_escape_rejected` 需要 Windows 符号链接特权（`WinError 1314`），属环境限制。
+  - `test_llm_gen_config.py::test_gen_key_falls_back_to_provider_env` 受宿主 `.env` 的真实 `LLM_API_KEY`（默认 provider=deepseek 时经 `_load_dotenv` 注入 `os.environ`）串扰；用 `LLM_API_KEY=` 或 `LLM_PROVIDER=openai` 运行即通过，属既有的测试环境隔离问题。
+  - `test_review_enforce_per_tool.py::test_builtin_tools_have_zero_block_hits`：`batch-ai-bbox-labeling / dataset-prepare / image-quality-cleaner` 命中 `os.replace`、`milkshake-data-analysis` 命中 `os.makedirs` 的既有 block 规则；基线 `ae5d06f` 的规则与工具代码与当前一致，属既有失败。
+- `tests/platform_base` 依赖 Linux 板端运行时，在本机（Windows）整批 skip 4 条。
 - `test_chat_new_session_agent_start.py` 依赖真实 LLM/外网，默认排除；需真实环境时单独运行：
   `.\venv\Scripts\python.exe -m pytest tests/e2e/test_chat_new_session_agent_start.py -q --run-e2e -m e2e_live`。
-- `TaskMonitorView` 是占位组件（16 行），只验证占位渲染，不验证 DAG。
+- `TaskMonitorView` 的工作台模式只能只读查看已落盘的 `mission.db`（发令/中止由在线板端宿主处理），UI 用例通过临时租户 home 种子库驱动，未验证真实宿主在线/中止链路。
 - **数据预览请求失败时当前实现会静默显示空态**（`fetch(...).catch(() => setLoading(false))`），没有错误提示；这是产品侧可改进点，E2E 验证成功路径，API 层已覆盖 preview 404，UI 错误态仍待补。
 - **聊天历史附件缺少前端 key 兜底**：`MessageBubble` 使用 `att.id` 作为 key，但后端历史里只持久化 `fileId`，加载带附件的历史时会触发 React “Each child in a list should have a unique key” 警告。当前附件用例会在结束时清掉本次会话避免污染后续用例；产品侧建议改为 `att.id || att.fileId || ...`。
 - 工具执行回归只覆盖 4 个低依赖 fast 工具；重工具需要独立 venv/数据/外网，登记为 excluded。
@@ -294,3 +301,23 @@ expect_api_consumed(
 - 假 LLM 新增确定性规则：`E2E_CLARIFY_PROBE`（第 1 轮问题）、`后者覆盖前者`（仅第 2 轮用户内容包含该短语）、`E2E_SPEC_CHAT_PROBE`（整篇纠偏后的完整文档）。
 - 本机 `tsc -b` 为 17 个既有错误（基线由 19 降至 17），本轮改动文件 0 新增。
 - `ae5d06f` 独立复核：`route_inventory.py --check` exit 0（169 操作）；小范围 `--grep clarify` 5 条全绿；工具 fast 4/4；全量 52 通过 / 0 失败 / 121 覆盖。首轮全量出现过一次 `test_17` 的 DELETE fork 500，按后端日志归因为沙箱 safe-delete 偶发（见第 9 节），单条重跑与二次全量均绿。
+
+## 13. 2026-12-17 全量回归（PR #29 onboard 工作台 + PR #30 引用文件注入/max_tokens 改动）
+
+| 项 | 验证方式 | 结果 |
+|---|---|---|
+| 方案装配 UI（`OrchestrationView`） | `test_21`：预置方案 → 打开「方案装配」断言 `GET /api/schemes` 与 `GET /api/schemes/{id}` 回填列表与表单 → 新建 → 静态校验失败原因渲染 → 添加角色绑定 Agent → 校验通过 → 保存（断言 POST 载荷 scheme_id/name/trigger_types/agent_id/enabled）→ 刷新 → 改名保存（PUT，再 API 回读持久化）→ 启用/停用（开关 aria-checked 与 API 状态一致）→ 确认框删除 | 通过 |
+| 任务监控 UI（`TaskMonitorView`） | `test_21`：临时租户 home 写入 `mission.db` / `mission_audit.db`（mission/authority/outbox/artifact/2 条审计）→ 打开「任务监控」断言运行总览字段（控制权/代次/待报/转人工/宿主离线提示）、任务列表行、详情头部、审计事件 details、补报队列、证据产物；筛选事件类型与执行阶段（空态/恢复）、关闭自动刷新；`finally` 删除并恢复临时库 | 通过 |
+| 设置页 max_tokens 字段（PR #30） | `test_07`：`GET /api/config/llm` 返回 `max_tokens` 与 `gen.max_tokens_override`，断言两个输入框数值回显与 `LLM_MAX_TOKENS` / `LLM_GEN_MAX_TOKENS` 提示渲染；`POST /api/config/llm` 仍排除（会改写仓库 `.env`） | 通过 |
+| Step1 引用文件（PR #30） | `test_19`：OS 拖入 CSV → `POST /api/file/upload` → 插入 `[文件: e2e-ref.csv (f_xxx)]` → `clarify-spec-stream` 请求体含标记 → 后端提取文件内容注入模型 → 假 LLM 规则只在文件内容命中 `E2E_REF_SHEET_MARKER` 时返回 `E2E_CLARIFY_REF_Q1`（渲染问题卡片+思考面板 E2E_CLARIFY_REF_THINK）；树内拖拽文件节点插入可读标记；`finally` 删除工具与上传文件 | 通过 |
+| 引用文件提取 / prompt 注入 / 视觉兜底 / max_tokens 钳制 | PR #30 新增/改动单测与 API 测试：`tests/test_file_content_extract.py`、`tests/test_tool_file_refs.py`、`tests/test_llm_max_tokens.py`、`tests/api/test_tool_stream_api.py` 两个引用注入用例、`tests/unit/test_offline_dependency_policy.py` 文件解析依赖探测 | 74 条相关用例通过 |
+| 台账修正 | 12 条工作台路由由 `api` 改为真实驱动页面：方案 8 条（列表/详情 `ui-consume`，创建/更新/校验/启用/停用/删除 `ui-action`）、Mission 4 条（总览/列表/详情/审计 `ui-consume`）；`GET /api/missions/outbox` 与 `POST /api/missions/{mission_id}/abort` 无页面调用，保留 `api`（`test_20`） | 135/135 |
+
+补充：
+
+- 路由台账 `route_inventory.py --check` exit 0（183 操作）；全量 `run_e2e.py`：59 通过 / 0 失败 / 0 跳过，路由覆盖 135/135（100%），未匹配请求 0，工具静态 58/58，工具 fast 4/4。
+- 假 LLM 新增规则 `E2E_REF_SHEET_MARKER`（`reasoning=E2E_CLARIFY_REF_THINK`，问题 `E2E_CLARIFY_REF_Q1`）；规则只匹配文件提取内容，提取断链时问题卡片不会出现。
+- 生产锚点清单补充登记 PR #29 的 `open-orchestration` / `open-task-monitor` / `orchestration-view`，并把 `task-monitor-view` 描述更新为真实页面根容器（26 → 28 处）。
+- 首轮小范围运行 `test_mission_monitor_ui` 失败为测试自身时序问题：同步 Playwright 的 `page.on("response")` 回调只在调用 Playwright API 时派发，纯 `time.sleep` 轮询收集列表看不到后续响应；改为在轮询谓词里 `page.wait_for_timeout(100)` 泵事件后通过，属于测试自身而非产品缺陷。
+- 本轮 `test_17` 未触发沙箱 safe-delete 偶发 500。
+- `tests/e2e/full/test_21_workbench_ui.py` 为新增文件；`python -m ruff check` 对新增/改动用例无告警。

@@ -289,6 +289,46 @@ class _FakeRequest:
         return time.monotonic() - self._started >= self._after
 
 
+async def test_clarify_stream_emits_begin_before_ref_extraction(monkeypatch):
+    """引用提取/转写前先发 begin/status，且提取预算受澄清总时限约束。"""
+    routes = _tool_routes()
+    seen: dict = {}
+
+    async def _slow_ctx(description, *, timeout=0.0, **kwargs):
+        seen["timeout"] = timeout
+        await asyncio.sleep(0.05)
+        return {
+            "tokens": ["f_a2e7d7637df8"],
+            "text_block": "【用户引用的文件 1】x.csv（f_a2e7d7637df8）\n指标",
+            "text_corpus": "【用户引用的文件 1】x.csv（f_a2e7d7637df8）\n指标",
+            "image_urls": [], "has_refs": True, "has_material": True,
+        }
+
+    monkeypatch.setattr(routes, "build_file_ref_context", _slow_ctx)
+    monkeypatch.setattr(routes, "_tool_clarify_timeout", lambda: 2.0)
+    from app.api.schemas.tool_schemas import ClarifyToolSpecRequest
+
+    req = ClarifyToolSpecRequest(
+        description="按 [文件: x.csv (f_a2e7d7637df8)] 设计工具"
+    )
+    gen = routes._clarify_spec_events(_FakeRequest(999), req, stream=True)
+    started = time.perf_counter()
+    first = await gen.__anext__()
+    elapsed = time.perf_counter() - started
+    assert first["event"] == "begin"
+    assert elapsed < 0.1, f"begin 不应等待引用提取: {elapsed}"
+
+    second = await gen.__anext__()
+    assert second["event"] == "status"
+    assert "正在读取引用文件内容" in second["data"]["message"]
+
+    third = await gen.__anext__()
+    assert third["event"] == "status"
+    assert "已读取引用文件内容" in third["data"]["message"]
+    await gen.aclose()
+    assert 0 < seen["timeout"] <= 0.65, seen
+
+
 def test_clarify_config_endpoint(client, monkeypatch):
     monkeypatch.setenv("TOOL_CLARIFY_TIMEOUT", "42")
     res = client.get("/api/tool/clarify-config")

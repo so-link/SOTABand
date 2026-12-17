@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator
@@ -9,6 +10,46 @@ from typing import AsyncGenerator
 from openai import AsyncOpenAI
 
 from config.settings import LLMConfig, settings
+
+logger = logging.getLogger(__name__)
+
+# 已记录过的钳制告警键：(model, requested, effective)。同一组合每进程只打一次，
+# 避免交互 Agent 流式/高频调用刷屏。
+_LOGGED_CLAMPS: set[tuple[str, int, int]] = set()
+
+
+def _effective_max_tokens(cfg: LLMConfig, kwargs: dict) -> int:
+    """计算实际发送给模型的 max_tokens，统一钳制到 cfg.max_tokens 上限。
+
+    调用点通常按云端大模型硬编码 100000 / 32000 等预算；本地小上下文模型
+    （如 vLLM max_model_len=16384）要求 max_tokens <= max_model_len，否则
+    服务端直接拒绝。因此这里在唯一出口取 ``min(请求值, 配置上限)``；
+    小于上限的请求保持原值，钳制时按 (model, requested, effective) 只记一次告警。
+    """
+    raw = kwargs.get("max_tokens")
+    try:
+        limit = int(getattr(cfg, "max_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    if raw is None:
+        raw = limit
+    try:
+        requested = int(raw)
+    except (TypeError, ValueError):
+        requested = limit
+    if requested <= 0:
+        requested = limit if limit > 0 else 1
+    if limit > 0 and requested > limit:
+        model = str(getattr(cfg, "model", "") or "")
+        key = (model, requested, limit)
+        if key not in _LOGGED_CLAMPS:
+            _LOGGED_CLAMPS.add(key)
+            logger.warning(
+                "请求的 max_tokens=%d 超过配置上限 %d（model=%s），已按上限发送",
+                requested, limit, model or "<unknown>",
+            )
+        return limit
+    return requested
 
 
 def _parse_tool_calls(raw, stream_shape: bool = False) -> list[dict]:
@@ -219,7 +260,7 @@ class OpenAICompatibleClient(LLMClient):
                 model=cfg.model,
                 messages=messages,
                 stream=True,
-                max_tokens=kwargs.get("max_tokens", cfg.max_tokens),
+                max_tokens=_effective_max_tokens(cfg, kwargs),
                 temperature=kwargs.get("temperature", cfg.temperature),
                 timeout=cfg.timeout,
                 stream_options={"include_usage": True},
@@ -285,7 +326,7 @@ class OpenAICompatibleClient(LLMClient):
                 model=cfg.model,
                 messages=messages,
                 stream=False,
-                max_tokens=kwargs.get("max_tokens", cfg.max_tokens),
+                max_tokens=_effective_max_tokens(cfg, kwargs),
                 temperature=kwargs.get("temperature", cfg.temperature),
                 timeout=kwargs.get("timeout", cfg.timeout),
                 **self._tool_kwargs(tools, tool_choice),
@@ -318,7 +359,7 @@ class OpenAICompatibleClient(LLMClient):
                 model=cfg.model,
                 messages=messages,
                 stream=True,
-                max_tokens=kwargs.get("max_tokens", cfg.max_tokens),
+                max_tokens=_effective_max_tokens(cfg, kwargs),
                 temperature=kwargs.get("temperature", cfg.temperature),
                 timeout=cfg.timeout,
                 stream_options={"include_usage": True},
@@ -383,7 +424,7 @@ class OpenAICompatibleClient(LLMClient):
                 "model": cfg.model,
                 "messages": messages,
                 "stream": False,
-                "max_tokens": kwargs.get("max_tokens", cfg.max_tokens),
+                "max_tokens": _effective_max_tokens(cfg, kwargs),
                 "temperature": kwargs.get("temperature", cfg.temperature),
                 "timeout": kwargs.get("timeout", cfg.timeout),
             }
