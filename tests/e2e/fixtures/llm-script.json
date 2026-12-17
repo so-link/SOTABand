@@ -6,6 +6,11 @@
   "default": "E2E_REPLY_{{nonce}}",
   "rules": [
     {
+      "match": "E2E_REF_SHEET_MARKER",
+      "reasoning": "E2E_CLARIFY_REF_THINK：已读取引用文件中的权重表，按表头与样例判断需求还缺输出形态。",
+      "response": "{\"coverage\": {\"input_source\": {\"covered\": false, \"evidence\": \"\"}, \"parameters\": {\"covered\": false, \"evidence\": \"\"}, \"output\": {\"covered\": false, \"evidence\": \"\"}, \"domain\": {\"covered\": false, \"evidence\": \"\"}, \"modes\": {\"covered\": true, \"na\": true, \"reason\": \"单模式\"}}, \"questions\": [{\"id\": \"q1\", \"dimension\": \"parameters\", \"question\": \"E2E_CLARIFY_REF_Q1：引用表格中的权重列是否作为固定参数？\", \"why\": \"引用文件已给出权重表\", \"options\": [\"固定权重\", \"可选权重\"], \"allow_custom\": true}]}"
+    },
+    {
       "match": "E2E_SPEC_CHAT_PROBE",
       "response": "<!-- 改动说明: E2E 已把功能概述改成固定值 42 -->\n# E2E 对话纠偏工具\n\n## 功能概述\n\n返回固定值 42。\n\n## 输入规范\n\n| 参数名 | 类型 | 必填 | 默认值 | 说明 |\n| --- | --- | --- | --- | --- |\n| x | float | 否 | 1 | 输入值 |\n\n## 输出规范\n\n返回固定值。\n\n## 依赖环境\n\n无第三方依赖。\n\n## 运行机制\n\n直接返回。\n"
     },
