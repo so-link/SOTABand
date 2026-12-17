@@ -110,8 +110,14 @@ class FakeLLM:
         # 不同路由对 chat 的调用方式不一致（有的 await，有的直接取返回值），
         # 用一个开关切换形态，避免为每个路由写一套假客户端。
         self.async_chat = async_chat
+        # 最近一次收到的 messages，供引用文件注入类用例断言
+        self.last_messages = None
+        # 每次 LLM 调用的 messages（生成规范后还有一次标签调用，避免被覆盖）
+        self.message_calls: list[list] = []
 
     def chat(self, messages, **kwargs):
+        self.last_messages = messages
+        self.message_calls.append(messages)
         if self.async_chat:
             async def _coro():
                 return self.reply
@@ -119,10 +125,14 @@ class FakeLLM:
         return self.reply
 
     async def chat_stream(self, messages, **kwargs):
+        self.last_messages = messages
+        self.message_calls.append(messages)
         for piece in ("固定", "流式", "输出"):
             yield {"type": "delta", "token": piece}
 
     async def chat_stream_events(self, messages, **kwargs):
+        self.last_messages = messages
+        self.message_calls.append(messages)
         yield ("reasoning", "正在分析需求")
         for i in range(0, len(self.spec), 40):
             yield ("delta", self.spec[i:i + 40])

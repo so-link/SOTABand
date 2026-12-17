@@ -14,8 +14,15 @@ import { Badge } from '@/components/ui/badge'
 import { Card, CardBody } from '@/components/ui/card'
 
 import { useUIStore } from '@/stores/ui-store'
+import { useAuthStore } from '@/stores/auth-store'
 import { useResourceStore } from '@/stores/resource-store'
 import { useToolEditorStore, DRAFT_TOOL_ID, singleTestOnly } from '@/stores/tool-editor-store'
+import {
+  extractDraggedPayload,
+  formatFileRefMarker,
+  isValidRefToken,
+  uploadDroppedOsFiles,
+} from '@/lib/file-dnd'
 import { useTabIndent } from '@/hooks/use-tab-indent'
 import { useSaveShortcut } from '@/hooks/use-save-shortcut'
 import { useStickToBottom } from '@/hooks/use-stick-to-bottom'
@@ -287,6 +294,15 @@ function Step1() {
   const [ddPos, setDdPos] = useState({ top: 0, left: 0 })
   const [trigger, setTrigger] = useState<'@' | '$'>('@')
   const [tRange, setTRange] = useState({ start: 0, end: 0 })
+  const [isRefUploading, setIsRefUploading] = useState(false)
+
+  // 拖拽源 WorkspaceFileTree 会写全局 dragKind；ChatView 与本视图互斥挂载，
+  // 这里补一份 dragend 清理，避免拖拽态残留到聊天区遮罩。
+  useEffect(() => {
+    const clear = () => useUIStore.getState().setDragKind(null)
+    window.addEventListener('dragend', clear)
+    return () => window.removeEventListener('dragend', clear)
+  }, [])
 
   useEffect(() => {
     // 读取后端澄清超时配置，前端按「配置 + 30s」设置兜底；失败沿用默认值
@@ -365,6 +381,68 @@ function Step1() {
     else if (e.key === 'Escape') { e.preventDefault(); setShow(false) }
   }
 
+  // 在需求描述光标处插入可读的文件引用标记（凭证随文本保存，后端生成时解析内容）
+  const insertRefMarker = (marker: string, pos?: { start: number; end: number }) => {
+    const state = useToolEditorStore.getState()
+    const cur = state.description
+    const start = pos ? Math.min(Math.max(0, pos.start), cur.length) : cur.length
+    const end = pos ? Math.min(Math.max(start, pos.end), cur.length) : cur.length
+    const prefix = start > 0 && !/\s/.test(cur[start - 1]) ? ' ' : ''
+    const inserted = `${prefix}${marker} `
+    const newVal = cur.slice(0, start) + inserted + cur.slice(end)
+    const newPos = start + inserted.length
+    state.setDescription(newVal)
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current
+      if (ta) { ta.focus(); ta.setSelectionRange(newPos, newPos) }
+    })
+  }
+
+  const handleDescDragOver = (e: React.DragEvent<HTMLTextAreaElement>) => {
+    // dragover 必须 preventDefault，否则 drop 不触发；drop 内再区分是否接管
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+  }
+
+  const handleDescDrop = (e: React.DragEvent<HTMLTextAreaElement>) => {
+    const busy = isClarifying || isGenerating
+    const ta = textareaRef.current
+    const pos = {
+      start: ta ? ta.selectionStart : description.length,
+      end: ta ? ta.selectionEnd : description.length,
+    }
+
+    // 1) 「我的文件」树内文件/数据集节点：有效凭证才接管，普通文本拖动保留原生行为
+    const payload = extractDraggedPayload(e)
+    if (payload.node && payload.token && isValidRefToken(payload.token)) {
+      e.preventDefault()
+      useUIStore.getState().setDragKind(null)
+      if (busy) return
+      insertRefMarker(formatFileRefMarker(payload.node, payload.kind ?? 'file', payload.token), pos)
+      return
+    }
+
+    // 2) OS 文件拖入：先上传进「我的文件」，再插入引用标记（与聊天拖入一致）
+    const files = e.dataTransfer.files
+    if (files && files.length > 0) {
+      e.preventDefault()
+      useUIStore.getState().setDragKind(null)
+      if (busy) return
+      if (!useAuthStore.getState().requireLogin()) return
+      setIsRefUploading(true)
+      void uploadDroppedOsFiles(files)
+        .then((added) => {
+          if (!added.length) return
+          const markers = added.map((n) => `[文件: ${n.name} (${n.fileId})]`).join(' ')
+          insertRefMarker(markers, pos)
+        })
+        .catch(() => { /* 上传失败由文件树 store 提示，这里不重复报错 */ })
+        .finally(() => setIsRefUploading(false))
+      return
+    }
+    // 3) 其他情况（如拖入选中文本）：不 preventDefault，走浏览器原生文本拖放
+  }
+
   // 当前触发符对应的列表与状态
   const acSrc = trigger === '@' ? apiItems : toolItems
   const acState = trigger === '@' ? apiState : toolState
@@ -378,10 +456,18 @@ function Step1() {
       <h3 className="text-lg font-semibold text-maia-text-heading mb-2">Step 1: 描述工具需求</h3>
       <p className="text-sm text-maia-text-secondary mb-4">
         用自然语言描述你需要什么工具。输入 <code className="text-maia-accent bg-maia-accent/5 px-1 rounded">@</code> 引用系统 API，输入 <code className="text-maia-accent bg-maia-accent/5 px-1 rounded">$</code> 引用注册工具。
+        也可以从左侧「我的文件」拖入参考文件（表格 / PDF / 文档会提取内容，图片会交由视觉模型识别）。
       </p>
       <textarea ref={textareaRef} value={description} onChange={handleChange} onKeyDown={handleKeyDown}
+        onDragOver={handleDescDragOver} onDrop={handleDescDrop}
         placeholder='例如: "我需要一个EEG带通滤波器，支持delta/theta/alpha/beta/gamma频段，Butterworth滤波器，输入EDF文件，输出滤波后的EDF文件"'
         rows={15} className="w-full rounded-lg border border-maia-border bg-maia-surface px-4 py-3 text-[13px] outline-none resize-none focus:border-maia-accent/40 placeholder:text-maia-text-muted" />
+      {isRefUploading && (
+        <div className="mt-1 flex items-center gap-1.5 text-[12px] text-maia-text-muted">
+          <Loader2 className="h-3 w-3 animate-spin" />
+          正在上传并添加引用文件…
+        </div>
+      )}
       
       {/* 参考代码输入 */}
       <div className="mt-3">

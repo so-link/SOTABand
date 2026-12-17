@@ -401,3 +401,52 @@ def _lookup_catalog_caps(provider: str | None, model: str) -> list[str] | None:
 def _lookup_capabilities(provider: str | None, model: str) -> list[str]:
     """优先用目录标注，目录没有则按命名推断"""
     return _lookup_catalog_caps(provider, model) or infer_capabilities(model)
+
+
+# ── 模型级视觉能力（与上面服务商级 capabilities 区分）──────────────
+# 静态目录的 capabilities 是服务商级：deepseek 因 flash 支持图像而整体标了
+# vision，直接拿它判断 v4-pro 会误判为可看图（见 _lookup_catalog_caps 注释）。
+# 这里单列已知的视觉模型，未命中时再用模型命名启发式兜底。
+_VISION_MODELS: dict[str, list[str]] = {
+    "deepseek": ["deepseek-flash"],
+    "openai": ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini"],
+    "doubao": ["doubao-vision-pro-32k"],
+    "zhipu": ["glm-4v-plus", "glm-4.5v"],
+    "qwen": ["qwen-vl-max", "qwen2.5-vl-72b-instruct"],
+    "siliconflow": [
+        "Qwen/Qwen2.5-VL-72B-Instruct",
+        "Pro/Qwen/Qwen2.5-VL-7B-Instruct",
+    ],
+    "mimo": ["mimo-v2.5", "mimo-v2.5-pro", "MiMo-V2.5", "MiMo-V2.5-Pro"],
+}
+
+
+def model_supports_vision(provider: str | None, model: str | None) -> bool:
+    """判断指定服务商/模型是否支持图像输入（模型级，不依赖服务商级能力）。"""
+    m = (model or "").strip()
+    if not m:
+        return False
+    m_lower = m.lower()
+    p = (provider or "").strip().lower()
+    cands = list(_VISION_MODELS.get(p, []))
+    if not p:
+        for models in _VISION_MODELS.values():
+            cands.extend(models)
+    if any(c.lower() == m_lower for c in cands):
+        return True
+    return CAP_VISION in infer_capabilities(m)
+
+
+def pick_vision_model(provider: str | None) -> str | None:
+    """为指定服务商挑一个视觉模型（当前生成模型不支持看图时的转写兜底）。"""
+    p = (provider or "").strip().lower()
+    if not p:
+        return None
+    for cand in _VISION_MODELS.get(p, []):
+        if cand:
+            return cand
+    meta = _PROVIDER_META.get(p, {})
+    for m in meta.get("models", []):
+        if CAP_VISION in infer_capabilities(m):
+            return m
+    return None

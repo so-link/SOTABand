@@ -581,18 +581,15 @@ async def create_tool(args: CreateToolArgs, ctx: CallContext) -> dict:
     if not desc:
         return {"error": "工具需求描述不能为空"}
     await ctx.progress({"type": "tool-gen", "step": "spec", "message": "正在生成工具规格…"})
-    user_content = desc
-    if args.reference_code.strip():
-        user_content += (
-            "\n\n---\n以下为用户提供的参考代码，请完整复制到生成的 MD 文档中"
-            "「5. 运行机制」部分（用 ```python 代码块包裹）：\n\n"
-            f"```python\n{args.reference_code.strip()}\n```\n"
-        )
+    ref_ctx = await tool_routes.build_file_ref_context(desc)
+    user_content = tool_routes.build_spec_user_content(
+        desc, args.reference_code, ref_ctx)
     spec_md = await _collect_stream(tool_routes.llm.chat_stream_events(
         messages=[
             {"role": "system", "content": tool_routes.SPEC_PROMPT.replace(
                 "{日期}", datetime.now().strftime("%Y-%m-%d"))},
-            {"role": "user", "content": user_content},
+            {"role": "user", "content": tool_routes._user_message_content(
+                user_content, ref_ctx.get("image_urls"))},
         ],
         temperature=0.3, max_tokens=100000,
     ))

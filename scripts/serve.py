@@ -169,16 +169,33 @@ def step_pip_config(py: Path, mirror: str | None):
             info("⚠ 无法访问 pypi.org，若安装失败请重跑并加: --mirror https://pypi.tuna.tsinghua.edu.cn/simple")
 
 
-def deps_installed(py: Path) -> bool:
-    """用目标解释器探测后端依赖是否已装（存在性探测，不真实 import）"""
+_CORE_PY_MODULES = ("fastapi", "uvicorn", "openai", "filelock", "httpx")
+# 需求描述引用文件提取用（Excel / PDF）；缺失时功能降级为文字说明，不阻塞启动
+_FILE_PARSE_PY_MODULES = ("openpyxl", "pypdf")
+
+
+def _modules_installed(py: Path, modules: tuple[str, ...]) -> bool:
+    """用目标解释器探测模块是否已装（存在性探测，不真实 import）"""
     code = (
         "import importlib.util, sys; "
-        "sys.exit(0 if all(importlib.util.find_spec(m) for m in ('fastapi', 'uvicorn', 'openai', 'filelock', 'httpx')) else 1)"
+        f"sys.exit(0 if all(importlib.util.find_spec(m) for m in {modules!r}) else 1)"
     )
     try:
-        return subprocess.run([str(py), "-c", code], capture_output=True, timeout=30, check=False).returncode == 0
+        return subprocess.run(
+            [str(py), "-c", code], capture_output=True, timeout=30, check=False
+        ).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def deps_installed(py: Path) -> bool:
+    """用目标解释器探测后端核心依赖是否已装（存在性探测，不真实 import）"""
+    return _modules_installed(py, _CORE_PY_MODULES)
+
+
+def file_parse_deps_installed(py: Path) -> bool:
+    """探测引用文件内容提取依赖（openpyxl / pypdf）是否已装"""
+    return _modules_installed(py, _FILE_PARSE_PY_MODULES)
 
 
 def step_python_deps(py: Path, skip_tools: bool, mirror: str = ""):
@@ -186,12 +203,14 @@ def step_python_deps(py: Path, skip_tools: bool, mirror: str = ""):
     if not _install_allowed():
         if not deps_installed(py):
             fail("禁止在线安装，项目依赖未就绪，请预装依赖")
+        if not file_parse_deps_installed(py):
+            info("⚠ 缺少 openpyxl/pypdf：引用文件（Excel/PDF）内容提取暂不可用，其余功能不受影响")
         info("禁止在线安装，沿用预装环境，跳过工具依赖同步")
         return
     from core.resource.deps import _check_install_allowed, ensure_uv, uv_env
     uv = ensure_uv(str(py), mirror=mirror or "")
     ok(f"uv 就绪: {uv}")
-    if deps_installed(py):
+    if deps_installed(py) and file_parse_deps_installed(py):
         ok("Python 依赖已安装（跳过安装）")
     else:
         info("安装 Python 依赖（uv pip install -e '.[dev]'）...")
