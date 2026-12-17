@@ -389,6 +389,8 @@ INLINE_IMAGE_MAX_BYTES = 2 * 1024 * 1024
 EXCEL_MAX_SHEETS = 5
 EXCEL_MAX_ROWS = 20
 PDF_MAX_PAGES = 30
+DOCX_MAX_XML_BYTES = 8 * 1024 * 1024
+DOCX_MAX_TEXT_CHARS = 200_000
 
 
 def resolve_ref(token: str) -> Path | None:
@@ -614,8 +616,12 @@ def _pdf_extract(path: Path, budget: int) -> tuple[str | None, str]:
         return None, f"PDF 解析失败: {type(e).__name__}"
 
 
-def _docx_extract(path: Path) -> tuple[str | None, str]:
-    """用标准库（zipfile + XML）提取 docx 段落与表格文本。"""
+def _docx_extract(path: Path, limit: int = DOCX_MAX_TEXT_CHARS) -> tuple[str | None, str]:
+    """用标准库（zipfile + XML）提取 docx 段落与表格文本。
+
+    增加解压体积、XML 实体声明与输出字符上限，防止恶意 zip 炸弹 /
+    XML 膨胀耗尽共享后端进程内存。
+    """
     try:
         import zipfile
         from xml.etree import ElementTree as ET
@@ -623,22 +629,55 @@ def _docx_extract(path: Path) -> tuple[str | None, str]:
         with zipfile.ZipFile(path) as z:
             if "word/document.xml" not in z.namelist():
                 return None, "DOCX 缺少正文内容"
-            xml_content = z.read("word/document.xml")
+            info = z.getinfo("word/document.xml")
+            if info.file_size > DOCX_MAX_XML_BYTES:
+                return None, "DOCX 正文体积过大，已跳过"
+            with z.open(info) as fh:
+                xml_content = fh.read(DOCX_MAX_XML_BYTES + 1)
+        if len(xml_content) > DOCX_MAX_XML_BYTES:
+            return None, "DOCX 正文体积过大，已跳过"
+        raw_upper = xml_content.upper()
+        if b"<!DOCTYPE" in raw_upper or b"<!ENTITY" in raw_upper:
+            return None, "DOCX 含有不允许的 XML 实体声明，已拒绝解析"
         root = ET.fromstring(xml_content)
         ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
         lines: list[str] = []
+        used = 0
+        truncated = False
+
+        def _add_line(line: str) -> None:
+            nonlocal used, truncated
+            if truncated or not line:
+                return
+            left = limit - used
+            if left <= 0:
+                truncated = True
+                return
+            if len(line) > left:
+                lines.append(line[:left])
+                used = limit
+                truncated = True
+                return
+            lines.append(line)
+            used += len(line) + 1
+            if used >= limit:
+                truncated = True
+
         body = root.find("w:body", ns)
         nodes = list(body) if body is not None else root.findall(".//w:p", ns)
         for node in nodes:
+            if truncated:
+                break
             tag = node.tag.rsplit("}", 1)[-1]
             if tag == "p":
                 line = "".join(
                     (t.text or "") for t in node.findall(".//w:t", ns)
                 ).strip()
-                if line:
-                    lines.append(line)
+                _add_line(line)
             elif tag == "tbl":
                 for tr in node.findall(".//w:tr", ns):
+                    if truncated:
+                        break
                     cells: list[str] = []
                     for tc in tr.findall("w:tc", ns):
                         cell = "".join(
@@ -648,10 +687,12 @@ def _docx_extract(path: Path) -> tuple[str | None, str]:
                     while cells and not cells[-1]:
                         cells.pop()
                     if any(cells):
-                        lines.append(" | ".join(cells))
+                        _add_line(" | ".join(cells))
         text = "\n".join(lines).strip()
         if not text:
             return None, "DOCX 未提取到文本内容"
+        if truncated:
+            text += "\n…（内容过长，已截断）"
         return text, ""
     except Exception as e:
         return None, f"DOCX 解析失败: {type(e).__name__}"

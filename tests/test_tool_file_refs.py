@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from core import user_files, user_paths
@@ -17,7 +19,11 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(user_paths, "USER_HOME_ROOT", root)
     monkeypatch.delenv("SOTABAND_USER_ID", raising=False)
     user_files._pool.reset()
+    from app.api.routes import tool_routes
+
+    tool_routes._clear_file_ref_cache()
     yield
+    tool_routes._clear_file_ref_cache()
     user_files._pool.reset()
 
 
@@ -99,7 +105,8 @@ async def test_build_file_ref_context_image_direct_and_fallback(monkeypatch):
     ctx = await tr.build_file_ref_context(desc)
     assert len(ctx["image_urls"]) == 1
     assert ctx["image_urls"][0].startswith("data:image/png;base64,")
-    assert ctx["text_corpus"] == ""
+    assert "shot.png" in ctx["text_corpus"]
+    assert "图片已随消息附上" in ctx["text_corpus"]
     assert ctx["has_material"] is True
     assert "图片已随消息附上" in ctx["text_block"]
 
@@ -213,3 +220,130 @@ def test_clarify_user_content_includes_ref_block():
     assert tr._clarify_user_content("按需求做工具", "", None, 1) == (
         "【本轮】第 1 轮 / 最多 3 轮\n\n【用户需求描述】\n按需求做工具"
     )
+
+
+async def test_vision_transcribe_uses_generation_credentials(monkeypatch):
+    """生成模型独立 Key/端点必须透传到视觉转写（LLM_GEN_* 不被 API 自动回退）。"""
+    tr = _tr()
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_API_KEY", "sk-chat")
+    monkeypatch.setenv("LLM_GEN_PROVIDER", "deepseek")
+    monkeypatch.setenv("LLM_GEN_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("LLM_GEN_API_KEY", "sk-gen")
+    monkeypatch.setenv("LLM_GEN_BASE_URL", "https://gen.example/v1")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    route = tr._resolve_vision_route()
+    assert route["provider"] == "deepseek"
+    assert route["vision_model"] == "deepseek-flash"
+    assert route["direct"] is False
+    assert route["api_key"] == "sk-gen"
+    assert route["base_url"] == "https://gen.example/v1"
+
+    captured: dict = {}
+
+    class _FakeClient:
+        async def chat(self, messages, **kwargs):
+            return "表格表头: 指标 权重"
+
+        async def aclose(self):
+            return None
+
+    def _fake_create_llm_client(cfg):
+        captured["cfg"] = cfg
+        return _FakeClient()
+
+    import core.api.implementations.api_llm as api_llm_mod
+
+    monkeypatch.setattr(api_llm_mod, "create_llm_client", _fake_create_llm_client)
+    text, ok = await tr._transcribe_image(
+        "data:image/png;base64,xx", "shot.png",
+        route["provider"], route["vision_model"],
+        api_key=route["api_key"], base_url=route["base_url"],
+    )
+    assert ok is True
+    assert text == "表格表头: 指标 权重"
+    cfg = captured["cfg"]
+    assert cfg.provider == "deepseek"
+    assert cfg.model == "deepseek-flash"
+    assert cfg.api_key == "sk-gen"
+    assert cfg.base_url == "https://gen.example/v1"
+
+
+async def test_bare_id_filename_evidence_accepted():
+    """裸 ID 描述下文件内容只在引用块标题里出现文件名，evidence 引用它不应被降级。"""
+    tr = _tr()
+    rec = _register("bench.csv", "指标,权重\n质检得分,0.4\n".encode())
+    desc = f"按 {rec['file_id']} 做一个评估工具"
+    ctx = await tr.build_file_ref_context(desc)
+    assert ctx["has_material"] is True
+    assert "bench.csv" in ctx["text_corpus"]
+    raw = {dim: {"covered": True, "evidence": "bench.csv"} for dim in tr._CLARIFY_ALL_DIMS}
+    cov = tr._normalize_clarify_coverage(
+        raw, desc, "", [], ctx["text_corpus"], False,
+        has_ref_material=ctx["has_material"],
+    )
+    assert cov["input_source"]["covered"] is True
+
+
+async def test_missing_file_does_not_count_as_material():
+    tr = _tr()
+    ctx = await tr.build_file_ref_context("按 f_000000000000 做工具")
+    assert ctx["has_material"] is False
+    assert ctx["text_corpus"].strip()
+    assert "不可用" in ctx["text_corpus"]
+    assert tr._is_terse_description("做一个工具", "", has_ref_material=ctx["has_material"]) is True
+
+
+async def test_file_ref_context_cache_hit_and_file_change(monkeypatch):
+    tr = _tr()
+    rec = _register("cache.txt", b"hello-cache")
+    calls = {"n": 0}
+    orig = user_files.extract_ref_content
+
+    def _counted(token, **kwargs):
+        calls["n"] += 1
+        return orig(token, **kwargs)
+
+    monkeypatch.setattr(user_files, "extract_ref_content", _counted)
+    desc = f"参考 {rec['file_id']}"
+    ctx1 = await tr.build_file_ref_context(desc)
+    ctx2 = await tr.build_file_ref_context(desc)
+    assert calls["n"] == 1
+    assert ctx1["text_block"] == ctx2["text_block"]
+
+    # 覆盖文件后 mtime/size 指纹变化 → 缓存失效并重新提取
+    p = user_paths.user_home() / "uploads" / "cache.txt"
+    p.write_bytes(b"hello-cache-updated")
+    st = p.stat()
+    import os
+
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    ctx3 = await tr.build_file_ref_context(desc)
+    assert calls["n"] == 2
+    assert "updated" in ctx3["text_block"]
+
+
+async def test_image_transcription_runs_concurrently(monkeypatch):
+    tr = _tr()
+    r1 = _register("a.png", b"\x89PNG\r\n\x1a\n" + b"a" * 16)
+    r2 = _register("b.png", b"\x89PNG\r\n\x1a\n" + b"b" * 16)
+    monkeypatch.setattr(tr, "_resolve_vision_route", lambda: {
+        "provider": "deepseek", "model": "deepseek-v4-pro", "direct": False,
+        "vision_model": "deepseek-flash", "api_key": "sk-test", "base_url": "",
+    })
+    state = {"active": 0, "max": 0}
+
+    async def _fake_transcribe(data_url, name, provider, vision_model, **kwargs):
+        state["active"] += 1
+        state["max"] = max(state["max"], state["active"])
+        await asyncio.sleep(0.05)
+        state["active"] -= 1
+        return (f"转写:{name}", True)
+
+    monkeypatch.setattr(tr, "_transcribe_image", _fake_transcribe)
+    ctx = await tr.build_file_ref_context(f"参考 {r1['file_id']} 和 {r2['file_id']}")
+    assert state["max"] >= 2
+    assert "转写:a.png" in ctx["text_block"]
+    assert "转写:b.png" in ctx["text_block"]
+    assert ctx["has_material"] is True

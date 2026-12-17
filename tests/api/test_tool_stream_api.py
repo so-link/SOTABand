@@ -50,6 +50,7 @@ def test_generate_spec_streams_and_returns_spec(client, monkeypatch, fake_llm):
 
 def test_generate_spec_injects_referenced_file_content(client, monkeypatch, fake_llm):
     routes = _tool_routes()
+    routes._clear_file_ref_cache()
     S.patch_llm(monkeypatch, routes, fake_llm)
     token = "f_a2e7d7637df8"
     monkeypatch.setattr(routes.user_files, "extract_ref_content", lambda tok, **kw: {
@@ -72,6 +73,7 @@ def test_generate_spec_injects_referenced_file_content(client, monkeypatch, fake
 
 def test_clarify_stream_injects_referenced_file_content(client, monkeypatch, fake_llm):
     routes = _tool_routes()
+    routes._clear_file_ref_cache()
     S.patch_llm(monkeypatch, routes, fake_llm)
     token = "f_b3e8c8764aef"
     monkeypatch.setattr(routes.user_files, "extract_ref_content", lambda tok, **kw: {

@@ -2,7 +2,7 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前基线：**2026-12-17，HEAD `9c91265`（PR #29 板端 onboard 工作台 + 本地未提交的引用文件澄清 / max_tokens 上限改动）**。
+> 当前基线：**2026-12-17，HEAD `1de213d`（PR #30 引用文件注入与 max_tokens 上限：`90869d5` / `b6a15bf` / `1de213d`）**。
 
 ## 0. 当前基线
 
@@ -302,15 +302,15 @@ expect_api_consumed(
 - 本机 `tsc -b` 为 17 个既有错误（基线由 19 降至 17），本轮改动文件 0 新增。
 - `ae5d06f` 独立复核：`route_inventory.py --check` exit 0（169 操作）；小范围 `--grep clarify` 5 条全绿；工具 fast 4/4；全量 52 通过 / 0 失败 / 121 覆盖。首轮全量出现过一次 `test_17` 的 DELETE fork 500，按后端日志归因为沙箱 safe-delete 偶发（见第 9 节），单条重跑与二次全量均绿。
 
-## 13. 2026-12-17 全量回归（PR #29 onboard 工作台 + 本地未提交引用文件/max_tokens 改动）
+## 13. 2026-12-17 全量回归（PR #29 onboard 工作台 + PR #30 引用文件注入/max_tokens 改动）
 
 | 项 | 验证方式 | 结果 |
 |---|---|---|
 | 方案装配 UI（`OrchestrationView`） | `test_21`：预置方案 → 打开「方案装配」断言 `GET /api/schemes` 与 `GET /api/schemes/{id}` 回填列表与表单 → 新建 → 静态校验失败原因渲染 → 添加角色绑定 Agent → 校验通过 → 保存（断言 POST 载荷 scheme_id/name/trigger_types/agent_id/enabled）→ 刷新 → 改名保存（PUT，再 API 回读持久化）→ 启用/停用（开关 aria-checked 与 API 状态一致）→ 确认框删除 | 通过 |
 | 任务监控 UI（`TaskMonitorView`） | `test_21`：临时租户 home 写入 `mission.db` / `mission_audit.db`（mission/authority/outbox/artifact/2 条审计）→ 打开「任务监控」断言运行总览字段（控制权/代次/待报/转人工/宿主离线提示）、任务列表行、详情头部、审计事件 details、补报队列、证据产物；筛选事件类型与执行阶段（空态/恢复）、关闭自动刷新；`finally` 删除并恢复临时库 | 通过 |
-| 设置页 max_tokens 字段（本地未提交） | `test_07`：`GET /api/config/llm` 返回 `max_tokens` 与 `gen.max_tokens_override`，断言两个输入框数值回显与 `LLM_MAX_TOKENS` / `LLM_GEN_MAX_TOKENS` 提示渲染；`POST /api/config/llm` 仍排除（会改写仓库 `.env`） | 通过 |
-| Step1 引用文件（本地未提交） | `test_19`：OS 拖入 CSV → `POST /api/file/upload` → 插入 `[文件: e2e-ref.csv (f_xxx)]` → `clarify-spec-stream` 请求体含标记 → 后端提取文件内容注入模型 → 假 LLM 规则只在文件内容命中 `E2E_REF_SHEET_MARKER` 时返回 `E2E_CLARIFY_REF_Q1`（渲染问题卡片+思考面板 E2E_CLARIFY_REF_THINK）；树内拖拽文件节点插入可读标记；`finally` 删除工具与上传文件 | 通过 |
-| 引用文件提取 / prompt 注入 / 视觉兜底 / max_tokens 钳制 | 本地新增/改动单测与 API 测试：`tests/test_file_content_extract.py`、`tests/test_tool_file_refs.py`、`tests/test_llm_max_tokens.py`、`tests/api/test_tool_stream_api.py` 两个引用注入用例、`tests/unit/test_offline_dependency_policy.py` 文件解析依赖探测 | 74 条相关用例通过 |
+| 设置页 max_tokens 字段（PR #30） | `test_07`：`GET /api/config/llm` 返回 `max_tokens` 与 `gen.max_tokens_override`，断言两个输入框数值回显与 `LLM_MAX_TOKENS` / `LLM_GEN_MAX_TOKENS` 提示渲染；`POST /api/config/llm` 仍排除（会改写仓库 `.env`） | 通过 |
+| Step1 引用文件（PR #30） | `test_19`：OS 拖入 CSV → `POST /api/file/upload` → 插入 `[文件: e2e-ref.csv (f_xxx)]` → `clarify-spec-stream` 请求体含标记 → 后端提取文件内容注入模型 → 假 LLM 规则只在文件内容命中 `E2E_REF_SHEET_MARKER` 时返回 `E2E_CLARIFY_REF_Q1`（渲染问题卡片+思考面板 E2E_CLARIFY_REF_THINK）；树内拖拽文件节点插入可读标记；`finally` 删除工具与上传文件 | 通过 |
+| 引用文件提取 / prompt 注入 / 视觉兜底 / max_tokens 钳制 | PR #30 新增/改动单测与 API 测试：`tests/test_file_content_extract.py`、`tests/test_tool_file_refs.py`、`tests/test_llm_max_tokens.py`、`tests/api/test_tool_stream_api.py` 两个引用注入用例、`tests/unit/test_offline_dependency_policy.py` 文件解析依赖探测 | 74 条相关用例通过 |
 | 台账修正 | 12 条工作台路由由 `api` 改为真实驱动页面：方案 8 条（列表/详情 `ui-consume`，创建/更新/校验/启用/停用/删除 `ui-action`）、Mission 4 条（总览/列表/详情/审计 `ui-consume`）；`GET /api/missions/outbox` 与 `POST /api/missions/{mission_id}/abort` 无页面调用，保留 `api`（`test_20`） | 135/135 |
 
 补充：

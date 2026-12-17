@@ -72,18 +72,19 @@ def _write_pdf(path: Path, text: str | None) -> None:
         writer.write(f)
 
 
-def _write_docx(path: Path) -> None:
-    xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-        "<w:body>"
-        "<w:p><w:r><w:t>需求说明</w:t></w:r></w:p>"
-        "<w:tbl><w:tr>"
-        '<w:tc><w:p><w:r><w:t>字段</w:t></w:r></w:p></w:tc>'
-        '<w:tc><w:p><w:r><w:t>类型</w:t></w:r></w:p></w:tc>'
-        "</w:tr></w:tbl>"
-        "</w:body></w:document>"
-    )
+def _write_docx(path: Path, xml: str | None = None) -> None:
+    if xml is None:
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body>"
+            "<w:p><w:r><w:t>需求说明</w:t></w:r></w:p>"
+            "<w:tbl><w:tr>"
+            '<w:tc><w:p><w:r><w:t>字段</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>类型</w:t></w:r></w:p></w:tc>'
+            "</w:tr></w:tbl>"
+            "</w:body></w:document>"
+        )
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("word/document.xml", xml)
 
@@ -139,6 +140,39 @@ def test_extract_docx_paragraphs_and_tables():
     assert info["kind"] == "docx"
     assert "需求说明" in info["text"]
     assert "字段 | 类型" in info["text"]
+
+
+def test_docx_rejects_oversized_xml(monkeypatch):
+    p = _upload_path("big.docx")
+    _write_docx(p)
+    rec = user_files.register(p)
+    monkeypatch.setattr(user_files, "DOCX_MAX_XML_BYTES", 64)
+    info = user_files.extract_ref_content(rec["file_id"])
+    assert info["text"] is None
+    assert "体积过大" in info["note"]
+
+
+def test_docx_rejects_entity_declaration():
+    xml = (
+        '<?xml version="1.0"?>'
+        '<!DOCTYPE foo [<!ENTITY xxe "boom">]>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>"
+    )
+    p = _upload_path("entity.docx")
+    _write_docx(p, xml=xml)
+    rec = user_files.register(p)
+    info = user_files.extract_ref_content(rec["file_id"])
+    assert info["text"] is None
+    assert "实体声明" in info["note"]
+
+
+def test_docx_text_limit_truncates():
+    p = _upload_path("long.docx")
+    _write_docx(p)
+    text, note = user_files._docx_extract(p, limit=2)
+    assert note == ""
+    assert "已截断" in text
 
 
 def test_extract_image_data_url_and_size_limit():
