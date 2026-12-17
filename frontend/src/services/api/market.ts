@@ -8,6 +8,7 @@ export interface MarketRelease {
   fileName: string
   size: number
   sha256: string
+  compatibilityHint?: string
 }
 
 export interface MarketTool {

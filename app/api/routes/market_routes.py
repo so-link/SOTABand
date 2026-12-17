@@ -6,7 +6,17 @@ from uuid import UUID
 
 import requests
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import AnyHttpUrl, BaseModel, HttpUrl, TypeAdapter, ValidationError, field_validator
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    HttpUrl,
+    TypeAdapter,
+    ValidationError,
+    computed_field,
+    field_validator,
+)
+
+from core.migration.tool_bundle import BUNDLE_VERSION, MAX_BUNDLE_MB
 
 router = APIRouter()
 MarketResponse = TypeVar("MarketResponse", bound=BaseModel)
@@ -22,6 +32,24 @@ class Release(BaseModel):
     fileName: str
     size: int
     sha256: str
+    inspection: str | None = None
+    formatVersion: int | None = None
+
+    @computed_field
+    @property
+    def compatibilityHint(self) -> str:
+        """以本机导入器为准。旧站点的 formatVersion 来自表单，单凭该值无法识别标准包。"""
+        if self.size > MAX_BUNDLE_MB * 1024**2:
+            return f"此包超过本地导入上限（{MAX_BUNDLE_MB} MiB），可下载原包"
+        if self.inspection == "bundle" and self.formatVersion and self.formatVersion > 0:
+            if self.formatVersion > BUNDLE_VERSION:
+                return f"工具包格式 v{self.formatVersion}，本机最高支持 v{BUNDLE_VERSION}"
+            return f"标准工具包 v{self.formatVersion}，导入时将进一步校验"
+        return {
+            "generic": "通用 ZIP，无法直接导入 SOTABand",
+            "invalid": "ZIP 结构或工具清单无效，无法直接导入 SOTABand",
+            "unchecked": "包内目录或清单超出检测范围，兼容性未确认",
+        }.get(self.inspection or "", "兼容性未检测")
 
 
 class Author(BaseModel):

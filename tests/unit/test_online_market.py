@@ -12,6 +12,23 @@ from app.api.routes import market_routes as market
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize(("inspection", "version", "size", "hint"), [
+    ("bundle", 1, 64 * 1024**2, "标准工具包 v1"),
+    ("bundle", 2, 123, "本机最高支持 v1"),
+    ("bundle", 1, 64 * 1024**2 + 1, "超过本地导入上限"),
+    ("generic", 0, 123, "通用 ZIP"),
+    ("invalid", 0, 123, "清单无效"),
+    ("unchecked", 0, 123, "超出检测范围"),
+    (None, 1, 123, "兼容性未检测"),
+    ("future-status", 1, 123, "兼容性未检测"),
+])
+def test_release_compatibility(inspection, version, size, hint):
+    release = market.Release(id="00000000-0000-0000-0000-000000000001", version="1.0",
+                             notes="", dependencies="", minAppVersion=None, fileName="test.zip",
+                             size=size, sha256="", inspection=inspection, formatVersion=version)
+    assert hint in release.model_dump()["compatibilityHint"]
+
+
 @pytest.mark.parametrize("value", [None, " ", "不是网址", "ftp://hub.test",
                                    "https://user@hub.test", "https://hub.test/?q=1",
                                    "https://hub.test/#section"])
