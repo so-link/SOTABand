@@ -19,6 +19,8 @@ class S:
     logout_button = "logout-button"
     open_settings = "open-settings"
     open_users = "open-users"
+    open_orchestration = "open-orchestration"
+    open_task_monitor = "open-task-monitor"
 
     # 左栏
     left_tab_files = "left-tab-files"
@@ -76,6 +78,7 @@ class S:
     settings_root = "settings-view"
     users_root = "users-view"
     cron_root = "cron-jobs-view"
+    orchestration_root = "orchestration-view"
     task_monitor_root = "task-monitor-view"
 
     @staticmethod
