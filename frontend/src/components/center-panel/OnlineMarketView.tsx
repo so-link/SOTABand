@@ -139,7 +139,7 @@ function ToolDetails({ tool }: { tool: MarketTool }) {
         </Button>
       </div>
       <p className="text-maia-text-secondary">{release.fileName} · {formatFileSize(release.size)}</p>
-      {release.size > 64 * 1024 * 1024 && <p className="text-maia-text-secondary">此包超过本地导入上限（64 MiB）</p>}
+      <p className="text-maia-text-secondary">{release.compatibilityHint ?? '兼容性未检测'}</p>
       {release.notes && <p className="whitespace-pre-wrap">版本说明：{release.notes}</p>}
       {release.dependencies && <p className="whitespace-pre-wrap">依赖：{release.dependencies}</p>}
       {release.minAppVersion && <p>最低平台版本：{release.minAppVersion}</p>}

@@ -33,6 +33,8 @@ def hub(monkeypatch):
     ]
     tool = dict(id=TOOL, title="表格工具", summary="CSV", description="处理表格",
                 license="MIT", tags=["数据"], author={"name": "发布者"}, releases=releases)
+    releases[0].update(inspection="generic", formatVersion=0)
+    releases[1]["formatVersion"] = 1  # 旧 Hub 的发布表单声明过版本，但没有检测记录。
     hits = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -106,6 +108,8 @@ def test_search_detail_and_download_old_release(client, hub):
     assert detail.json() == catalog["items"][0]
     latest, old = detail.json()["releases"]
     assert [latest["id"], old["id"]] == [NEW, OLD]
+    assert "通用 ZIP" in latest["compatibilityHint"]
+    assert old["compatibilityHint"] == "兼容性未检测"
     link = client.get(f"/api/market/releases/{old['id']}/download")
     assert link.status_code == 200
     assert link.headers["Cache-Control"] == "no-store"
