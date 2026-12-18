@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 pytestmark = pytest.mark.unit
@@ -378,6 +380,163 @@ def test_cross_user_operations_return_404(client, monkeypatch):
         "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["mydata/a.jpg"]}
     )
     assert res.status_code == 404, res.text
+
+
+def test_add_rejects_parent_file_and_batch_prefix_conflicts(client, tmp_path):
+    """父级被同名文件占用 / 同批路径互为前缀：409 且不回显服务器绝对路径。"""
+    up = _upload(client, "a.txt", b"x", rel_path="a.txt")
+    ds_id = _register(client, "demo_parent_conflict", [up.json()["fileId"]]).json()["dataset_id"]
+
+    res = client.post(
+        f"/api/data/{ds_id}/files",
+        files=[("files", ("b.txt", b"y", "text/plain"))],
+        data={"rel_paths": ["a.txt/b.txt"]},
+    )
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "父级不是目录" in detail
+    assert "a.txt" in detail
+    assert str(tmp_path) not in detail
+
+    res = client.post(
+        f"/api/data/{ds_id}/files",
+        files=[
+            ("files", ("sub", b"one", "text/plain")),
+            ("files", ("b.txt", b"two", "text/plain")),
+        ],
+        data={"rel_paths": ["sub", "sub/b.txt"]},
+    )
+    assert res.status_code == 409, res.text
+    assert "路径冲突" in res.json()["detail"]
+    home = user_paths.user_home()
+    assert not (home / "uploads" / BATCH / "sub").exists()
+
+
+def test_add_write_failure_rolls_back_files_and_new_dirs(client, tmp_path, monkeypatch):
+    """写入中途失败：已写文件与本次新建空目录回滚，返回 500 且不泄漏绝对路径。"""
+    up = _upload(client, "seed.txt", b"seed", rel_path="seed.txt")
+    ds_id = _register(client, "demo_write_fail", [up.json()["fileId"]]).json()["dataset_id"]
+
+    from app.api.routes import data_routes
+
+    calls = {"n": 0}
+    real_copy = data_routes.shutil.copyfileobj
+
+    def boom(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(28, "No space left on device")
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(data_routes.shutil, "copyfileobj", boom)
+    res = client.post(
+        f"/api/data/{ds_id}/files",
+        files=[
+            ("files", ("ok.txt", b"ok", "text/plain")),
+            ("files", ("bad.txt", b"bad", "text/plain")),
+        ],
+        data={"rel_paths": ["newdir/ok.txt", "newdir/deeper/bad.txt"]},
+    )
+    assert res.status_code == 500, res.text
+    detail = res.json()["detail"]
+    assert "写入失败" in detail
+    assert str(tmp_path) not in detail
+
+    home = user_paths.user_home()
+    batch = home / "uploads" / BATCH
+    assert not (batch / "newdir").exists()
+    assert (batch / "seed.txt").is_file()
+    entry = _registry_entry(client, ds_id)
+    assert entry["file_count"] == 1
+    preview = client.get(f"/api/data/{ds_id}/preview").json()
+    assert [f["name"] for f in preview["files"]] == ["seed.txt"]
+
+
+def test_remove_partial_failure_still_syncs_state(client, tmp_path, monkeypatch):
+    """多路径删除中后一个失败：已删对象的元数据/user_files 同步仍要落盘，再返回 500。"""
+    up1 = _upload(client, "a.txt", b"aaaa", rel_path="a.txt")
+    up2 = _upload(client, "b.txt", b"bb", rel_path="adir/b.txt")
+    up3 = _upload(client, "keep.txt", b"cccc", rel_path="keep.txt")
+    fid1, fid2 = up1.json()["fileId"], up2.json()["fileId"]
+    ds_id = _register(
+        client, "demo_partial_rm", [fid1, fid2, up3.json()["fileId"]]
+    ).json()["dataset_id"]
+
+    from app.api.routes import data_routes
+
+    def boom(*args, **kwargs):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(data_routes.shutil, "rmtree", boom)
+    res = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["a.txt", "adir"]}
+    )
+    assert res.status_code == 500, res.text
+    detail = res.json()["detail"]
+    assert "部分对象删除失败" in detail
+    assert "adir" in detail
+    assert str(tmp_path) not in detail
+
+    home = user_paths.user_home()
+    batch = home / "uploads" / BATCH
+    assert not (batch / "a.txt").exists()
+    assert (batch / "adir" / "b.txt").is_file()
+    assert (batch / "keep.txt").is_file()
+    assert user_files.get(fid1) is None
+    assert user_files.get(fid2) is not None
+
+    entry = _registry_entry(client, ds_id)
+    assert entry["file_count"] == 2
+    assert entry["total_size"] == 6
+    assert entry["formats"] == ["txt"]
+    spec = (data_routes.registry._get_def_dir() / f"{ds_id}.md").read_text(encoding="utf-8")
+    assert "- **文件数**: 2" in spec
+
+
+def test_purge_user_files_handles_unnormalized_home(client, monkeypatch):
+    """user_home 含 .. 等未规范化片段时仍能清掉被删文件的 user_files 登记。"""
+    up1 = _upload(client, "a.txt", b"a", rel_path="a.txt")
+    up2 = _upload(client, "b.txt", b"b", rel_path="b.txt")
+    fid1 = up1.json()["fileId"]
+    ds_id = _register(client, "demo_unnorm_home", [fid1, up2.json()["fileId"]]).json()["dataset_id"]
+
+    from app.api.routes import data_routes
+
+    real_home = user_paths.user_home()
+    unnormalized = Path(str(real_home) + "/../" + real_home.name)
+    monkeypatch.setattr(data_routes, "user_home", lambda: unnormalized)
+
+    res = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["a.txt"]}
+    )
+    assert res.status_code == 200, res.text
+    assert user_files.get(fid1) is None
+
+
+def test_remove_with_symlink_uses_lexical_count(client):
+    """符号链接按词法口径计数：删原文件不误报最后对象；同批删链接+目标仍拒绝。"""
+    up = _upload(client, "seed.txt", b"seed", rel_path="seed.txt")
+    ds_id = _register(client, "demo_symlink", [up.json()["fileId"]]).json()["dataset_id"]
+    batch = user_paths.user_home() / "uploads" / BATCH
+    link = batch / "link.txt"
+    try:
+        link.symlink_to(batch / "seed.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("当前环境无权创建符号链接（如 Windows 未开启开发者模式）")
+
+    both = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["seed.txt", "link.txt"]}
+    )
+    assert both.status_code == 400, both.text
+    assert "最后一个对象" in both.json()["detail"]
+    assert (batch / "seed.txt").is_file() and link.is_symlink()
+
+    only_seed = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["seed.txt"]}
+    )
+    assert only_seed.status_code == 200, only_seed.text
+    assert not (batch / "seed.txt").exists()
+    assert link.is_symlink()
 
 
 def test_preview_editable_false_when_data_dir_missing(client):

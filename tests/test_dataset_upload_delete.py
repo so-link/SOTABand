@@ -443,31 +443,6 @@ def test_delete_ignores_unrelated_file_records(client):
     assert user_files.get(other_rec["file_id"]) is not None
 
 
-def test_entry_points_into_edge_cases(tmp_path, monkeypatch):
-    """引用计数辅助函数：空路径、解析失败、命中与未命中四条分支。"""
-    from app.api.routes import data_routes
-
-    target = tmp_path / "ds"
-    target.mkdir()
-
-    # 空 data_path：直接 False（不能把空串解析成数据根后当成命中）
-    assert data_routes._entry_points_into({}, target) is False
-    assert data_routes._entry_points_into({"data_path": ""}, target) is False
-
-    # 解析抛异常：吞掉并返回 False
-    monkeypatch.setattr(
-        data_routes.registry, "resolve_data_path",
-        lambda _raw: (_ for _ in ()).throw(OSError("模拟解析失败")),
-    )
-    assert data_routes._entry_points_into({"data_path": "whatever"}, target) is False
-
-    monkeypatch.undo()
-
-    assert data_routes._entry_points_into({"data_path": str(target)}, target) is True
-    assert data_routes._entry_points_into({"data_path": str(target / "sub")}, target) is True
-    assert data_routes._entry_points_into({"data_path": str(tmp_path / "other")}, target) is False
-
-
 def test_delete_when_spec_md_missing(client):
     """规范文档已被手动删掉：删除仍要成功。"""
     up = _upload(client, "a.jpg")

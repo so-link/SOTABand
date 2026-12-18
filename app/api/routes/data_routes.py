@@ -284,7 +284,9 @@ def _purge_user_files_under(targets: list[tuple[Path, bool]]) -> None:
 
     if not targets:
         return
-    home = user_home()
+    # 与 user_files.to_rel() 及已 resolve 的 target 同口径：用户根含符号链接/联接点时
+    # 不归一化会导致前缀比较永远不命中、登记清不掉
+    home = user_home().resolve()
     prefixes = [os.path.normcase(str(t) + os.sep) for t, is_dir in targets if is_dir]
     exacts = {os.path.normcase(str(t)) for t, is_dir in targets if not is_dir}
     for rec in user_files.list_files():
@@ -1096,7 +1098,7 @@ async def add_dataset_files(
     data_path = registry.resolve_data_path(entry.get("data_path", "")).resolve()
 
     planned: list[tuple[str, UploadFile, Path]] = []
-    seen: set[str] = set()
+    planned_keys: list[str] = []
     for i, up in enumerate(files):
         raw_rel = rel_paths[i] if i < len(rel_paths) else ""
         if not raw_rel.strip():
@@ -1106,30 +1108,60 @@ async def add_dataset_files(
             rel = safe_rel_path(raw_rel)
         except ValueError as exc:
             raise HTTPException(400, f"{up.filename or '文件'}: {exc}")
-        if os.path.normcase(rel) in seen:
+        # Windows 文件系统大小写不敏感：A.txt 与 a.txt 同批提交会互相覆盖
+        key = os.path.normcase(rel)
+        if key in planned_keys:
             raise HTTPException(409, f"同一次上传中存在重复对象: {rel}")
+        for existing in planned_keys:
+            if key.startswith(existing + os.sep) or existing.startswith(key + os.sep):
+                raise HTTPException(409, f"同一次上传中存在路径冲突: {rel}")
+        # 父级逐段检查：存在但不是目录（含同名文件、悬空链接）属于对象冲突，
+        # 不能等到写入 mkdir 时才抛 500（且 OSError 文案会带本机绝对路径）
+        cur = data_path
+        for part in rel.split("/")[:-1]:
+            cur = cur / part
+            if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
+                bad_rel = cur.relative_to(data_path).as_posix()
+                raise HTTPException(409, f"对象路径的父级不是目录: {bad_rel}")
         dest = _resolve_object_path(data_path, rel)
         if dest.exists() or dest.is_symlink():
             raise HTTPException(409, f"数据集内已存在同名对象: {rel}")
-        # Windows 文件系统大小写不敏感：A.txt 与 a.txt 同批提交会互相覆盖
-        seen.add(os.path.normcase(rel))
+        planned_keys.append(key)
         planned.append((rel, up, dest))
 
     written: list[Path] = []
+    created_dirs: list[Path] = []
     try:
-        for _rel, up, dest in planned:
+        for rel, up, dest in planned:
+            # 记下本次新建的各级父目录（mkdir 前记录，即使建到一半失败也能回滚清理）
+            missing: list[Path] = []
+            cur = dest.parent
+            while cur != data_path and not cur.exists():
+                missing.append(cur)
+                cur = cur.parent
+            created_dirs.extend(reversed(missing))
             dest.parent.mkdir(parents=True, exist_ok=True)
-            with open(dest, "wb") as f:
+            # 独占创建：并发下已有同名文件会抛 FileExistsError，避免静默覆盖
+            with open(dest, "xb") as f:
+                # 先登记再拷贝：copy 中途失败时这个刚创建的空文件也要被回滚删掉
+                written.append(dest)
                 shutil.copyfileobj(up.file, f)
-            written.append(dest)
     except OSError as exc:
-        # 半成品回滚：删掉本次已写入的文件，避免"上传了一半"
+        # 半成品回滚：删掉本次已写入的文件与新建空目录，避免"上传了一半"
         for p in written:
             try:
                 p.unlink()
             except OSError:
                 pass
-        raise HTTPException(500, f"写入失败: {exc}")
+        for d in reversed(created_dirs):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        err = exc.strerror or type(exc).__name__
+        if isinstance(exc, (FileExistsError, NotADirectoryError, IsADirectoryError)):
+            raise HTTPException(409, f"对象路径冲突: {rel}: {err}")
+        raise HTTPException(500, f"写入失败: {rel}: {err}")
 
     await _refresh_dataset_after_mutation(dataset_id)
     fresh = await registry.get(dataset_id) or entry
@@ -1174,47 +1206,60 @@ async def remove_dataset_files(dataset_id: str, req: RemoveDatasetFilesRequest):
             if i != j and (t.is_relative_to(u) or u.is_relative_to(t)):
                 raise HTTPException(400, "删除路径相互包含，请只保留最外层路径")
 
-    # 不能删到数据集内一个文件都不剩：统计整棵目录里有多少文件会被这些目标吃掉
+    # 不能删到数据集内一个文件都不剩：按**词法相对路径**判断哪些文件会被删掉
+    # （与删除语义一致——链接只删链接本身、不跟随目标；目录树按前缀包含），
+    # 不能用 resolve() 比对：link.txt -> seed.txt 会把同一目标重复计入 removed。
+    target_rels = [
+        (target.relative_to(data_path), target.is_dir() and not target.is_symlink())
+        for _, target in targets
+    ]
     total_files = 0
     removed_files = 0
     for f in data_path.rglob("*"):
         if not f.is_file():
             continue
         total_files += 1
-        rf = f.resolve()
-        for _, t in targets:
-            if t.is_symlink():
-                continue  # 删的是链接本身，不影响它指向的文件
-            if (t.is_dir() and rf.is_relative_to(t)) or rf == t:
+        rel_f = f.relative_to(data_path)
+        for rel_t, is_dir_target in target_rels:
+            if rel_f == rel_t or (is_dir_target and rel_t in rel_f.parents):
                 removed_files += 1
                 break
     if total_files - removed_files <= 0:
         raise HTTPException(400, "不能删除数据集内的最后一个对象")
 
     removed_targets: list[tuple[Path, bool]] = []
-    for _, target in targets:
-        is_dir_target = target.is_dir() and not target.is_symlink()
-        try:
-            if is_dir_target:
-                shutil.rmtree(target)
-            else:
-                target.unlink()
-        except OSError as exc:
-            raise HTTPException(500, f"删除失败: {target.name}: {exc}")
-        removed_targets.append((target, is_dir_target))
-        # 清掉因此变空的父目录，直到数据集根（不删数据集根本身）
-        parent = target.parent
-        while parent != data_path and parent.is_relative_to(data_path):
+    failures: list[str] = []
+    try:
+        for rel, target in targets:
+            is_dir_target = target.is_dir() and not target.is_symlink()
             try:
-                if any(parent.iterdir()):
+                if is_dir_target:
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+            except OSError as exc:
+                failures.append(f"{rel}: {exc.strerror or type(exc).__name__}")
+                continue
+            removed_targets.append((target, is_dir_target))
+            # 清掉因此变空的父目录，直到数据集根（不删数据集根本身）
+            parent = target.parent
+            while parent != data_path and parent.is_relative_to(data_path):
+                try:
+                    if any(parent.iterdir()):
+                        break
+                    parent.rmdir()
+                except OSError:
                     break
-                parent.rmdir()
-            except OSError:
-                break
-            parent = parent.parent
+                parent = parent.parent
+    finally:
+        # 即使中途失败/抛错，也要对已成功删除的对象清登记并刷新元数据，
+        # 否则磁盘与 registry/MD/user_files 不一致（删除无法回滚已删文件）
+        _purge_user_files_under(removed_targets)
+        await _refresh_dataset_after_mutation(dataset_id)
 
-    _purge_user_files_under(removed_targets)
-    await _refresh_dataset_after_mutation(dataset_id)
+    if failures:
+        prefix = "部分对象删除失败" if removed_targets else "删除失败"
+        raise HTTPException(500, f"{prefix}: " + "; ".join(failures))
     fresh = await registry.get(dataset_id) or entry
     return await _preview_payload(dataset_id, fresh)
 
@@ -1226,18 +1271,6 @@ async def search_datasets(q: str = "", tags: str = ""):
     results = await discoverer.search(query=q, tags=tag_list,
                                       owner=get_current_user_id())
     return {"datasets": results}
-
-
-def _entry_points_into(entry: dict, target) -> bool:
-    """该条目的 data_path 是否等于 target 或位于 target 之下。"""
-    raw = entry.get("data_path", "")
-    if not raw:
-        return False
-    try:
-        p = registry.resolve_data_path(raw).resolve()
-    except (OSError, ValueError):
-        return False
-    return p == target or p.is_relative_to(target)
 
 
 def _upload_batch_of(path, upload_root):

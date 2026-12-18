@@ -59,6 +59,8 @@ export function DatasetFilesPanel({ hideHeader = false }: { hideHeader?: boolean
       await dataApi.removeFiles(previewDatasetId, [path])
       requestPreviewRefresh()
     } catch (e) {
+      // 后端在部分对象删除失败时仍会同步磁盘/元数据，刷新预览避免停留在旧清单
+      requestPreviewRefresh()
       await alertDialog('删除失败', e instanceof Error ? e.message : String(e))
     } finally {
       setRemovingPath(null)
