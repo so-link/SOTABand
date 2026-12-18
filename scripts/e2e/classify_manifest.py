@@ -38,6 +38,8 @@ UI_ROUTES: dict[str, tuple[str, str]] = {
     "GET /api/model/list": ("ui-consume", "test_02_resource_browser.py"),
     # 数据预览（核心回归）
     "GET /api/data/{dataset_id}/preview": ("ui-consume", "test_03_data_preview.py"),
+    "POST /api/data/{dataset_id}/files": ("ui-action", "test_22_dataset_edit.py"),
+    "DELETE /api/data/{dataset_id}/files": ("ui-action", "test_22_dataset_edit.py"),
     "GET /api/data/{dataset_id}/files": ("ui-consume", "test_03_data_preview.py"),
     "GET /api/data/{dataset_id}/table": ("ui-consume", "test_03_data_preview.py"),
     "GET /api/data/{dataset_id}/raw": ("ui-consume", "test_03_data_preview.py"),

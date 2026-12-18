@@ -42,6 +42,12 @@ class S:
     data_preview_file_row = "data-preview-file-row"
     data_preview_image = "data-preview-image"
     data_preview_spec = "data-preview-spec"
+    data_preview_add_files = "data-preview-add-files"
+    data_preview_add_folder = "data-preview-add-folder"
+    data_preview_add_files_input = "data-preview-add-files-input"
+    data_preview_add_folder_input = "data-preview-add-folder-input"
+    data_preview_readonly = "data-preview-readonly"
+    data_preview_edit_error = "data-preview-edit-error"
     data_table_root = "data-table-preview"
     markdown_root = "markdown-preview"
     text_root = "text-preview"
@@ -100,6 +106,14 @@ class S:
     @staticmethod
     def data_file_row(name: str) -> str:
         return f"data-file-row-{name}"
+
+    @staticmethod
+    def data_delete_file(path: str) -> str:
+        return f"data-preview-delete-file-{path}"
+
+    @staticmethod
+    def data_delete_dir(path: str) -> str:
+        return f"data-preview-delete-dir-{path}"
 
     @staticmethod
     def view_tab(view_id: str) -> str:
