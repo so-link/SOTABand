@@ -275,6 +275,38 @@ def _resolve_object_path(data_path: Path, rel: str) -> Path:
     return resolved_parent / raw.name
 
 
+def _entry_readable_after_removal(entry: Path, data_path: Path, is_removed) -> bool:
+    """模拟删除后 entry 是否仍是可读文件（供「最后一个对象」判定使用）。
+
+    is_removed(rel) 判断某词法相对路径是否被本次删除覆盖：
+    - 普通文件 / 符号链接目标：精确命中；
+    - 非链接目录目标：命中自身或其后代。
+
+    符号链接按其终态目标判断：目标在数据集内且被本次删除覆盖时，链接删除后
+    会变成悬空链接，不再算可读文件；目标在数据集外时只看它当前是否存在。
+    """
+    try:
+        rel = entry.relative_to(data_path)
+    except ValueError:
+        return False
+    if is_removed(rel):
+        return False
+    if entry.is_symlink():
+        try:
+            target = entry.resolve()
+        except OSError:
+            return False
+        if target == data_path or data_path in target.parents:
+            try:
+                target_rel = target.relative_to(data_path)
+            except ValueError:
+                return False
+            if is_removed(target_rel):
+                return False
+        return target.is_file()
+    return entry.is_file()
+
+
 def _purge_user_files_under(targets: list[tuple[Path, bool]]) -> None:
     """物理删除后清掉指向这些路径的 user_files 登记（只清登记，不再删文件）。
 
@@ -1045,7 +1077,7 @@ async def _preview_payload(dataset_id: str, entry: dict) -> dict:
     meta = {f["name"]: f for f in files}
     data_path = registry.resolve_data_path(entry.get("data_path", ""))
     scanned = []
-    if data_path.exists():
+    if data_path.is_dir():
         for f in sorted(data_path.rglob("*")):
             if not f.is_file():
                 continue
@@ -1057,7 +1089,9 @@ async def _preview_payload(dataset_id: str, entry: dict) -> dict:
                 "size": f.stat().st_size,
                 "description": info.get("description", ""),
             })
-    if scanned:
+        # 本地目录存在时以实际扫描为准（允许空列表）：空目录或只剩悬空链接时
+        # 不能回落到 MD 表格，否则会把已删除的文件当幽灵条目返回；
+        # 仅当数据目录不存在（远端或本机无数据的历史条目）才保留 MD 表格展示。
         files = scanned
 
     # 预览工具：优先用缓存，没有缓存则跳过（避免每次点击都调 LLM）
@@ -1098,7 +1132,9 @@ async def add_dataset_files(
     data_path = registry.resolve_data_path(entry.get("data_path", "")).resolve()
 
     planned: list[tuple[str, UploadFile, Path]] = []
-    planned_keys: list[str] = []
+    # 同批查重 / 路径前缀冲突用集合索引，避免大目录（数千文件）批量上传退化为 O(N²)
+    planned_files: set[str] = set()
+    planned_dir_prefixes: set[str] = set()
     for i, up in enumerate(files):
         raw_rel = rel_paths[i] if i < len(rel_paths) else ""
         if not raw_rel.strip():
@@ -1110,23 +1146,28 @@ async def add_dataset_files(
             raise HTTPException(400, f"{up.filename or '文件'}: {exc}")
         # Windows 文件系统大小写不敏感：A.txt 与 a.txt 同批提交会互相覆盖
         key = os.path.normcase(rel)
-        if key in planned_keys:
+        if key in planned_files:
             raise HTTPException(409, f"同一次上传中存在重复对象: {rel}")
-        for existing in planned_keys:
-            if key.startswith(existing + os.sep) or existing.startswith(key + os.sep):
-                raise HTTPException(409, f"同一次上传中存在路径冲突: {rel}")
+        key_parts = key.split(os.sep)
+        prefixes = [os.sep.join(key_parts[:k]) for k in range(1, len(key_parts))]
+        # 双向前缀冲突：已计划文件占用了当前路径的父级，或当前路径占用了已计划文件的父级
+        if any(p in planned_files for p in prefixes) or key in planned_dir_prefixes:
+            raise HTTPException(409, f"同一次上传中存在路径冲突: {rel}")
         # 父级逐段检查：存在但不是目录（含同名文件、悬空链接）属于对象冲突，
         # 不能等到写入 mkdir 时才抛 500（且 OSError 文案会带本机绝对路径）
         cur = data_path
         for part in rel.split("/")[:-1]:
             cur = cur / part
-            if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
+            if not cur.exists() and not cur.is_symlink():
+                break  # 该层不存在，更深层也不可能存在，省掉后续逐段 stat
+            if not cur.is_dir():
                 bad_rel = cur.relative_to(data_path).as_posix()
                 raise HTTPException(409, f"对象路径的父级不是目录: {bad_rel}")
         dest = _resolve_object_path(data_path, rel)
         if dest.exists() or dest.is_symlink():
             raise HTTPException(409, f"数据集内已存在同名对象: {rel}")
-        planned_keys.append(key)
+        planned_files.add(key)
+        planned_dir_prefixes.update(prefixes)
         planned.append((rel, up, dest))
 
     written: list[Path] = []
@@ -1172,8 +1213,9 @@ async def add_dataset_files(
 async def remove_dataset_files(dataset_id: str, req: RemoveDatasetFilesRequest):
     """从数据集删除对象（文件或子目录树）——物理删除，仅平台托管目录可写。
 
-    最后一个对象拒绝删除（否则数据集变成列表里不可用的空壳）；空父目录
-    自动清理；被删文件对应的 user_files 登记一并清理。
+    最后一个对象按「删除后是否仍有可读文件」判定：原本有可读文件而删除后
+    变成 0 个可读文件则 400（避免留下不可用空壳）；目录内只剩悬空链接时
+    允许删除清理。空父目录自动清理；被删文件对应的 user_files 登记一并清理。
     """
     entry = await _owned_dataset(dataset_id)
     editable, reason = _editable_status(entry)
@@ -1206,25 +1248,31 @@ async def remove_dataset_files(dataset_id: str, req: RemoveDatasetFilesRequest):
             if i != j and (t.is_relative_to(u) or u.is_relative_to(t)):
                 raise HTTPException(400, "删除路径相互包含，请只保留最外层路径")
 
-    # 不能删到数据集内一个文件都不剩：按**词法相对路径**判断哪些文件会被删掉
-    # （与删除语义一致——链接只删链接本身、不跟随目标；目录树按前缀包含），
-    # 不能用 resolve() 比对：link.txt -> seed.txt 会把同一目标重复计入 removed。
+    # 「最后一个对象」按删除后是否仍有可读文件判断：
+    # - 词法相对路径匹配删除范围（与删除语义一致：链接只删链接本身，目录树按前缀包含）；
+    # - 符号链接跟随终态目标判定删除后是否还可读（指向被删目标的链接会变悬空，不算可读）；
+    # - 原本就没有可读文件（如目录内只剩悬空链接）时允许删除清理，不把数据集锁死。
     target_rels = [
         (target.relative_to(data_path), target.is_dir() and not target.is_symlink())
         for _, target in targets
     ]
-    total_files = 0
-    removed_files = 0
-    for f in data_path.rglob("*"):
-        if not f.is_file():
-            continue
-        total_files += 1
-        rel_f = f.relative_to(data_path)
+
+    def _is_removed(rel: Path) -> bool:
         for rel_t, is_dir_target in target_rels:
-            if rel_f == rel_t or (is_dir_target and rel_t in rel_f.parents):
-                removed_files += 1
-                break
-    if total_files - removed_files <= 0:
+            if rel == rel_t or (is_dir_target and rel_t in rel.parents):
+                return True
+        return False
+
+    has_readable_before = False
+    remaining_readable = 0
+    for f in data_path.rglob("*"):
+        if f.is_dir() and not f.is_symlink():
+            continue
+        if f.is_file():
+            has_readable_before = True
+        if _entry_readable_after_removal(f, data_path, _is_removed):
+            remaining_readable += 1
+    if has_readable_before and remaining_readable == 0:
         raise HTTPException(400, "不能删除数据集内的最后一个对象")
 
     removed_targets: list[tuple[Path, bool]] = []

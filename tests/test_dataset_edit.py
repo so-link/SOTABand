@@ -96,6 +96,23 @@ def _register_dir(client, dataset_name: str, root) -> str:
     return res.json()["dataset_id"]
 
 
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    """创建符号链接；环境无权限（如 Windows 未开开发者模式）时跳过用例。"""
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前环境无权创建符号链接（如 Windows 未开启开发者模式）")
+
+
+def _register_with_spec(client, dataset_name: str, file_ids: list[str], spec_md: str) -> str:
+    res = client.post(
+        "/api/data/register",
+        json={"specMd": spec_md, "datasetName": dataset_name, "sourceFileIds": file_ids},
+    )
+    assert res.status_code == 200, res.text
+    return res.json()["dataset_id"]
+
+
 def _registry_entry(client, ds_id: str) -> dict:
     import asyncio
 
@@ -411,6 +428,36 @@ def test_add_rejects_parent_file_and_batch_prefix_conflicts(client, tmp_path):
     home = user_paths.user_home()
     assert not (home / "uploads" / BATCH / "sub").exists()
 
+    # 反向前缀冲突：子路径在前、父级文件在后
+    res = client.post(
+        f"/api/data/{ds_id}/files",
+        files=[
+            ("files", ("b.txt", b"two", "text/plain")),
+            ("files", ("sub", b"one", "text/plain")),
+        ],
+        data={"rel_paths": ["sub/b.txt", "sub"]},
+    )
+    assert res.status_code == 409, res.text
+    assert "路径冲突" in res.json()["detail"]
+
+    # 合法兄弟路径（共享父目录前缀）不应被误判为冲突
+    res = client.post(
+        f"/api/data/{ds_id}/files",
+        files=[
+            ("files", ("a.txt", b"a", "text/plain")),
+            ("files", ("b.txt", b"b", "text/plain")),
+        ],
+        data={"rel_paths": ["sub/a.txt", "sub/b.txt"]},
+    )
+    assert res.status_code == 200, res.text
+    assert sorted(f["path"].replace("\\", "/") for f in res.json()["files"]) == [
+        "a.txt",
+        "sub/a.txt",
+        "sub/b.txt",
+    ]
+    assert (home / "uploads" / BATCH / "sub" / "a.txt").is_file()
+    assert (home / "uploads" / BATCH / "sub" / "b.txt").is_file()
+
 
 def test_add_write_failure_rolls_back_files_and_new_dirs(client, tmp_path, monkeypatch):
     """写入中途失败：已写文件与本次新建空目录回滚，返回 500 且不泄漏绝对路径。"""
@@ -513,30 +560,113 @@ def test_purge_user_files_handles_unnormalized_home(client, monkeypatch):
     assert user_files.get(fid1) is None
 
 
-def test_remove_with_symlink_uses_lexical_count(client):
-    """符号链接按词法口径计数：删原文件不误报最后对象；同批删链接+目标仍拒绝。"""
+def test_preview_empty_dir_does_not_fall_back_to_spec_table(client):
+    """本地目录存在但为空时 preview 返回空清单，不回落 MD 表格列出已删文件。"""
+    spec = (
+        "# demo\n\n## 数据格式\n| 文件 | 格式 | 大小 | 说明 |\n| --- | --- | --- | --- |\n"
+        "| seed.txt | txt | 4 B | 种子 |\n"
+    )
     up = _upload(client, "seed.txt", b"seed", rel_path="seed.txt")
-    ds_id = _register(client, "demo_symlink", [up.json()["fileId"]]).json()["dataset_id"]
+    ds_id = _register_with_spec(client, "demo_empty_preview", [up.json()["fileId"]], spec)
+    batch = user_paths.user_home() / "uploads" / BATCH
+    # 模拟外部把唯一文件删掉（客户端/工具直接操作磁盘或旧状态残留）
+    (batch / "seed.txt").unlink()
+
+    preview = client.get(f"/api/data/{ds_id}/preview").json()
+    assert preview["files"] == []
+
+
+def test_remove_symlink_last_readable_file_guard(client):
+    """link->seed 时：删 seed 会留下悬空链接 + 0 可读文件 → 400；删 link 成功；最后 seed 仍 400。"""
+    up = _upload(client, "seed.txt", b"seed", rel_path="seed.txt")
+    ds_id = _register(client, "demo_symlink_guard", [up.json()["fileId"]]).json()["dataset_id"]
     batch = user_paths.user_home() / "uploads" / BATCH
     link = batch / "link.txt"
-    try:
-        link.symlink_to(batch / "seed.txt")
-    except (OSError, NotImplementedError):
-        pytest.skip("当前环境无权创建符号链接（如 Windows 未开启开发者模式）")
+    _symlink_or_skip(link, batch / "seed.txt")
+
+    only_seed = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["seed.txt"]}
+    )
+    assert only_seed.status_code == 400, only_seed.text
+    assert "最后一个对象" in only_seed.json()["detail"]
+    assert (batch / "seed.txt").is_file() and link.is_symlink()
 
     both = client.request(
         "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["seed.txt", "link.txt"]}
     )
     assert both.status_code == 400, both.text
-    assert "最后一个对象" in both.json()["detail"]
     assert (batch / "seed.txt").is_file() and link.is_symlink()
 
-    only_seed = client.request(
+    only_link = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["link.txt"]}
+    )
+    assert only_link.status_code == 200, only_link.text
+    assert not link.exists() and not link.is_symlink()
+    assert (batch / "seed.txt").is_file()
+
+    last = client.request(
         "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["seed.txt"]}
     )
-    assert only_seed.status_code == 200, only_seed.text
+    assert last.status_code == 400, last.text
+    assert (batch / "seed.txt").is_file()
+
+
+def test_remove_seed_with_symlink_and_other_file_then_cleanup_dangling(client):
+    """有其它可读文件时删 seed 合法；悬空链接随后可单独删除清理；最后可读文件仍不可删。"""
+    up1 = _upload(client, "seed.txt", b"seed", rel_path="seed.txt")
+    up2 = _upload(client, "keep.txt", b"keep", rel_path="keep.txt")
+    ds_id = _register(
+        client, "demo_symlink_cleanup", [up1.json()["fileId"], up2.json()["fileId"]]
+    ).json()["dataset_id"]
+    batch = user_paths.user_home() / "uploads" / BATCH
+    link = batch / "link.txt"
+    _symlink_or_skip(link, batch / "seed.txt")
+
+    res = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["seed.txt"]}
+    )
+    assert res.status_code == 200, res.text
     assert not (batch / "seed.txt").exists()
     assert link.is_symlink()
+    assert (batch / "keep.txt").is_file()
+
+    res = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["link.txt"]}
+    )
+    assert res.status_code == 200, res.text
+    assert not link.is_symlink()
+    assert (batch / "keep.txt").is_file()
+
+    last = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["keep.txt"]}
+    )
+    assert last.status_code == 400, last.text
+
+
+def test_remove_dangling_symlink_only_dataset_and_preview_empty(client):
+    """目录只剩悬空链接：可删除该链接完成清理，且 preview 不回落 MD 表格。"""
+    spec = (
+        "# demo\n\n## 数据格式\n| 文件 | 格式 | 大小 | 说明 |\n| --- | --- | --- | --- |\n"
+        "| seed.txt | txt | 4 B | 种子 |\n"
+    )
+    up = _upload(client, "seed.txt", b"seed", rel_path="seed.txt")
+    ds_id = _register_with_spec(client, "demo_dangling_only", [up.json()["fileId"]], spec)
+    batch = user_paths.user_home() / "uploads" / BATCH
+    link = batch / "link.txt"
+    _symlink_or_skip(link, batch / "seed.txt")
+    # 模拟外部删掉真实文件：目录只剩悬空链接
+    (batch / "seed.txt").unlink()
+    assert link.is_symlink() and not link.exists()
+
+    preview = client.get(f"/api/data/{ds_id}/preview").json()
+    assert preview["files"] == []
+
+    res = client.request(
+        "DELETE", f"/api/data/{ds_id}/files", json={"paths": ["link.txt"]}
+    )
+    assert res.status_code == 200, res.text
+    assert not link.is_symlink()
+    assert client.get(f"/api/data/{ds_id}/preview").json()["files"] == []
 
 
 def test_preview_editable_false_when_data_dir_missing(client):

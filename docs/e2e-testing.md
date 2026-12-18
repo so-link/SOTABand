@@ -332,7 +332,7 @@ expect_api_consumed(
 | 浏览器消费（`DataPreviewView` / `DatasetFilesPanel`） | `test_22`：打开临时托管数据集 → 点击「添加对象」→ `FileChooser` 绑定文件 input（不带 `webkitdirectory`）→ 选择 `e2e-added.csv`（POST 200，响应 files/file_count 与页面新文件行、计数「2 个文件」对账）→ 重复上传（POST 409，顶部错误条展示「已存在同名对象」）→ 删除按钮弹确认框，取消后行仍在，确认后 DELETE 200、预览刷新行消失且计数回到 1；`e2e-dataset` 显示「只读」徽章且无添加入口 | 通过 |
 | 文件夹追加与对抗性回归（原作者修复后加严） | `test_22`：断言 `data-preview-add-folder-input` 带 `webkitdirectory`+`multiple`；点击「添加文件夹」→ `FileChooser` 绑定目录 input 且 `webkitdirectory=true` → `set_files(真实目录)` 上传含嵌套子目录的目录 → POST 返回路径保留 `<folder>/root.txt`、`<folder>/sub/nested.md`，页面目录名/嵌套文件行与计数「3 个文件」对账 → UI 删除目录（确认框 + DELETE 200）后目录内文件行消失、计数回到 1 → 删除最后一个 `seed.txt` 返回 400，页面弹出「删除失败」提示（含「最后一个对象」），关闭后文件行仍在、计数仍为 1 | 通过 |
 | 生产锚点 | `DataPreviewView.tsx` / `DatasetFilesPanel.tsx` 仅新增 `data-testid`，同步登记 `production-changes.json` 与 `selectors.py`；锚点条目仍为 28 处（更新既有两处描述） | 通过 |
-| 新增单测 | `tests/test_dataset_edit.py` 18 条通过；相关单测（upload/delete、rel_path 校验、data_registry_claim、user_files）共 147 条通过 | 通过 |
+| 新增单测 | `tests/test_dataset_edit.py` 26 条（23 passed / 3 skipped）；相关 5 个单测文件（dataset_edit、upload_delete、rel_path 校验、data_registry_claim、user_files）合计 154 条（151 passed / 3 skipped）。skipped 为 Windows 无权限创建符号链接的 3 个用例，Linux/macOS 可执行 | 通过 |
 
 补充：
 
