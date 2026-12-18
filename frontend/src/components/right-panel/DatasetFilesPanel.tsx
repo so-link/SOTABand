@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { ChevronDown, ChevronRight, Download, File, Folder, FolderOpen } from 'lucide-react'
+import { ChevronDown, ChevronRight, Download, File, Folder, FolderOpen, Loader2, Trash2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
+import { confirmDialog, alertDialog } from '@/components/ui/confirm-dialog'
 import { useResourceStore } from '@/stores/resource-store'
 import { datasetFileUrl } from '@/types/workspace'
 import { authedUrl } from '@/services/api/auth'
+import { dataApi } from '@/services/api/data'
 import { MediaPreviewModal } from '@/components/ui/media-preview-modal'
 import {
   buildPreviewTree,
@@ -38,6 +40,30 @@ export function DatasetFilesPanel({ hideHeader = false }: { hideHeader?: boolean
   const activeMdPath = useResourceStore((s) => s.activeMdPath)
   const activeTextPath = useResourceStore((s) => s.activeTextPath)
   const setActivePath = useResourceStore((s) => s.setActivePath)
+  const previewEditable = useResourceStore((s) => s.previewEditable)
+  const requestPreviewRefresh = useResourceStore((s) => s.requestPreviewRefresh)
+  const [removingPath, setRemovingPath] = useState<string | null>(null)
+
+  /** 删除数据集内对象：二次确认 → 调用接口 → 通知中栏重新拉取预览 */
+  const handleRemove = async (path: string, name: string, isDir: boolean) => {
+    if (!previewDatasetId || !path || removingPath) return
+    const ok = await confirmDialog({
+      title: isDir ? `删除目录「${name}」？` : `删除文件「${name}」？`,
+      description: '将从数据集目录中物理删除该对象，不可恢复。',
+      confirmText: '删除',
+      danger: true,
+    })
+    if (!ok) return
+    setRemovingPath(path)
+    try {
+      await dataApi.removeFiles(previewDatasetId, [path])
+      requestPreviewRefresh()
+    } catch (e) {
+      await alertDialog('删除失败', e instanceof Error ? e.message : String(e))
+    } finally {
+      setRemovingPath(null)
+    }
+  }
 
   const isFmt = (f: Record<string, unknown>, exts: string[]) => exts.includes(((f.format as string) || '').toLowerCase())
   const tableFiles = previewFiles.filter((f) => isFmt(f, ['csv', 'tsv', 'xlsx', 'xls', 'parquet', 'pq']))
@@ -126,7 +152,7 @@ export function DatasetFilesPanel({ hideHeader = false }: { hideHeader?: boolean
           <div
             onClick={() => setPreviewDir(node.path)}
             title={node.path}
-            className={`flex items-center gap-1 rounded py-1 pr-1.5 cursor-pointer transition-colors ${
+            className={`group flex items-center gap-1 rounded py-1 pr-1.5 cursor-pointer transition-colors ${
               isCurrent
                 ? 'bg-maia-accent-light text-maia-accent'
                 : 'text-maia-text-secondary hover:bg-maia-bg'
@@ -148,6 +174,19 @@ export function DatasetFilesPanel({ hideHeader = false }: { hideHeader?: boolean
               : <FolderOpen className="h-3 w-3 shrink-0 text-amber-400" />}
             <span className="min-w-0 flex-1 truncate text-[12px]">{node.name}</span>
             <span className="text-[11px] text-maia-text-muted shrink-0">{node.fileCount}</span>
+            {previewEditable && node.path && (
+              <button
+                data-testid={`data-preview-delete-dir-${node.path}`}
+                onClick={(e) => { e.stopPropagation(); handleRemove(node.path, node.name, true) }}
+                disabled={removingPath === node.path}
+                className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:text-maia-danger transition-all shrink-0"
+                title="从数据集删除该目录"
+              >
+                {removingPath === node.path
+                  ? <Loader2 className="h-3 w-3 animate-spin" />
+                  : <Trash2 className="h-3 w-3" />}
+              </button>
+            )}
           </div>
           {!folded && node.children.map(renderNode)}
         </div>
@@ -212,6 +251,19 @@ export function DatasetFilesPanel({ hideHeader = false }: { hideHeader?: boolean
               onClick={(e) => { e.stopPropagation(); download(url, name) }}
             >
               <Download className="h-3 w-3" />
+            </button>
+          )}
+          {previewEditable && (
+            <button
+              data-testid={`data-preview-delete-file-${path}`}
+              className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:text-maia-danger transition-all shrink-0"
+              title="从数据集删除该文件"
+              disabled={removingPath === path}
+              onClick={(e) => { e.stopPropagation(); handleRemove(path, name, false) }}
+            >
+              {removingPath === path
+                ? <Loader2 className="h-3 w-3 animate-spin" />
+                : <Trash2 className="h-3 w-3" />}
             </button>
           )}
         </div>

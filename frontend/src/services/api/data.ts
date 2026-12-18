@@ -126,4 +126,42 @@ export const dataApi = {
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     return res.json() as Promise<{ files: Array<{ name: string; path: string; format: string; size: number }>; count: number }>
   },
+
+  /**
+   * 向数据集添加对象（文件/文件夹），返回与 /preview 同形的最新详情。
+   * 仅平台托管目录可写；同名对象后端返回 409。
+   */
+  async addFiles(
+    datasetId: string,
+    items: Array<{ file: File; relPath?: string }>,
+  ): Promise<Record<string, unknown>> {
+    const formData = new FormData()
+    for (const { file, relPath } of items) {
+      formData.append('files', file)
+      formData.append('rel_paths', relPath || '')
+    }
+    const res = await fetch(`${BASE_URL}/api/data/${encodeURIComponent(datasetId)}/files`, {
+      method: 'POST', body: formData,
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      const detail = typeof err.detail === 'string' ? err.detail : (err.detail ? JSON.stringify(err.detail) : '添加失败')
+      throw new Error(detail)
+    }
+    return res.json()
+  },
+
+  /** 从数据集删除对象（paths 为数据集内相对路径），返回与 /preview 同形的最新详情。 */
+  async removeFiles(datasetId: string, paths: string[]): Promise<Record<string, unknown>> {
+    const res = await fetch(`${BASE_URL}/api/data/${encodeURIComponent(datasetId)}/files`, {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths }),
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }))
+      const detail = typeof err.detail === 'string' ? err.detail : (err.detail ? JSON.stringify(err.detail) : '删除失败')
+      throw new Error(detail)
+    }
+    return res.json()
+  },
 }

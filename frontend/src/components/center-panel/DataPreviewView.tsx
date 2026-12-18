@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react'
-import { Database, Image, Loader2, ChevronLeft, ChevronRight, Plus, Package, FileText, Download } from 'lucide-react'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { Database, Image, Loader2, ChevronLeft, ChevronRight, Plus, Package, FileText, Download, FolderPlus, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardBody } from '@/components/ui/card'
@@ -15,6 +15,7 @@ import { authedUrl } from '@/services/api/auth'
 import { MediaPreviewModal } from '@/components/ui/media-preview-modal'
 import { filePathOf } from '@/lib/preview-file-tree'
 import { PreviewWithSidebar } from './PreviewWithSidebar'
+import { dataApi } from '@/services/api/data'
 import type { DataResource } from '@/types/resources'
 
 const BASE_URL = ''
@@ -53,29 +54,95 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
   const activeTextPath = useResourceStore((s) => s.activeTextPath)
   const setActivePath = useResourceStore((s) => s.setActivePath)
   const setPreviewFiles = useResourceStore((s) => s.setPreviewFiles)
+  const refreshPreviewFiles = useResourceStore((s) => s.refreshPreviewFiles)
+  const setPreviewEditable = useResourceStore((s) => s.setPreviewEditable)
+  const requestPreviewRefresh = useResourceStore((s) => s.requestPreviewRefresh)
+  const updateDatasetMeta = useResourceStore((s) => s.updateDatasetMeta)
+  const previewReloadToken = useResourceStore((s) => s.previewReloadToken)
   // MD 文档（说明文档 / spec）默认收起，只显示数据预览，与工具详情一致
   const [showDoc, setShowDoc] = useState(false)
   // 图片放大预览：模态框内可跨页翻页，-1 表示未打开
   const [previewImage, setPreviewImage] = useState(-1)
+  // 数据集对象增删：文件/文件夹选择器 + 上传中/失败提示
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const dirInputRef = useRef<HTMLInputElement>(null)
+  const loadedDatasetIdRef = useRef<string | null>(null)
+  const [uploading, setUploading] = useState(false)
+  const [editError, setEditError] = useState('')
+
+  // <input type="file"> 的「选文件」「选文件夹」互斥，用两个隐藏 input 共用入口。
+  // 目录 input 是 detail.editable 为真后才条件渲染的，不能放在组件挂载时跑一次的
+  // useEffect 里设 webkitdirectory（那时 ref 还是 null，属性会永远缺失、对话框退化成
+  // 选文件）。挂载瞬间由 ref 回调赋值：无论何时/切换数据集后重新挂载都能生效。
+  const setDirInputRef = useCallback((el: HTMLInputElement | null) => {
+    dirInputRef.current = el
+    if (el) el.webkitdirectory = true
+  }, [])
+
+  const activeDatasetId = dataset?.id
 
   useEffect(() => {
-    if (!dataset) return
-    setPage(1)
-    // 换数据集时关掉图片模态框，避免下标停在上一个数据集的图片上
-    setPreviewImage(-1)
-    // 先清空上一数据集的文件清单，避免右栏短暂显示旧数据集的文件
-    setPreviewFiles(dataset.id, [])
-    setLoading(true)
-    fetch(`${BASE_URL}/api/data/${dataset.id}/preview`)
+    if (!activeDatasetId) return
+    const isRefresh = loadedDatasetIdRef.current === activeDatasetId
+    let cancelled = false
+    if (!isRefresh) {
+      setPage(1)
+      // 换数据集时关掉图片模态框，避免下标停在上一个数据集的图片上
+      setPreviewImage(-1)
+      // 先清空上一数据集的文件清单，避免右栏短暂显示旧数据集的文件
+      setPreviewFiles(activeDatasetId, [])
+      setLoading(true)
+    }
+    fetch(`${BASE_URL}/api/data/${activeDatasetId}/preview`)
       .then(r => r.json())
       .then(d => {
+        if (cancelled) return
         setDetail(d)
         // 文件清单发布到 store，右栏据此渲染文件列表
-        setPreviewFiles(dataset.id, (d?.files as Array<Record<string, unknown>>) || [])
+        const files = (d?.files as Array<Record<string, unknown>>) || []
+        if (isRefresh) refreshPreviewFiles(activeDatasetId, files)
+        else {
+          setPreviewFiles(activeDatasetId, files)
+          loadedDatasetIdRef.current = activeDatasetId
+        }
+        setPreviewEditable(Boolean(d?.editable), String(d?.editable_reason || ''))
+        if (d?.dataset && typeof d.dataset === 'object') {
+          updateDatasetMeta(activeDatasetId, d.dataset as Record<string, unknown>)
+        }
         setLoading(false)
       })
-      .catch(() => setLoading(false))
-  }, [dataset, setPreviewFiles])
+      .catch(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
+  }, [activeDatasetId, previewReloadToken, setPreviewFiles, refreshPreviewFiles, setPreviewEditable, updateDatasetMeta])
+
+  const doAddObjects = async (items: Array<{ file: File; relPath?: string }>) => {
+    if (!dataset || items.length === 0) return
+    setUploading(true)
+    setEditError('')
+    try {
+      await dataApi.addFiles(dataset.id, items)
+      requestPreviewRefresh()
+    } catch (e) {
+      setEditError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const handleAddFilesChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const list = e.target.files
+    if (list?.length) await doAddObjects(Array.from(list).map((file) => ({ file })))
+    e.target.value = ''
+  }
+
+  const handleAddFolderChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const list = e.target.files
+    if (list?.length) {
+      // webkitRelativePath 首段是用户选中的文件夹名，保留它维持目录结构
+      await doAddObjects(Array.from(list).map((file) => ({ file, relPath: file.webkitRelativePath || file.name })))
+    }
+    e.target.value = ''
+  }
 
   if (!dataset) {
     // 空态：充分利用中栏空间。有数据集则列出供选择；没有则引导创建/管理。
@@ -194,6 +261,41 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
                 </span>
               )}
             </div>
+            {detail?.editable === true && (
+              <>
+                <input ref={fileInputRef} type="file" multiple className="hidden" data-testid="data-preview-add-files-input" onChange={handleAddFilesChange} />
+                <input ref={setDirInputRef} type="file" multiple className="hidden" data-testid="data-preview-add-folder-input" onChange={handleAddFolderChange} />
+                <button
+                  data-testid="data-preview-add-files"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={uploading}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border border-maia-border text-maia-text-secondary hover:text-maia-accent hover:border-maia-accent/40 disabled:opacity-50 transition-colors shrink-0"
+                  title="向数据集添加文件（可多选）"
+                >
+                  {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                  添加对象
+                </button>
+                <button
+                  data-testid="data-preview-add-folder"
+                  onClick={() => dirInputRef.current?.click()}
+                  disabled={uploading}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border border-maia-border text-maia-text-secondary hover:text-maia-accent hover:border-maia-accent/40 disabled:opacity-50 transition-colors shrink-0"
+                  title="向数据集添加文件夹（保留目录结构）"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  添加文件夹
+                </button>
+              </>
+            )}
+            {detail && detail.editable === false && (
+              <span
+                data-testid="data-preview-readonly"
+                className="inline-flex items-center h-7 px-2.5 rounded text-[12px] whitespace-nowrap border border-maia-border text-maia-text-muted cursor-help shrink-0"
+                title={String(detail.editable_reason || '')}
+              >
+                只读
+              </span>
+            )}
             <a
               href={`${BASE_URL}/api/data/${encodeURIComponent(dataset.id)}/archive`}
               className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded text-[12px] whitespace-nowrap border border-transparent text-maia-text-muted hover:bg-maia-sidebar-hover hover:text-maia-text transition-colors shrink-0"
@@ -204,6 +306,15 @@ export function DataPreviewView({ datasetId }: { datasetId?: string }) {
             </a>
           </div>
         </div>
+
+        {editError && (
+          <div data-testid="data-preview-edit-error" className="flex items-center gap-2 px-3 h-8 border-t border-maia-border/60 text-[12px] text-maia-danger">
+            <span className="truncate flex-1" title={editError}>{editError}</span>
+            <button onClick={() => setEditError('')} className="shrink-0 hover:text-maia-text" title="关闭">
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
 
         {(specMd || mdFiles.length > 0) && (
           <div className="flex items-center gap-1 px-3 h-9 border-t border-maia-border/60 overflow-x-auto">

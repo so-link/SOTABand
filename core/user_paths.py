@@ -45,7 +45,7 @@ import contextvars
 import logging
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from config.settings import settings
 
@@ -201,3 +201,69 @@ def auth_dir() -> Path:
     放用户根下的 _platform/（非数字目录一律不是用户），不落源码目录。
     """
     return USER_HOME_ROOT / "_platform" / "auth"
+
+
+# ── 用户目录内相对路径校验（文件夹上传 / 数据集增删对象共用） ──
+# 以下常量与 :func:`safe_rel_path` 是从 ``app/api/routes/file_routes.py``
+# 下沉来的唯一实现：上传接口与数据集编辑接口都接收浏览器给的相对路径，
+# 两处各维护一份校验迟早会漏掉一条绕过写法。纯核心层只抛 ``ValueError``，
+# HTTP 状态码由路由层自行包装。
+
+REL_PATH_MAX_LEN = 1024
+REL_PATH_MAX_PARTS = 32
+REL_SEGMENT_MAX = 255
+# Windows 文件名禁用字符 + 控制字符
+_REL_PATH_BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
+# Windows 保留设备名：CON / NUL / COM1 … 在 NTFS 上创建会失败或行为异常
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL", "CLOCK$",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def safe_rel_path(raw: str) -> str:
+    """校验并归一化「用户目录内的相对路径」。
+
+    接受形如 ``mydata/images/a.jpg`` 的 POSIX 分隔路径，返回同样形态。
+    非法一律抛 ``ValueError``，不做"尽力修复"——修复过的路径更容易写出
+    预期之外的位置。
+
+    挡掉的写法（都有对应的绕过手法，缺一条就是路径穿越）：
+    - 反斜杠：Windows 分隔符，``a\\..\\..\\x`` 在只检查 "/" 的实现里会漏
+    - 盘符：``E:/x`` 在 Windows 上被 Path 当作绝对路径，直接跳到 E 盘
+    - 前导 "/"：绝对路径
+    - ".." / "." / 空段：``a//b`` 这类会被某些路径函数压缩，结果和预期不一致
+    - Windows 禁用字符与控制字符
+    """
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("文件相对路径为空")
+    if len(s) > REL_PATH_MAX_LEN:
+        raise ValueError("文件相对路径过长")
+    if "\\" in s:
+        raise ValueError("文件相对路径不能含反斜杠")
+    # 盘符必须在归一化前判断：PureWindowsPath 才认 "E:/x"
+    if PureWindowsPath(s).drive:
+        raise ValueError("文件相对路径不能含盘符")
+    if s.startswith("/"):
+        raise ValueError("文件相对路径不能是绝对路径")
+
+    parts = s.split("/")
+    if len(parts) > REL_PATH_MAX_PARTS:
+        raise ValueError("文件相对路径层级过深")
+    for part in parts:
+        if not part or part in (".", ".."):
+            raise ValueError(f"文件相对路径含非法片段: {part!r}")
+        if _REL_PATH_BAD_CHARS.search(part):
+            raise ValueError(f"文件名含非法字符: {part!r}")
+        if len(part) > REL_SEGMENT_MAX:
+            raise ValueError(f"文件名过长（>{REL_SEGMENT_MAX} 字符）: {part[:20]}…")
+        # Windows 会把结尾的点和空格静默去掉，导致两个不同名字落到同一文件
+        if part.rstrip(" .") != part:
+            raise ValueError(f"文件名不能以点或空格结尾: {part!r}")
+        # 保留设备名对扩展名同样生效（CON.txt 也是 CON）
+        stem = part.split(".")[0].strip().upper()
+        if stem in _WIN_RESERVED_NAMES:
+            raise ValueError(f"文件名是 Windows 保留名: {part!r}")
+    return "/".join(parts)

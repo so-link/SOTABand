@@ -43,3 +43,8 @@ class MatchToolsRequest(BaseModel):
 class PreviewRequest(BaseModel):
     """预览数据集"""
     dataset_id: str = Field(default="", alias="datasetId")
+
+
+class RemoveDatasetFilesRequest(BaseModel):
+    """删除数据集内对象（文件或子目录），路径为数据集目录内的相对路径"""
+    paths: list[str] = Field(default_factory=list)
