@@ -2,11 +2,12 @@
 
 import os
 import re
+import shutil
 import time
 import json as _json
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.schemas.data_schemas import (
@@ -14,10 +15,12 @@ from app.api.schemas.data_schemas import (
     GenerateDataSpecRequest,
     RegisterDatasetRequest,
     MatchToolsRequest,
+    RemoveDatasetFilesRequest,
 )
 from core.llm.client import create_llm_client
 from core.resource.registry.data_registry import DataRegistry
 from core.user_context import get_current_user_id
+from core.user_paths import safe_rel_path, user_home
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif"}
 _TEXT_SUFFIXES = {".txt", ".md", ".csv", ".json"}
@@ -179,6 +182,206 @@ async def _owned_dataset(dataset_id: str) -> dict:
     if not entry or not registry.is_visible(entry, get_current_user_id()):
         raise HTTPException(404, f"Dataset '{dataset_id}' not found")
     return entry
+
+
+# ── 数据集对象增删（编辑）安全规则 ──
+# 与 delete_dataset 共用同一套「平台托管目录」白名单：只有平台自己建的
+# 目录才允许物理增删；用户自己的源目录只读，避免借编辑接口删掉源数据。
+# 数据集仍然等于「data_path 目录」，不引入显式清单——所有读取方（预览、
+# 工具、Agent 附件）都按目录扫描，保持目录即成员关系才不会波及它们。
+
+def _managed_roots() -> tuple[Path, Path]:
+    """返回 (平台数据目录根, 上传根)，均已 resolve。"""
+    managed_root = registry._get_data_dir().resolve()
+    upload_root = (user_home() / "uploads").resolve()
+    return managed_root, upload_root
+
+
+def _is_forbidden_data_root(resolved: Path, managed_root: Path, upload_root: Path) -> bool:
+    """数据根 / 上传根 / 用户目录本身永远不允许当数据集对象目录编辑或删除。"""
+    return resolved in {
+        managed_root,
+        managed_root.parent,
+        managed_root.parent.parent,
+        upload_root,
+        upload_root.parent,
+    }
+
+
+def _is_managed_data_dir(resolved: Path, managed_root: Path, upload_root: Path) -> bool:
+    """是否平台托管的可写目录（数据空间 datasets/ 下，或上传批次 dataset_<数字>）。"""
+    if _is_forbidden_data_root(resolved, managed_root, upload_root):
+        return False
+    return resolved.is_relative_to(managed_root) or _upload_batch_of(resolved, upload_root) is not None
+
+
+def _shared_dataset_ids(dataset_id: str | None, resolved: Path) -> list[str]:
+    """指向该目录、其子目录或父目录的其他数据集 id（共享物理目录即视为共用）。
+
+    既查子目录也查父目录：数据集 A=uploads/batch/sub、B=uploads/batch 时，
+    删 A 里的文件同样改变 B 的内容，两个方向都要拦住。
+
+    只读本用户私有 registry：与写路径同源（新建/更新一律写私有），且避免
+    内置条目的相对 data_path 在不同资源根下解析后与私有目录误判成共用。
+    """
+    shared: list[str] = []
+    for e in registry._read_private():
+        if str(e.get("id")) == str(dataset_id):
+            continue
+        raw = e.get("data_path", "")
+        if not raw or not str(raw).strip():
+            continue
+        try:
+            other = registry.resolve_data_path(raw).resolve()
+        except (OSError, ValueError):
+            continue
+        if other == resolved or other.is_relative_to(resolved) or resolved.is_relative_to(other):
+            shared.append(str(e.get("id")))
+    return shared
+
+
+def _editable_status(entry: dict) -> tuple[bool, str]:
+    """数据集是否允许增删对象；返回 (editable, 不可编辑原因)。"""
+    raw = entry.get("data_path", "")
+    if not raw or not str(raw).strip():
+        return False, "数据集未关联本地数据目录"
+    data_path = registry.resolve_data_path(raw)
+    if not data_path.exists() or not data_path.is_dir():
+        return False, "数据目录不存在（可能注册于其他机器或已被删除）"
+    resolved = data_path.resolve()
+    managed_root, upload_root = _managed_roots()
+    if _is_forbidden_data_root(resolved, managed_root, upload_root):
+        return False, "数据目录是平台根目录，不允许编辑"
+    if not _is_managed_data_dir(resolved, managed_root, upload_root):
+        return False, "该数据集目录不在平台托管范围（可能是用户自己的源目录），不支持增删对象"
+    shared = _shared_dataset_ids(entry.get("id"), resolved)
+    if shared:
+        return False, f"该目录被其他数据集共用：{', '.join(shared)}，不支持编辑"
+    return True, ""
+
+
+def _resolve_object_path(data_path: Path, rel: str) -> Path:
+    """数据集内相对路径 → 绝对路径；不跟随最后一段符号链接，越界 403。
+
+    父目录必须 resolve 后仍在数据集根内（防中间目录是指向外部的符号链接）；
+    最后一段保留原名，删除符号链接时只 unlink 链接本身，不会误删链接指向的文件。
+    """
+    raw = data_path / rel
+    resolved_parent = raw.parent.resolve()
+    try:
+        resolved_parent.relative_to(data_path)
+    except ValueError:
+        raise HTTPException(403, f"不允许访问数据集目录之外的路径: {rel}")
+    return resolved_parent / raw.name
+
+
+def _entry_readable_after_removal(entry: Path, data_path: Path, is_removed) -> bool:
+    """模拟删除后 entry 是否仍是可读文件（供「最后一个对象」判定使用）。
+
+    is_removed(rel) 判断某词法相对路径是否被本次删除覆盖：
+    - 普通文件 / 符号链接目标：精确命中；
+    - 非链接目录目标：命中自身或其后代。
+
+    符号链接按其终态目标判断：目标在数据集内且被本次删除覆盖时，链接删除后
+    会变成悬空链接，不再算可读文件；目标在数据集外时只看它当前是否存在。
+    """
+    try:
+        rel = entry.relative_to(data_path)
+    except ValueError:
+        return False
+    if is_removed(rel):
+        return False
+    if entry.is_symlink():
+        try:
+            target = entry.resolve()
+        except OSError:
+            return False
+        if target == data_path or data_path in target.parents:
+            try:
+                target_rel = target.relative_to(data_path)
+            except ValueError:
+                return False
+            if is_removed(target_rel):
+                return False
+        return target.is_file()
+    return entry.is_file()
+
+
+def _purge_user_files_under(targets: list[tuple[Path, bool]]) -> None:
+    """物理删除后清掉指向这些路径的 user_files 登记（只清登记，不再删文件）。
+
+    targets: [(绝对路径, 是否目录)]。目录按前缀匹配其下所有登记，文件精确匹配。
+    """
+    from core import user_files
+
+    if not targets:
+        return
+    # 与 user_files.to_rel() 及已 resolve 的 target 同口径：用户根含符号链接/联接点时
+    # 不归一化会导致前缀比较永远不命中、登记清不掉
+    home = user_home().resolve()
+    prefixes = [os.path.normcase(str(t) + os.sep) for t, is_dir in targets if is_dir]
+    exacts = {os.path.normcase(str(t)) for t, is_dir in targets if not is_dir}
+    for rec in user_files.list_files():
+        p = os.path.normcase(str(home / rec["rel_path"]))
+        if p in exacts or any(p.startswith(pref) for pref in prefixes):
+            user_files.delete(rec["file_id"], purge=False)
+
+
+_DIR_SECTION_RE = re.compile(r"(?ms)^## 数据集目录[ \t]*\r?\n.*?(?=^## |\Z)")
+
+
+def _refresh_spec_dir_section(entry: dict, data_path: Path, stats: dict) -> None:
+    """幂等刷新 MD 规范里机器生成的「## 数据集目录」段；没有该段则追加。
+
+    只改这一段：注册时由接口追加（或对话注册生成），路径/文件数/总大小/格式
+    全是机器值。用户或 LLM 手写的其他章节（如「## 3. 数据格式」）保持原样，
+    预览的文件清单本来就以实际目录扫描为准。
+    """
+    spec_path = registry._get_def_dir() / f"{entry.get('id', '')}.md"
+    if not spec_path.exists():
+        return
+    try:
+        text = spec_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    block = (
+        "## 数据集目录\n"
+        f"- **路径**: `{data_path}`\n"
+        f"- **文件数**: {stats['file_count']}\n"
+        f"- **总大小**: {stats['total_size']} bytes\n"
+        f"- **格式**: {', '.join(stats['formats']) or '未知'}\n"
+    )
+    if _DIR_SECTION_RE.search(text):
+        # 用函数替换：block 里含 Windows 路径反斜杠，字符串替换会被 re 当转义序列解析
+        new_text = _DIR_SECTION_RE.sub(lambda _m: block + "\n", text, count=1)
+    else:
+        sep = "\n\n---\n" if text.strip() else ""
+        new_text = text.rstrip() + sep + block
+    if new_text != text:
+        try:
+            spec_path.write_text(new_text, encoding="utf-8")
+        except OSError:
+            pass
+
+
+async def _refresh_dataset_after_mutation(dataset_id: str) -> None:
+    """增删对象后重扫目录，同步 registry 元数据与 MD「数据集目录」段。"""
+    from core.resource.registry.data_registry import scan_data_dir
+
+    entry = await registry.get(dataset_id)
+    if entry is None:
+        return
+    data_path = registry.resolve_data_path(entry.get("data_path", ""))
+    if not data_path.exists() or not data_path.is_dir():
+        return
+    stats = scan_data_dir(data_path)
+    updates = {
+        "file_count": stats["file_count"],
+        "total_size": stats["total_size"],
+        "formats": stats["formats"],
+    }
+    await registry.update(dataset_id, updates)
+    _refresh_spec_dir_section({**entry, **updates}, data_path, stats)
 
 
 SPEC_PROMPT = """你是一个数据集规格文档生成器。你必须严格根据用户提供的数据文件信息来生成文档，
@@ -862,11 +1065,8 @@ async def get_raw_file(dataset_id: str, path: str = Query(..., description="数�
     )
 
 
-@router.get("/{dataset_id}/preview")
-async def preview_dataset(dataset_id: str):
-    """预览数据集 — 从 MD 文档解析文件列表 + 匹配预览工具"""
-    entry = await _owned_dataset(dataset_id)
-
+async def _preview_payload(dataset_id: str, entry: dict) -> dict:
+    """构造预览响应（GET /preview 与增删对象接口共用，返回最新的文件清单）。"""
     spec_path = registry._get_def_dir() / f"{dataset_id}.md"
     spec_md = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
 
@@ -877,7 +1077,7 @@ async def preview_dataset(dataset_id: str):
     meta = {f["name"]: f for f in files}
     data_path = registry.resolve_data_path(entry.get("data_path", ""))
     scanned = []
-    if data_path.exists():
+    if data_path.is_dir():
         for f in sorted(data_path.rglob("*")):
             if not f.is_file():
                 continue
@@ -889,16 +1089,227 @@ async def preview_dataset(dataset_id: str):
                 "size": f.stat().st_size,
                 "description": info.get("description", ""),
             })
-    if scanned:
+        # 本地目录存在时以实际扫描为准（允许空列表）：空目录或只剩悬空链接时
+        # 不能回落到 MD 表格，否则会把已删除的文件当幽灵条目返回；
+        # 仅当数据目录不存在（远端或本机无数据的历史条目）才保留 MD 表格展示。
         files = scanned
 
     # 预览工具：优先用缓存，没有缓存则跳过（避免每次点击都调 LLM）
     preview_tool = entry.get("preview_tool")
+    editable, editable_reason = _editable_status(entry)
 
     return {
         "dataset": entry, "spec_md": spec_md, "files": files,
         "preview_tool": preview_tool, "has_preview_tool": preview_tool is not None,
+        "editable": editable, "editable_reason": editable_reason,
     }
+
+
+@router.get("/{dataset_id}/preview")
+async def preview_dataset(dataset_id: str):
+    """预览数据集 — 从 MD 文档解析文件列表 + 匹配预览工具"""
+    entry = await _owned_dataset(dataset_id)
+    return await _preview_payload(dataset_id, entry)
+
+
+@router.post("/{dataset_id}/files")
+async def add_dataset_files(
+    dataset_id: str,
+    files: list[UploadFile] = File(...),
+    rel_paths: list[str] = Form(default=[]),
+):
+    """向数据集添加对象（复制进 data_path，保留相对路径）。
+
+    仅平台托管目录可写（与 delete_dataset 同一白名单）；同名对象 409 不覆盖；
+    任一写入失败回滚本次已写入的文件。响应与 /preview 同形，前端可直接刷新。
+    """
+    entry = await _owned_dataset(dataset_id)
+    editable, reason = _editable_status(entry)
+    if not editable:
+        raise HTTPException(409, reason)
+    if not files:
+        raise HTTPException(400, "未选择要添加的文件")
+    data_path = registry.resolve_data_path(entry.get("data_path", "")).resolve()
+
+    planned: list[tuple[str, UploadFile, Path]] = []
+    # 同批查重 / 路径前缀冲突用集合索引，避免大目录（数千文件）批量上传退化为 O(N²)
+    planned_files: set[str] = set()
+    planned_dir_prefixes: set[str] = set()
+    for i, up in enumerate(files):
+        raw_rel = rel_paths[i] if i < len(rel_paths) else ""
+        if not raw_rel.strip():
+            # 浏览器给的 filename 只取 basename（不信任其路径成分）
+            raw_rel = (up.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        try:
+            rel = safe_rel_path(raw_rel)
+        except ValueError as exc:
+            raise HTTPException(400, f"{up.filename or '文件'}: {exc}")
+        # Windows 文件系统大小写不敏感：A.txt 与 a.txt 同批提交会互相覆盖
+        key = os.path.normcase(rel)
+        if key in planned_files:
+            raise HTTPException(409, f"同一次上传中存在重复对象: {rel}")
+        key_parts = key.split(os.sep)
+        prefixes = [os.sep.join(key_parts[:k]) for k in range(1, len(key_parts))]
+        # 双向前缀冲突：已计划文件占用了当前路径的父级，或当前路径占用了已计划文件的父级
+        if any(p in planned_files for p in prefixes) or key in planned_dir_prefixes:
+            raise HTTPException(409, f"同一次上传中存在路径冲突: {rel}")
+        # 父级逐段检查：存在但不是目录（含同名文件、悬空链接）属于对象冲突，
+        # 不能等到写入 mkdir 时才抛 500（且 OSError 文案会带本机绝对路径）
+        cur = data_path
+        for part in rel.split("/")[:-1]:
+            cur = cur / part
+            if not cur.exists() and not cur.is_symlink():
+                break  # 该层不存在，更深层也不可能存在，省掉后续逐段 stat
+            if not cur.is_dir():
+                bad_rel = cur.relative_to(data_path).as_posix()
+                raise HTTPException(409, f"对象路径的父级不是目录: {bad_rel}")
+        dest = _resolve_object_path(data_path, rel)
+        if dest.exists() or dest.is_symlink():
+            raise HTTPException(409, f"数据集内已存在同名对象: {rel}")
+        planned_files.add(key)
+        planned_dir_prefixes.update(prefixes)
+        planned.append((rel, up, dest))
+
+    written: list[Path] = []
+    created_dirs: list[Path] = []
+    try:
+        for rel, up, dest in planned:
+            # 记下本次新建的各级父目录（mkdir 前记录，即使建到一半失败也能回滚清理）
+            missing: list[Path] = []
+            cur = dest.parent
+            while cur != data_path and not cur.exists():
+                missing.append(cur)
+                cur = cur.parent
+            created_dirs.extend(reversed(missing))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # 独占创建：并发下已有同名文件会抛 FileExistsError，避免静默覆盖
+            with open(dest, "xb") as f:
+                # 先登记再拷贝：copy 中途失败时这个刚创建的空文件也要被回滚删掉
+                written.append(dest)
+                shutil.copyfileobj(up.file, f)
+    except OSError as exc:
+        # 半成品回滚：删掉本次已写入的文件与新建空目录，避免"上传了一半"
+        for p in written:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        for d in reversed(created_dirs):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        err = exc.strerror or type(exc).__name__
+        if isinstance(exc, (FileExistsError, NotADirectoryError, IsADirectoryError)):
+            raise HTTPException(409, f"对象路径冲突: {rel}: {err}")
+        raise HTTPException(500, f"写入失败: {rel}: {err}")
+
+    await _refresh_dataset_after_mutation(dataset_id)
+    fresh = await registry.get(dataset_id) or entry
+    return await _preview_payload(dataset_id, fresh)
+
+
+@router.delete("/{dataset_id}/files")
+async def remove_dataset_files(dataset_id: str, req: RemoveDatasetFilesRequest):
+    """从数据集删除对象（文件或子目录树）——物理删除，仅平台托管目录可写。
+
+    最后一个对象按「删除后是否仍有可读文件」判定：原本有可读文件而删除后
+    变成 0 个可读文件则 400（避免留下不可用空壳）；目录内只剩悬空链接时
+    允许删除清理。空父目录自动清理；被删文件对应的 user_files 登记一并清理。
+    """
+    entry = await _owned_dataset(dataset_id)
+    editable, reason = _editable_status(entry)
+    if not editable:
+        raise HTTPException(409, reason)
+    if not req.paths:
+        raise HTTPException(400, "paths 不能为空")
+    data_path = registry.resolve_data_path(entry.get("data_path", "")).resolve()
+
+    targets: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for raw in req.paths:
+        try:
+            rel = safe_rel_path(raw)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        target = _resolve_object_path(data_path, rel)
+        if target == data_path:
+            raise HTTPException(400, "不能删除数据集根目录")
+        if not target.exists() and not target.is_symlink():
+            raise HTTPException(404, f"对象不存在: {rel}")
+        if target in seen:
+            raise HTTPException(400, f"重复的对象路径: {rel}")
+        seen.add(target)
+        targets.append((rel, target))
+
+    # 相互包含的路径（如 a 与 a/b）不允许同批提交：删外层已足以覆盖内层
+    for i, (_, t) in enumerate(targets):
+        for j, (_, u) in enumerate(targets):
+            if i != j and (t.is_relative_to(u) or u.is_relative_to(t)):
+                raise HTTPException(400, "删除路径相互包含，请只保留最外层路径")
+
+    # 「最后一个对象」按删除后是否仍有可读文件判断：
+    # - 词法相对路径匹配删除范围（与删除语义一致：链接只删链接本身，目录树按前缀包含）；
+    # - 符号链接跟随终态目标判定删除后是否还可读（指向被删目标的链接会变悬空，不算可读）；
+    # - 原本就没有可读文件（如目录内只剩悬空链接）时允许删除清理，不把数据集锁死。
+    target_rels = [
+        (target.relative_to(data_path), target.is_dir() and not target.is_symlink())
+        for _, target in targets
+    ]
+
+    def _is_removed(rel: Path) -> bool:
+        for rel_t, is_dir_target in target_rels:
+            if rel == rel_t or (is_dir_target and rel_t in rel.parents):
+                return True
+        return False
+
+    has_readable_before = False
+    remaining_readable = 0
+    for f in data_path.rglob("*"):
+        if f.is_dir() and not f.is_symlink():
+            continue
+        if f.is_file():
+            has_readable_before = True
+        if _entry_readable_after_removal(f, data_path, _is_removed):
+            remaining_readable += 1
+    if has_readable_before and remaining_readable == 0:
+        raise HTTPException(400, "不能删除数据集内的最后一个对象")
+
+    removed_targets: list[tuple[Path, bool]] = []
+    failures: list[str] = []
+    try:
+        for rel, target in targets:
+            is_dir_target = target.is_dir() and not target.is_symlink()
+            try:
+                if is_dir_target:
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+            except OSError as exc:
+                failures.append(f"{rel}: {exc.strerror or type(exc).__name__}")
+                continue
+            removed_targets.append((target, is_dir_target))
+            # 清掉因此变空的父目录，直到数据集根（不删数据集根本身）
+            parent = target.parent
+            while parent != data_path and parent.is_relative_to(data_path):
+                try:
+                    if any(parent.iterdir()):
+                        break
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+    finally:
+        # 即使中途失败/抛错，也要对已成功删除的对象清登记并刷新元数据，
+        # 否则磁盘与 registry/MD/user_files 不一致（删除无法回滚已删文件）
+        _purge_user_files_under(removed_targets)
+        await _refresh_dataset_after_mutation(dataset_id)
+
+    if failures:
+        prefix = "部分对象删除失败" if removed_targets else "删除失败"
+        raise HTTPException(500, f"{prefix}: " + "; ".join(failures))
+    fresh = await registry.get(dataset_id) or entry
+    return await _preview_payload(dataset_id, fresh)
 
 
 @router.get("/search/find")
@@ -908,18 +1319,6 @@ async def search_datasets(q: str = "", tags: str = ""):
     results = await discoverer.search(query=q, tags=tag_list,
                                       owner=get_current_user_id())
     return {"datasets": results}
-
-
-def _entry_points_into(entry: dict, target) -> bool:
-    """该条目的 data_path 是否等于 target 或位于 target 之下。"""
-    raw = entry.get("data_path", "")
-    if not raw:
-        return False
-    try:
-        p = registry.resolve_data_path(raw).resolve()
-    except (OSError, ValueError):
-        return False
-    return p == target or p.is_relative_to(target)
 
 
 def _upload_batch_of(path, upload_root):
@@ -958,43 +1357,23 @@ async def delete_dataset(dataset_id: str):
     """
     entry = await _owned_dataset(dataset_id)
 
-    import shutil
-
-    from core import user_files
-    from core.user_paths import user_home
-
     data_path = registry.resolve_data_path(entry.get("data_path", ""))
-    managed_root = registry._get_data_dir().resolve()
-    upload_root = (user_home() / "uploads").resolve()
+    managed_root, upload_root = _managed_roots()
     files_removed = False
     files_kept_reason = ""
 
     resolved = data_path.resolve() if data_path.exists() else None
     if resolved is not None and resolved.is_dir():
         # 数据根与用户目录本身永远不能删
-        forbidden = {
-            managed_root,
-            managed_root.parent,
-            managed_root.parent.parent,
-            upload_root,
-            upload_root.parent,
-        }
-        if resolved in forbidden:
+        if _is_forbidden_data_root(resolved, managed_root, upload_root):
             raise HTTPException(400, "拒绝删除数据根目录")
 
-        in_managed = resolved.is_relative_to(managed_root)
         # 上传批次目录：平台自己建的。名字用正则卡死，不靠前缀猜——
         # subdir 是客户端传的字符串，任何调用方都能伪造 dataset_123。
         # 用「向上找批次祖先」而不是「父目录等于 uploads」，兼容 data_path
         # 记成批次内子目录的旧条目。
-        in_upload_batch = _upload_batch_of(resolved, upload_root) is not None
-
-        if in_managed or in_upload_batch:
-            shared_with = [
-                str(e.get("id"))
-                for e in registry._read_private()
-                if e.get("id") != dataset_id and _entry_points_into(e, resolved)
-            ]
+        if _is_managed_data_dir(resolved, managed_root, upload_root):
+            shared_with = _shared_dataset_ids(dataset_id, resolved)
             if shared_with:
                 files_kept_reason = f"该目录仍被其他数据集引用：{', '.join(shared_with)}"
             else:
@@ -1014,14 +1393,7 @@ async def delete_dataset(dataset_id: str):
     # （GET /api/file 仍会列出、resolve 时才抛 FileNotFoundError）。
     # purge=False：文件已随目录删除，这里只清登记。
     if files_removed and resolved is not None:
-        # 两边都归一化再比：resolved 已经 resolve 过，user_home() 还是 .env
-        # 里的原样字符串；Windows 上盘符大小写不一致会让 startswith 恒为假，
-        # 已删文件的登记行就清不掉，GET /api/file 继续列出、点开才 404。
-        prefix = os.path.normcase(str(resolved) + os.sep)
-        home = user_home()
-        for rec in user_files.list_files():
-            if os.path.normcase(str(home / rec["rel_path"])).startswith(prefix):
-                user_files.delete(rec["file_id"], purge=False)
+        _purge_user_files_under([(resolved, True)])
 
     # 删除 MD 文档
     spec_path = registry._get_def_dir() / f"{dataset_id}.md"

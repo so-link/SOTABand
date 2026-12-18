@@ -4,6 +4,7 @@ import { agentApi } from '@/services/api/agent'
 import { toolApi } from '@/services/api/tool'
 import { dataApi } from '@/services/api/data'
 import { taskApi, type TaskRecord, type RecentAgentRecord } from '@/services/api/task'
+import { filePathOf } from '@/lib/preview-file-tree'
 
 /** 后端任务记录 → 左栏「任务历史」Resource 形状 */
 function taskToResource(t: TaskRecord): TaskResource {
@@ -62,10 +63,21 @@ interface ResourceState {
   activeCsvPath: string
   activeMdPath: string
   activeTextPath: string
+  /** 当前预览数据集是否允许增删对象（由 /preview 的 editable 字段驱动） */
+  previewEditable: boolean
+  previewEditableReason: string
+  /** 数据集对象增删后自增，通知中栏重新拉取 /preview（右栏发起的删除也能触发刷新） */
+  previewReloadToken: number
 
   selectResource: (resource: Resource | null) => void
   setCachedToolForDetail: (tool: ToolResource | null) => void
   setPreviewFiles: (datasetId: string, files: Array<Record<string, unknown>>) => void
+  /** 同数据集刷新（增删对象后）：更新文件清单，保留仍有效的目录/文件选中态 */
+  refreshPreviewFiles: (datasetId: string, files: Array<Record<string, unknown>>) => void
+  setPreviewEditable: (editable: boolean, reason: string) => void
+  requestPreviewRefresh: () => void
+  /** 用后端返回的最新条目更新资源列表与详情缓存（文件数/体积/格式） */
+  updateDatasetMeta: (datasetId: string, meta: Record<string, unknown>) => void
   setPreviewDir: (dir: string) => void
   setActivePath: (kind: PreviewKind, path: string) => void
   fetchResources: (type: ResourceType) => Promise<void>
@@ -77,6 +89,20 @@ interface ResourceState {
   fetchTasksFromApi: () => Promise<void>
   /** 登出/换人：清空所有按旧账号加载的资源列表与预览态 */
   resetForUserSwitch: () => void
+}
+
+/** 用后端最新条目字段刷新一条 DataResource（文件数/体积/格式/标签/名称） */
+function datasetMetaPatch(d: DataResource, meta: Record<string, unknown>): DataResource {
+  const formats = Array.isArray(meta.formats) ? (meta.formats as string[]) : null
+  return {
+    ...d,
+    name: (meta.name as string) || d.name,
+    tags: Array.isArray(meta.tags) ? (meta.tags as string[]) : d.tags,
+    format: formats?.[0] || d.format,
+    fileSize: typeof meta.total_size === 'number' ? meta.total_size : d.fileSize,
+    fileCountActual: typeof meta.file_count === 'number' ? meta.file_count : d.fileCountActual,
+    available: typeof meta.file_count === 'number' ? meta.file_count > 0 : d.available,
+  }
 }
 
 export const useResourceStore = create<ResourceState>((set, get) => ({
@@ -98,6 +124,9 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
   activeCsvPath: '',
   activeMdPath: '',
   activeTextPath: '',
+  previewEditable: false,
+  previewEditableReason: '',
+  previewReloadToken: 0,
 
   setPreviewFiles: (datasetId, files) => set({
     previewDatasetId: datasetId,
@@ -107,7 +136,32 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
     activeCsvPath: '',
     activeMdPath: '',
     activeTextPath: '',
+    previewEditable: false,
+    previewEditableReason: '',
   }),
+  refreshPreviewFiles: (datasetId, files) => set((state) => {
+    if (state.previewDatasetId !== datasetId) return {}
+    const paths = new Set(files.map((f) => filePathOf(f)))
+    const dirStillExists = !state.previewDir
+      || files.some((f) => filePathOf(f).startsWith(`${state.previewDir}/`))
+    const keep = (p: string) => (p && paths.has(p) ? p : '')
+    return {
+      previewFiles: files,
+      previewDir: dirStillExists ? state.previewDir : '',
+      activeImagePath: keep(state.activeImagePath),
+      activeCsvPath: keep(state.activeCsvPath),
+      activeMdPath: keep(state.activeMdPath),
+      activeTextPath: keep(state.activeTextPath),
+    }
+  }),
+  setPreviewEditable: (editable, reason) => set({ previewEditable: editable, previewEditableReason: reason }),
+  requestPreviewRefresh: () => set((s) => ({ previewReloadToken: s.previewReloadToken + 1 })),
+  updateDatasetMeta: (datasetId, meta) => set((state) => ({
+    dataResources: state.dataResources.map((d) => (d.id === datasetId ? datasetMetaPatch(d, meta) : d)),
+    cachedDatasetForDetail: state.cachedDatasetForDetail?.id === datasetId
+      ? datasetMetaPatch(state.cachedDatasetForDetail, meta)
+      : state.cachedDatasetForDetail,
+  })),
   setPreviewDir: (dir) => set({ previewDir: dir }),
   setActivePath: (kind, path) => set(
     kind === 'image' ? { activeImagePath: path }
@@ -147,6 +201,9 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
     activeCsvPath: '',
     activeMdPath: '',
     activeTextPath: '',
+    previewEditable: false,
+    previewEditableReason: '',
+    previewReloadToken: 0,
   }),
 
   fetchResources: async (type) => {

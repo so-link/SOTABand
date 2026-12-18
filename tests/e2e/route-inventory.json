@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-16T01:26:46+00:00",
+  "generated_at": "2026-12-18T04:20:58+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 183,
+  "count": 185,
   "routes": [
     {
       "key": "GET /",
@@ -904,6 +904,16 @@
       "operation_id": "download_archive_api_data__dataset_id__archive_get"
     },
     {
+      "key": "DELETE /api/data/{dataset_id}/files",
+      "method": "DELETE",
+      "path": "/api/data/{dataset_id}/files",
+      "tags": [
+        "data"
+      ],
+      "summary": "Remove Dataset Files",
+      "operation_id": "remove_dataset_files_api_data__dataset_id__files_delete"
+    },
+    {
       "key": "GET /api/data/{dataset_id}/files",
       "method": "GET",
       "path": "/api/data/{dataset_id}/files",
@@ -912,6 +922,16 @@
       ],
       "summary": "List Files",
       "operation_id": "list_files_api_data__dataset_id__files_get"
+    },
+    {
+      "key": "POST /api/data/{dataset_id}/files",
+      "method": "POST",
+      "path": "/api/data/{dataset_id}/files",
+      "tags": [
+        "data"
+      ],
+      "summary": "Add Dataset Files",
+      "operation_id": "add_dataset_files_api_data__dataset_id__files_post"
     },
     {
       "key": "GET /api/data/{dataset_id}/preview",

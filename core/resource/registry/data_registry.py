@@ -1,6 +1,7 @@
 """数据注册中心"""
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -49,6 +50,58 @@ def read_merged_entries() -> list[dict]:
         except Exception:
             continue
     return list(merged.values())
+
+
+def scan_data_dir(
+    root: Path,
+    *,
+    max_files: int | None = None,
+    skip_hidden: bool = False,
+) -> dict:
+    """递归统计目录内文件数 / 总大小 / 扩展名格式 / 前 10 个样例。
+
+    对话式 ``register_dataset`` 的安全扫描（跳过隐藏文件、带文件数上限）与
+    数据集增删对象后的元数据刷新共用这一份实现，避免两处目录统计口径分叉。
+
+    返回 ``{file_count, total_size, formats, samples, truncated}``；
+    ``formats`` 已排序，``samples`` 为 ``[(相对路径, 字节数), ...]``。
+    """
+    root = Path(root)
+    file_count = 0
+    total_size = 0
+    formats: set[str] = set()
+    samples: list[tuple[str, int]] = []
+    truncated = False
+    for dirpath, dirnames, filenames in os.walk(root):
+        if skip_hidden:
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in filenames:
+            if skip_hidden and fn.startswith("."):
+                continue
+            fp = Path(dirpath) / fn
+            try:
+                size = fp.stat().st_size
+            except OSError:
+                continue
+            file_count += 1
+            total_size += size
+            suffix = fp.suffix.lstrip(".").lower()
+            if suffix:
+                formats.add(suffix)
+            if len(samples) < 10:
+                samples.append((str(fp.relative_to(root)), size))
+            if max_files is not None and file_count >= max_files:
+                truncated = True
+                break
+        if truncated:
+            break
+    return {
+        "file_count": file_count,
+        "total_size": total_size,
+        "formats": sorted(formats),
+        "samples": samples,
+        "truncated": truncated,
+    }
 
 
 class DataRegistry(BaseRegistry):

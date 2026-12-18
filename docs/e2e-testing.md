@@ -2,19 +2,19 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前基线：**2026-12-17，HEAD `1de213d`（PR #30 引用文件注入与 max_tokens 上限：`90869d5` / `b6a15bf` / `1de213d`）**。
+> 当前基线：**2026-12-18，HEAD `9781033` + 工作区数据集对象增删（编辑）改动（含原作者修复目录选择器）**。
 
 ## 0. 当前基线
 
 | 项 | 结果 |
 |---|---|
-| 浏览器/API 用例 | **59 通过 / 0 失败 / 0 跳过** |
-| 路由覆盖 | **183 操作：135 / 135 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
+| 浏览器/API 用例 | **63 通过 / 0 失败 / 0 跳过** |
+| 路由覆盖 | **185 操作：137 / 137 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
 | 工具静态冒烟 | **58 / 58 通过** |
 | 工具执行回归（fast） | **4 通过 / 0 失败**（按需，不阻断） |
 | 生产锚点改动 | 28 处（测试锚点），全部为 `data-testid` |
-| 前端类型检查 | `tsc -b --force` 0 错误（基线由 17 降为 0） |
-| 耗时 | 浏览器约 50 秒；含播种/启动/门禁约 2 分钟 |
+| 前端类型检查 | `tsc -b --force` 0 错误 |
+| 耗时 | 浏览器约 51 秒；含播种/启动/门禁约 2 分钟 |
 
 ## 1. 快速开始
 
@@ -140,7 +140,7 @@ expect_api_consumed(
 
 ### 4.3 路由台账
 
-- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（183 操作；含 V4 版本路由、V5/V6 的 fork/flow 路由、在线工具市场、工具规格流式澄清与对话式纠偏、PR #29 方案装配与 Mission 监控路由）。
+- 唯一事实源：`app.openapi()` → `tests/e2e/route-inventory.json`（185 操作；含 V4 版本路由、V5/V6 的 fork/flow 路由、在线工具市场、工具规格流式澄清与对话式纠偏、PR #29 方案装配与 Mission 监控路由、数据集对象增删路由）。
 - 台账：`tests/e2e/coverage-manifest.json`；模式 `ui-consume` / `ui-action` / `api` / `excluded`。
 - 运行期记录：浏览器 `page.on("request")` + API 客户端 + 播种/夹具脚本。
 - 门禁：存在 `uncovered` 或未匹配 `/api/**` 请求即失败。
@@ -171,6 +171,7 @@ expect_api_consumed(
 | `19_spec_clarify_chat.py` | 生成前多轮澄清（`clarify-config` 契约、第 1 轮问题渲染、第 2 轮请求带回答案与轮次）；生成后对话式纠偏（`refine-spec-chat` done 后整篇写回、改动说明不入文档）；文档编辑后要点概览按防抖刷新；Step1 拖入引用文件（OS 文件上传→插入 `[文件: 名称 (f_xxx)]` 标记→`clarify-spec-stream` 请求携带标记且后端把文件内容注入模型；树内拖拽插入可读标记） |
 | `20_workbench_management.py` | 工作台 API 契约：方案 CRUD/校验/启停，Mission 运行总览/列表/outbox/详情/审计/中止（outbox 列表与 abort 仍由本文件做 API 覆盖） |
 | `21_workbench_ui.py` | PR #29 浏览器 UI：方案装配（预置方案列表→自动打开首个方案→新建→静态校验失败与通过→保存→刷新读取→更新→启用/停用→确认框删除）；任务监控（临时租户 `mission.db` 种子→运行总览/列表/详情/审计时间轴/补报队列/证据产物/事件类型与执行阶段筛选） |
+| `22_dataset_edit.py` | 数据集对象增删（编辑）：`POST/DELETE /api/data/{dataset_id}/files` 接口契约（托管目录添加文件/子目录、同名 409、路径穿越 400、删除文件/目录树、最后对象 400、只读数据集 409、元数据与 MD「数据集目录」刷新）；浏览器真实用户操作（「添加对象」→ `expect_file_chooser` 绑定文件 input → 新文件行与计数刷新；重复上传 409 错误条；删除二次确认取消/确认；「添加文件夹」→ 文件选择器绑定带 `webkitdirectory` 的目录 input → 真实目录上传保留嵌套结构并渲染目录/文件行 → UI 删除目录；删除最后一个对象 400 弹出「删除失败」且文件保留；只读数据集徽章与操作入口隐藏） |
 | `test_chat_new_session_agent_start.py` | **live** 用例（真实 LLM/天气 Agent），默认排除 |
 
 ## 6. 工具回归
@@ -196,8 +197,8 @@ expect_api_consumed(
 | `center-panel/MessageList.tsx` | `chat-message-list` |
 | `center-panel/MessageBubble.tsx` | `chat-message`（保留 data-role/data-msg） |
 | `center-panel/ChatInput.tsx` | `chat-input/send/stop/confirm-policy` |
-| `center-panel/DataPreviewView.tsx` | `data-preview/title/image/spec` |
-| `right-panel/DatasetFilesPanel.tsx` | `data-preview-files/file-row` |
+| `center-panel/DataPreviewView.tsx` | `data-preview/title/image/spec`；数据集编辑 `data-preview-add-files/add-folder/add-files-input/add-folder-input/readonly/edit-error` |
+| `right-panel/DatasetFilesPanel.tsx` | `data-preview-files/file-row`；数据集编辑 `data-preview-delete-file-{path}`、`data-preview-delete-dir-{path}` |
 | `center-panel/TableView.tsx` | `data-table-preview` |
 | `center-panel/ToolDetailView.tsx` | `tool-detail`、name、md/code toggle、`tool-versions-toggle/panel/preview`、`tool-flowchart-toggle/panel`、`tool-fork-diff` |
 | `center-panel/AgentDetailView.tsx` | `agent-detail`、name、md/code toggle、`agent-versions-toggle/panel/preview`、`agent-flowchart-toggle/panel`、`agent-fork-diff`、`agent-service-badge`（远端已有） |
@@ -252,6 +253,7 @@ expect_api_consumed(
 - 文档节点精化用例依赖编辑器链路（详情 → 编辑 → Step2 → 文档要点概览）；若后续编辑器信息架构调整，需同步更新 `test_18_spec_refine_sse.py` 的导航步骤（断言核心不变：必须渲染「改后」）。
 - 48 条路由显式排除，主要类别：Agent 生成/运行时控制、工具 LLM 生成/自动调试/装依赖、迁移包导入、模型注册、数据目录扫描/归属改写、全局 LLM 配置写、cron 真实触发、工具沙箱执行。每条原因见 `coverage-manifest.json`。
 - 未验证 UI 视觉回归、跨浏览器、移动端。
+- 数据集编辑 UI 用例通过 Playwright `expect_file_chooser` + 目录 `set_files` 驱动文件/目录上传，断言绑定 input 的 `webkitdirectory`/`multiple` 能力、目录上传后请求与目录树 DOM、以及删除最后对象时的页面错误提示；操作系统原生选择器窗口的外观本身不在自动化范围。只读数据集的后端写入拒绝（409）由 API 用例覆盖。
 - **IDE 沙箱的 safe-delete 拦截器会让删除类接口偶发 500**：在带 `sitecustomize` safe-delete shim 的环境里跑全量，`DELETE /api/{tool|agent}/{id}/fork` 走 `shutil.rmtree` 时可能被转到回收站并失败
   （后端日志 `[safe-delete][SAFE_DELETE_FAIL_CLOSED] ... reason: trash-failed`），表现为 `test_17` 的 `finally` 断言 200 失败；单条重跑与再次全量均通过，属环境偶发，不是产品缺陷。
   判别方式：后端日志命中该标记即归环境，不要放宽 `finally` 的 200 断言（它守的是「取消派生必须真的删掉私有副本」这个契约）。
@@ -321,3 +323,19 @@ expect_api_consumed(
 - 首轮小范围运行 `test_mission_monitor_ui` 失败为测试自身时序问题：同步 Playwright 的 `page.on("response")` 回调只在调用 Playwright API 时派发，纯 `time.sleep` 轮询收集列表看不到后续响应；改为在轮询谓词里 `page.wait_for_timeout(100)` 泵事件后通过，属于测试自身而非产品缺陷。
 - 本轮 `test_17` 未触发沙箱 safe-delete 偶发 500。
 - `tests/e2e/full/test_21_workbench_ui.py` 为新增文件；`python -m ruff check` 对新增/改动用例无告警。
+
+## 14. 2026-12-18 全量回归（数据集对象增删/编辑）
+
+| 项 | 验证方式 | 结果 |
+|---|---|---|
+| 新增路由 `POST /api/data/{dataset_id}/files` / `DELETE /api/data/{dataset_id}/files` | `route_inventory.py`（185 操作）登记并在 `classify_manifest.py` 的 `UI_ROUTES` 标为 `ui-action`（`test_22_dataset_edit.py`）；`test_22` API 用例覆盖添加文件/子目录（`rel_paths`）→ 文件清单/`file_count`/`formats`/MD「数据集目录」同步、同名 409、路径穿越 400、删除文件与目录树、删除最后对象 400、非托管 `e2e-dataset` 只读 409 | 通过 |
+| 浏览器消费（`DataPreviewView` / `DatasetFilesPanel`） | `test_22`：打开临时托管数据集 → 点击「添加对象」→ `FileChooser` 绑定文件 input（不带 `webkitdirectory`）→ 选择 `e2e-added.csv`（POST 200，响应 files/file_count 与页面新文件行、计数「2 个文件」对账）→ 重复上传（POST 409，顶部错误条展示「已存在同名对象」）→ 删除按钮弹确认框，取消后行仍在，确认后 DELETE 200、预览刷新行消失且计数回到 1；`e2e-dataset` 显示「只读」徽章且无添加入口 | 通过 |
+| 文件夹追加与对抗性回归（原作者修复后加严） | `test_22`：断言 `data-preview-add-folder-input` 带 `webkitdirectory`+`multiple`；点击「添加文件夹」→ `FileChooser` 绑定目录 input 且 `webkitdirectory=true` → `set_files(真实目录)` 上传含嵌套子目录的目录 → POST 返回路径保留 `<folder>/root.txt`、`<folder>/sub/nested.md`，页面目录名/嵌套文件行与计数「3 个文件」对账 → UI 删除目录（确认框 + DELETE 200）后目录内文件行消失、计数回到 1 → 删除最后一个 `seed.txt` 返回 400，页面弹出「删除失败」提示（含「最后一个对象」），关闭后文件行仍在、计数仍为 1 | 通过 |
+| 生产锚点 | `DataPreviewView.tsx` / `DatasetFilesPanel.tsx` 仅新增 `data-testid`，同步登记 `production-changes.json` 与 `selectors.py`；锚点条目仍为 28 处（更新既有两处描述） | 通过 |
+| 新增单测 | `tests/test_dataset_edit.py` 26 条（23 passed / 3 skipped）；相关 5 个单测文件（dataset_edit、upload_delete、rel_path 校验、data_registry_claim、user_files）合计 154 条（151 passed / 3 skipped）。skipped 为 Windows 无权限创建符号链接的 3 个用例，Linux/macOS 可执行 | 通过 |
+
+补充：
+
+- 本轮全量 `run_e2e.py`：**63 通过 / 0 失败 / 0 跳过**，路由覆盖 137/137（100%），未覆盖 0，未匹配请求 0；工具静态 58/58；`--only tools --tool-profile fast` 4/4；`tsc -b --force` 0 错误；`route_inventory.py --check` exit 0。
+- 首轮小范围运行 `test_dataset_files_edit_api_contract` 失败为测试自身断言问题：后端文件清单的 `path` 用 `str(Path.relative_to())` 生成，Windows 上分隔符为反斜杠（前端由 `filePathOf` 归一化）；改为断言前 `replace("\\", "/")` 后通过，非产品缺陷。
+- 首轮 UI 用例只断言「添加文件夹」按钮可见、未真实点击，漏掉了「目录 input 在条件渲染后挂载、空依赖 effect 执行时 ref 为 null → `webkitdirectory` 缺失，弹窗退化成选文件」的产品缺陷；原作者改为回调 ref 设置 `webkitdirectory` 后修复。本轮加严 `test_22`：真实点击入口、`expect_file_chooser` 断言绑定 input 与能力属性、真实目录上传验证嵌套路径/DOM、以及删除最后对象的 UI 错误冒泡，复跑全量通过；相关判断规则写回技能 `heuristics.md` H15-H17，流程红线写回 `SKILL.md`。

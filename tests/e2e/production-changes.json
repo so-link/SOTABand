@@ -64,14 +64,14 @@
     },
     {
       "file": "frontend/src/components/center-panel/DataPreviewView.tsx",
-      "change": "新增 data-preview / data-preview-title / data-preview-image / data-preview-spec",
-      "intent": "把预览接口的标题、图片、规范与页面实际渲染对账",
+      "change": "新增 data-preview / data-preview-title / data-preview-image / data-preview-spec；数据集编辑增补 data-preview-add-files / data-preview-add-folder / data-preview-add-files-input / data-preview-add-folder-input / data-preview-readonly / data-preview-edit-error",
+      "intent": "把预览接口的标题、图片、规范与页面实际渲染对账；驱动数据集对象添加、只读提示与上传失败提示",
       "impact": "仅新增 DOM 属性；无行为变化"
     },
     {
       "file": "frontend/src/components/right-panel/DatasetFilesPanel.tsx",
-      "change": "新增 data-preview-files / data-preview-file-row（含 data-file-name）",
-      "intent": "对预览接口的 files 清单做区域化对账",
+      "change": "新增 data-preview-files / data-preview-file-row（含 data-file-name）；数据集编辑增补 data-preview-delete-file-{path} / data-preview-delete-dir-{path}",
+      "intent": "对预览接口的 files 清单做区域化对账；驱动数据集内文件/目录删除（含二次确认）",
       "impact": "仅新增 DOM 属性；无行为变化"
     },
     {

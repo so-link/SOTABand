@@ -475,6 +475,8 @@ POST /api/data/match-tools {dataset_id, request}
 | `/api/data/{id}` | GET | 数据集详情（含 MD 文档） |
 | `/api/data/{id}/archive` | GET | 把数据集目录打包为 zip 下载 |
 | `/api/data/{id}/files` | GET | 数据集文件列表（目录不存在时明确报错，不静默返回空） |
+| `/api/data/{id}/files` | POST (multipart) | 向数据集添加对象（文件/文件夹，可带逐文件 `rel_paths` 保留目录结构）；仅平台托管目录可写，同名对象 409，响应与 `/preview` 同形 |
+| `/api/data/{id}/files` | DELETE (`{paths}`) | 删除数据集内对象（文件或子目录树）。物理删除、清理空父目录与 `user_files` 登记；拒绝删最后一个对象；仅平台托管目录可写 |
 | `/api/data/{id}/table` | GET | 读取数据集内表格文件（csv/xlsx/parquet/tsv）返回统一表格结构（`?path=&limit=`，防目录穿越） |
 | `/api/data/match-tools` | POST | 根据数据集与需求，LLM 语义匹配可用工具 |
 | `/api/data/{id}/preview` | GET | 预览：解析文件列表 + 读缓存的 `preview_tool`（不自动执行） |
@@ -492,6 +494,17 @@ POST /api/data/match-tools {dataset_id, request}
 > 避免共用同一目录的多个条目被连坐。响应以 `files_removed` 标记文件是否真的被删除，
 > `files_kept_reason` 说明未删原因；文件删除失败时如实返回 `files_removed: false`，
 > 不再静默当成成功。兜底拒绝删除数据根目录本身。
+
+### 数据集内对象增删（编辑）
+
+数据集成员关系仍由 `data_path` 目录内容体现（不引入显式清单），因此预览、工具、Agent 附件等读取方无需改动。
+
+- **仅平台托管目录可编辑**：`<USER_HOME>/<uid>/data/datasets/**` 与 `uploads/dataset_<纯数字>/**`；用户自己的源目录只读，`/api/data/{id}/preview` 返回 `editable` / `editable_reason` 供前端禁用按钮并提示原因。
+- **添加对象**（`POST /api/data/{id}/files`）：复制进 `data_path` 并保留相对路径（文件夹上传维持子目录结构）；同名对象 409 不覆盖；父级路径被同名文件（或悬空链接）占用 409；同一次提交中路径互为前缀（如 `sub` 与 `sub/b.txt`）409。写入采用独占创建，任一写入失败会回滚本次已写文件与本次新建的空目录；错误消息只含相对路径与系统错误描述，不返回服务器绝对路径。
+- **删除对象**（`DELETE /api/data/{id}/files`）：物理删除文件或子目录树，自动清理变空的父目录与被删文件的 `user_files` 登记；同批删除路径相互包含返回 400。最后一个对象按「删除后是否仍有可读文件」判定：符号链接只删除链接本身、不跟随目标，若删除会让原本有可读文件的数据集剩余 0 个可读文件（例如只剩指向被删文件的链接）则返回 400；目录内本就只剩悬空链接时允许逐个删除清理。多目标删除部分失败返回 500（消息列出失败对象），但已成功删除对象的 `user_files` 登记与 registry/MD 元数据仍同步刷新。
+- **预览回退**：本地 `data_path` 存在时文件清单一律以实际目录扫描为准（允许空列表）：空目录或只剩悬空链接时返回空文件清单，不回落 MD「数据格式」表（避免列出已删文件的幽灵条目）；仅当数据目录不存在（远端或本机无数据的历史条目）时保留 MD 表格展示。
+- **共享保护**：其他数据集的 `data_path` 指向同一目录或其父/子目录时视为共用，禁止增删。
+- **元数据同步**：每次增删后重扫目录更新 registry 的 `file_count / total_size / formats`，并幂等刷新 MD 规范里机器生成的「## 数据集目录」段（用户/LLM 手写章节保持原样）。
 
 ---
 

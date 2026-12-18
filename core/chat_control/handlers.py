@@ -12,7 +12,6 @@ P0 实现 L0 只读工具（直通执行）。P1/P2/P3 在同一注册表里按�
 
 from __future__ import annotations
 
-import os
 import re
 import time
 from pathlib import Path
@@ -377,36 +376,13 @@ def _is_ascii_slug(s: str) -> bool:
 
 
 def _scan_dataset_dir(root: Path) -> dict:
-    """递归统计目录文件（跳过隐藏文件），超过 SCAN_MAX_FILES 提前截止。"""
-    file_count = 0
-    total_size = 0
-    formats: set[str] = set()
-    samples: list[tuple[str, int]] = []
-    truncated = False
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        for fn in filenames:
-            if fn.startswith("."):
-                continue
-            fp = Path(dirpath) / fn
-            try:
-                size = fp.stat().st_size
-            except OSError:
-                continue
-            file_count += 1
-            total_size += size
-            suffix = fp.suffix.lstrip(".").lower()
-            if suffix:
-                formats.add(suffix)
-            if len(samples) < 10:
-                samples.append((str(fp.relative_to(root)), size))
-            if file_count >= SCAN_MAX_FILES:
-                truncated = True
-                break
-        if truncated:
-            break
-    return {"file_count": file_count, "total_size": total_size,
-            "formats": sorted(formats), "samples": samples, "truncated": truncated}
+    """递归统计目录文件（跳过隐藏文件），超过 SCAN_MAX_FILES 提前截止。
+
+    统计逻辑已下沉到 ``data_registry.scan_data_dir``（数据集增删后的元数据
+    刷新共用），这里保留原函数名供注册流程调用。
+    """
+    from core.resource.registry.data_registry import scan_data_dir
+    return scan_data_dir(root, max_files=SCAN_MAX_FILES, skip_hidden=True)
 
 
 def _dataset_spec_md(name: str, description: str, root: Path, scan: dict) -> str:

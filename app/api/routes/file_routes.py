@@ -12,7 +12,7 @@ import os
 import re
 import shutil
 import time
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
@@ -27,65 +27,21 @@ router = APIRouter()
 _UPLOAD_SUBDIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # ── 文件夹上传：批次内的文件相对路径 ──
-# 「上传文件夹」时浏览器给出 webkitRelativePath（如 mydata/images/a.jpg），
-# 后端按它还原目录结构。这个字符串来自客户端，不能信，必须逐段校验。
-_REL_PATH_MAX_LEN = 1024
-_REL_PATH_MAX_PARTS = 32
-_REL_SEGMENT_MAX = 255
-# Windows 文件名禁用字符 + 控制字符
-_REL_PATH_BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
-# Windows 保留设备名：CON / NUL / COM1 … 在 NTFS 上创建会失败或行为异常
-_WIN_RESERVED_NAMES = {
-    "CON", "PRN", "AUX", "NUL", "CLOCK$",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-}
+# 校验实现统一放在 core.user_paths.safe_rel_path（数据集增删对象接口共用同一份），
+# 这里保留原函数名与常量导出，HTTP 层把 ValueError 包装成 400。
+from core.user_paths import (
+    REL_PATH_MAX_LEN as _REL_PATH_MAX_LEN,  # noqa: F401 - 保留导出供既有测试/调用方引用
+    REL_PATH_MAX_PARTS as _REL_PATH_MAX_PARTS,  # noqa: F401
+    REL_SEGMENT_MAX as _REL_SEGMENT_MAX,  # noqa: F401
+    safe_rel_path as _core_safe_rel_path,
+)
 
 
 def _safe_rel_path(raw: str) -> str:
-    """校验并归一化「批次内的文件相对路径」。
-
-    接受形如 ``mydata/images/a.jpg`` 的 POSIX 分隔路径，返回同样形态。
-    非法一律 400，不做"尽力修复"——修复过的路径更容易写出预期之外的位置。
-
-    挡掉的写法（都有对应的绕过手法，缺一条就是路径穿越）：
-    - 反斜杠：Windows 分隔符，``a\\..\\..\\x`` 在只检查 "/" 的实现里会漏
-    - 盘符：``E:/x`` 在 Windows 上被 Path 当作绝对路径，直接跳到 E 盘
-    - 前导 "/"：绝对路径
-    - ".." / "." / 空段：``a//b`` 这类会被某些路径函数压缩，结果和预期不一致
-    - Windows 禁用字符与控制字符
-    """
-    s = (raw or "").strip()
-    if not s:
-        raise HTTPException(400, "文件相对路径为空")
-    if len(s) > _REL_PATH_MAX_LEN:
-        raise HTTPException(400, "文件相对路径过长")
-    if "\\" in s:
-        raise HTTPException(400, "文件相对路径不能含反斜杠")
-    # 盘符必须在归一化前判断：PureWindowsPath 才认 "E:/x"
-    if PureWindowsPath(s).drive:
-        raise HTTPException(400, "文件相对路径不能含盘符")
-    if s.startswith("/"):
-        raise HTTPException(400, "文件相对路径不能是绝对路径")
-
-    parts = s.split("/")
-    if len(parts) > _REL_PATH_MAX_PARTS:
-        raise HTTPException(400, "文件相对路径层级过深")
-    for part in parts:
-        if not part or part in (".", ".."):
-            raise HTTPException(400, f"文件相对路径含非法片段: {part!r}")
-        if _REL_PATH_BAD_CHARS.search(part):
-            raise HTTPException(400, f"文件名含非法字符: {part!r}")
-        if len(part) > _REL_SEGMENT_MAX:
-            raise HTTPException(400, f"文件名过长（>{_REL_SEGMENT_MAX} 字符）: {part[:20]}…")
-        # Windows 会把结尾的点和空格静默去掉，导致两个不同名字落到同一文件
-        if part.rstrip(" .") != part:
-            raise HTTPException(400, f"文件名不能以点或空格结尾: {part!r}")
-        # 保留设备名对扩展名同样生效（CON.txt 也是 CON）
-        stem = part.split(".")[0].strip().upper()
-        if stem in _WIN_RESERVED_NAMES:
-            raise HTTPException(400, f"文件名是 Windows 保留名: {part!r}")
-    return "/".join(parts)
+    try:
+        return _core_safe_rel_path(raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 # 上传文件存储根目录（用户目录：USER_HOME/uploads，每用户隔离）

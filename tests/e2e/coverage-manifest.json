@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-16T01:26:46+00:00",
+  "generated_at": "2026-12-18T04:20:58+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -68,6 +68,16 @@
       "reason": "",
       "method": "DELETE",
       "path": "/api/data/{dataset_id}",
+      "tags": [
+        "data"
+      ]
+    },
+    "DELETE /api/data/{dataset_id}/files": {
+      "mode": "ui-action",
+      "spec": "test_22_dataset_edit.py",
+      "reason": "",
+      "method": "DELETE",
+      "path": "/api/data/{dataset_id}/files",
       "tags": [
         "data"
       ]
@@ -1319,6 +1329,16 @@
       "reason": "会扫描部署机任意目录，越权面过大",
       "method": "POST",
       "path": "/api/data/scan-directory",
+      "tags": [
+        "data"
+      ]
+    },
+    "POST /api/data/{dataset_id}/files": {
+      "mode": "ui-action",
+      "spec": "test_22_dataset_edit.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/data/{dataset_id}/files",
       "tags": [
         "data"
       ]
