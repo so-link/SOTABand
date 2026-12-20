@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -24,7 +23,7 @@ class DebugAgent(BaseAgent):
 @pytest.fixture
 def debug(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "runtime", RuntimeConfig(mode="workbench", release_root=tmp_path))
-    meta = {"risk_level": "R1"}
+    meta = {"side_effect": "unknown"}
     monkeypatch.setattr(tool_registry, "find_tool_entry", lambda tid: {"governance": meta})
     monkeypatch.setattr(ToolExecutor, "_resolve_impl_dir", lambda tid: tmp_path)
     monkeypatch.setattr(ToolExecutor, "_bump_usage", lambda *args: None)
@@ -33,7 +32,7 @@ def debug(tmp_path, monkeypatch):
     return agent, meta
 
 
-async def test_controlled_first_attempt_once(debug, tmp_path, caplog):
+async def test_first_attempt_once(debug, tmp_path):
     agent, _ = debug
     code = """def execute(path):
     with open(path, "a") as f:
@@ -44,21 +43,19 @@ async def test_controlled_first_attempt_once(debug, tmp_path, caplog):
     count = tmp_path / "count"
     assert (await agent._tool_runtime._start_one("dev"))["status"] == "skipped"
     agent._tool_runtime.call = AsyncMock()
-    with caplog.at_level(logging.INFO):
-        result = await agent.call_tool("dev", {"path": str(count)})
+    result = await agent.call_tool("dev", {"path": str(count)})
     assert result["message"] == "attempted"
     assert count.read_text() == "1"
     agent._tool_runtime.call.assert_not_awaited()
-    assert "workbench_controlled_tool_debug" in caplog.text
     agent.config["use_tool_gateway"] = True
-    assert (await agent.call_tool("dev"))["code"] == "POLICY_FORBIDDEN"
+    assert (await agent.call_tool("dev"))["code"] == "ACCESS_DENIED"
     assert count.read_text() == "1"
 
 
 async def test_worker_dispatch_boundary(debug, monkeypatch):
     agent, meta = debug
     meta.clear()
-    meta["retryable"] = False
+    meta.update(execution_mode="worker", side_effect="none", retry_policy="before_dispatch")
     execute = AsyncMock(return_value={"status": "success"})
     monkeypatch.setattr(ToolExecutor, "execute", execute)
     agent._tool_runtime.call = AsyncMock(return_value=None)
@@ -66,11 +63,12 @@ async def test_worker_dispatch_boundary(debug, monkeypatch):
     execute.assert_awaited_once()
     execute.reset_mock()
     agent._tool_runtime.call.return_value = {"_runtime_error": True}
-    assert (await agent.call_tool("dev"))["retryable"] is False
+    assert (await agent.call_tool("dev"))["status"] == "unknown"
     execute.assert_not_awaited()
-    meta["retryable"] = True
-    assert (await agent.call_tool("dev"))["status"] == "success"
-    execute.assert_awaited_once()
+    meta["retry_policy"] = "never"
+    agent._tool_runtime.call.return_value = None
+    assert (await agent.call_tool("dev"))["dispatch_state"] == "not_dispatched"
+    execute.assert_not_awaited()
 
 
 async def test_registered_code_debug_signature(debug, tmp_path):
@@ -79,6 +77,7 @@ async def test_registered_code_debug_signature(debug, tmp_path):
     assert (await ToolExecutor.execute("dev", {}, code=code))["security_scan"]
     meta["trust_level"] = "trusted_boundary"
     manifest = {
+        "resource_kind": "tool",
         "resource_id": "dev",
         "sha256": hashlib.sha256(code.encode()).hexdigest(),
         "allowed_imports": ["socket"],
@@ -92,24 +91,24 @@ async def test_registered_code_debug_signature(debug, tmp_path):
     assert not (await builder.sandbox_execute(changed, {}, "dev"))["success"]
     assert (await ToolExecutor.execute("dev", {}, code=changed))["status"] == "failed"
     assert ToolExecutor.execute_sync("dev", {}, code=changed)["status"] == "failed"
-    meta["risk_level"] = "R0"
+    meta["execution_mode"] = "worker"
     assert (await agent._tool_runtime._start_one("dev"))["status"] == "skipped"
 
 
 @pytest.mark.parametrize(
     ("meta", "limit"),
     [
-        ({}, 10),
-        ({"retryable": False}, 1),
-        ({"risk_level": "SAFE", "retryable": True}, 1),
-        ({"tool_class": "heavy_compute"}, 1),
+        ({}, 1),
+        ({"side_effect": "none"}, 10),
+        ({"side_effect": "idempotent", "max_debug_rounds": 5}, 1),
+        ({"side_effect": "none", "max_debug_rounds": 3}, 3),
     ],
 )
 async def test_debug_limit(debug, monkeypatch, meta, limit):
     _, current = debug
     current.clear()
     current.update(meta)
-    assert debug_round_limit({"governance": meta}, 50) == (50 if limit == 10 else 1)
+    assert debug_round_limit({"governance": meta}, 50) == (50 if limit == 10 else limit)
     builder = ToolCodeBuilder()
 
     async def rounds(spec, code, inputs, tid, maximum, stop):
@@ -123,7 +122,7 @@ async def test_debug_limit(debug, monkeypatch, meta, limit):
 async def test_worker_reports_dispatch_state(debug, monkeypatch, stage):
     agent, meta = debug
     meta.clear()
-    meta["retryable"] = False
+    meta.update(execution_mode="worker", side_effect="none", retry_policy="before_dispatch")
     proc = Mock(returncode=None)
     proc.stdin.drain = AsyncMock()
     proc.stdout.readline = AsyncMock(return_value=b'{"event":"result","result":null}\n')
@@ -143,4 +142,37 @@ async def test_worker_reports_dispatch_state(debug, monkeypatch, stage):
         assert result["status"] == "success"
     else:
         run.assert_not_awaited()
-        assert result["retryable"] is False
+        assert result["status"] == "unknown"
+
+
+async def test_debug_timeout_never_repeats(debug, monkeypatch):
+    _, meta = debug
+    meta.update(side_effect="none", max_debug_rounds=5)
+    execute = AsyncMock(return_value={"status": "failed", "code": "TIMEOUT"})
+    monkeypatch.setattr(ToolExecutor, "execute", execute)
+    events = [
+        e
+        async for e in ToolCodeBuilder().auto_debug_stream(
+            "", "def execute(): return {}", {}, "dev", 10
+        )
+    ]
+    execute.assert_awaited_once()
+    assert events[-1]["event"] == "stopped" and "未知" in events[-1]["message"]
+
+
+@pytest.mark.parametrize("declared", [True, False])
+async def test_no_direct_restricted_debug_or_worker(debug, declared, tmp_path):
+    agent, meta = debug
+    meta.update(execution_mode="worker")
+    if declared:
+        meta.update(allowed_callers=["dev"])
+    else:
+        policy = {
+            "services": [{"service_id": "s", "agent_id": "dev"}],
+            "tool_acl": [{"tool_id": "dev", "allowed_services": ["s"]}],
+        }
+        (tmp_path / "deployment.json").write_text(json.dumps(policy))
+    code = "def execute(): return {'status':'success'}"
+    assert (await ToolExecutor.execute("dev", {}, code=code))["code"] == "ACCESS_DENIED"
+    assert ToolExecutor.execute_sync("dev", {}, code=code)["code"] == "ACCESS_DENIED"
+    assert (await agent.call_tool("dev"))["code"] == "ACCESS_DENIED"

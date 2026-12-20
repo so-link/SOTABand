@@ -1,13 +1,15 @@
 """治理声明只描述资源。trusted_boundary 的批准记录由发布方独立维护。"""
 
+import logging
 import re
-from typing import Any, Literal
+from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-Risk = Literal["R0", "R1", "R2", "R3", "SAFE"]
-Isolation = Literal["stateless_shared", "per_mission", "stateful_resident"]
+logger = logging.getLogger(__name__)
+
+Isolation = Literal["stateless_shared", "per_run", "stateful_resident"]
 
 
 class Governance(BaseModel):
@@ -17,70 +19,83 @@ class Governance(BaseModel):
 
 class AgentGovernanceMeta(Governance):
     lifecycle: Literal["resident", "on_demand"] = "on_demand"
-    access_mode: Literal["bus", "http", "boundary"] = "bus"
+    access_mode: Literal["bus", "http"] = "bus"
     decision_mode: Literal["rule", "llm", "hybrid"] = "rule"
-    state_isolation: Isolation = "per_mission"
-    boundary_role: Literal["none", "dog_coordinator", "cloud_gateway", "local_trigger"] = "none"
+    state_isolation: Isolation = "per_run"
     capabilities_required: list[str] = []
     allowed_http: bool = False
 
 
 class ToolGovernanceMeta(Governance):
-    tool_class: Literal["software", "heavy_compute", "hardware_exclusive"] = "software"
-    risk_level: Risk = "R0"
+    execution_mode: Literal["one_shot", "worker"] = "one_shot"
+    concurrency_limit: int = Field(default=1, ge=1, strict=True)
+    side_effect: Literal["none", "idempotent", "non_idempotent", "unknown"] = "unknown"
+    retry_policy: Literal["never", "before_dispatch"] = "never"
     allowed_callers: list[str] = []
-    retryable: bool = True
-    requires_authority: bool = False
     requires_capabilities: list[str] = []
-    param_bounds: dict[str, Any] = {}
-    cooldown_ms: int = Field(default=0, ge=0)
-    rate_limit_per_min: int = Field(default=0, ge=0)
-
-    @property
-    def controlled(self):
-        return self.tool_class != "software" or self.risk_level != "R0" or self.requires_authority
+    max_debug_rounds: int | None = Field(default=None, ge=1, strict=True)
 
     @model_validator(mode="after")
     def enforce(self):
-        if self.risk_level in {"R1", "R2"}:
-            self.requires_authority = True
-        elif self.risk_level == "SAFE":
-            self.requires_authority = False
-        if self.controlled and "retryable" not in self.model_fields_set:
-            self.retryable = False
+        if self.side_effect not in ("none", "idempotent"):
+            self.retry_policy = "never"
         return self
 
 
 _HEADER = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", re.MULTILINE | re.DOTALL)
-_FIELD = re.compile(r"^governance:[^\n]*(?:\n[ \t]+[^\n]*)*", re.MULTILINE)
+_FIELD = re.compile(r"^governance:[^\n]*(?:\n(?:\r?\n)*[ \t]+[^\n]*)*", re.MULTILINE)
+
+
+def _render_spec(md, meta):
+    """只替换治理段，保留文档其余内容。"""
+    line = "governance: " + meta.model_dump_json()
+    header = _HEADER.match(md)
+    if not header:
+        return "---\n" + line + "\n---\n" + md
+    body, count = _FIELD.subn(lambda _: line, header[1])
+    if not count:
+        body += line + "\n"
+    return md[: header.start(1)] + body + md[header.end(1) :]
 
 
 def normalize(resource, model, *, partial=False):
-    """显式字段优先，兼容仅在 Markdown 头部声明的资源，保留旧文档排版。"""
+    """两处声明都须合法，同时存在时以显式字段为准。"""
     resource = dict(resource)
     md = resource.get("raw_md") or ""
     header = _HEADER.match(md)
-    field = _FIELD.search(header[1]) if header else None
     value = resource.pop("governance", None)
-    if value is None and field:
-        value = yaml.safe_load(field[0])["governance"]
-    if value is None and partial:
-        return resource
-    meta = model.model_validate(value if value is not None else {})
+    meta = model.model_validate(value) if value is not None else None
+    if header:
+        for field in _FIELD.finditer(header[1]):
+            data = yaml.safe_load(field[0])
+            if not isinstance(data, dict) or "governance" not in data:
+                raise ValueError("invalid governance declaration")
+            if data["governance"] is not None:
+                declared = model.model_validate(data["governance"])
+                if meta is None:
+                    meta = declared
+    if meta is None:
+        if partial:
+            return resource
+        meta = model()
+    elif md:
+        resource["raw_md"] = _render_spec(md, meta)
     resource["governance"] = meta.model_dump()
-    if md and value is not None:
-        line = "governance: " + meta.model_dump_json()
-        if header:
-            body = header[1]
-            body = _FIELD.sub(lambda _: line, body) if field else body + line + "\n"
-            md = md[: header.start(1)] + body + md[header.end(1) :]
-        else:
-            md = "---\n" + line + "\n---\n" + md
-        resource["raw_md"] = md
     return resource
 
 
-# 宿主只安装已启用方案的视图。子进程经启动环境取得同一白名单。
+def spec_updates(raw_md, governance, model):
+    """编辑正文时用已验证的治理值覆盖旧文档中的声明。"""
+    if governance is None:
+        return normalize({"raw_md": raw_md}, model, partial=True)
+    meta = model.model_validate(governance)
+    updates = {"governance": meta.model_dump()}
+    if raw_md is not None:
+        updates["raw_md"] = _render_spec(raw_md, meta) if raw_md else ""
+    return updates
+
+
+# 宿主只安装启用方案和部署服务的资源视图。子进程经启动环境取得同一白名单。
 _release = None
 
 
@@ -99,11 +114,38 @@ def visible_entries(entries, model):
 
     from core.user_paths import is_onboard_mode
 
-    scope = _release.scope if _release else None
-    if is_onboard_mode() and scope is None:
-        scope = json.loads(os.environ.get("SOTABAND_RESOURCE_SCOPE", "{}"))
-    key = "agents" if model is AgentGovernanceMeta else "tools"
-    return [normalize(e, model) for e in entries if scope is None or e["id"] in scope.get(key, ())]
+    release = _release
+    onboard = is_onboard_mode()
+    if release is not None or onboard:
+        scope = release.scope if release is not None else None
+        if onboard and scope is None:
+            scope = json.loads(os.environ.get("SOTABAND_RESOURCE_SCOPE", "{}"))
+        key = "agents" if model is AgentGovernanceMeta else "tools"
+        return [
+            normalize(e, model) for e in entries if scope is None or e["id"] in scope.get(key, ())
+        ]
+
+    # 仅工作台读取历史记录时容错。保持磁盘原样，待用户编辑保存时再写回。
+    result = []
+    for entry in entries:
+        try:
+            item = normalize(entry, model)
+        except (ValueError, TypeError, yaml.YAMLError) as exc:
+            if isinstance(exc, ValidationError):
+                error = exc.errors(include_input=False)[0]
+                summary = f"{error['loc']}: {error['msg']}"
+            else:
+                summary = str(exc).split("\n", 1)[0]
+            logger.warning(
+                "资源 %s 的 governance 无效，工作台使用默认值 (%s: %s)",
+                entry.get("id"), type(exc).__name__, summary,
+            )
+            defaults = model()
+            item = {**entry, "governance": defaults.model_dump()}
+            if md := entry.get("raw_md"):
+                item["raw_md"] = _render_spec(md, defaults) if isinstance(md, str) else ""
+        result.append(item)
+    return result
 
 
 def registration(raw_md, explicit, model, previous=None):

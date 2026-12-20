@@ -95,8 +95,8 @@ def test_paths_and_device_storage(board, monkeypatch):
         assert user_context.get_current_user_id() == user_paths.current_uid() == "unit-7"
         assert user_db.uids() == ["unit-7"]
         assert resource_roots() == [board.release_root]
-        assert user_paths.onboard_mission_db() == board.runtime_dir / "mission.db"
-        assert user_paths.onboard_audit_db() == board.runtime_dir / "audit.db"
+        assert user_paths.onboard_run_db() == board.runtime_dir / "run.db"
+        assert user_paths.onboard_run_audit_db() == board.runtime_dir / "run_audit.db"
         home = user_paths.onboard_artifacts_dir()
         assert user_paths.user_home("0") == home
         home.mkdir(parents=True)
@@ -173,11 +173,11 @@ for key in sys.modules:
 def test_ops(board):
     from app.onboard import create_ops_app
 
-    url = "/onboard/missions/m1/abort?authority_epoch=2"
+    url = "/onboard/runs/m1/cancel"
     headers = {"X-Onboard-Ops-Token": board.ops_token}
     with TestClient(create_ops_app()) as client:
         assert client.get("/onboard/ready").status_code == 503
-        assert client.get("/onboard/status").json()["ready"] is False
+        assert client.get("/onboard/status").status_code == 403
         assert client.get("/docs").status_code == 404
         assert client.post(url).status_code == 403
         assert client.post(url, headers={"X-Onboard-Ops-Token": "wrong"}).status_code == 403
@@ -195,16 +195,16 @@ def test_ops(board):
         def status(self):
             return {"ready": self.ready}
 
-        async def abort(self, mid, epoch):
-            return {"mission_id": mid, "authority_epoch": epoch}
+        async def cancel(self, mid):
+            return {"run_id": mid, "dispatch_blocked": True}
 
     board.ops_token = headers["X-Onboard-Ops-Token"]
     host = Host()
     with TestClient(create_ops_app(host)) as client:
         assert client.get("/onboard/ready").status_code == 200
         assert client.post(url, headers=headers).json() == {
-            "mission_id": "m1",
-            "authority_epoch": 2,
+            "run_id": "m1",
+            "dispatch_blocked": True,
         }
     assert not host.ready
 
@@ -248,7 +248,7 @@ def test_legacy_spec_and_deleted_packages():
         "on_demand",
         "bus",
         "rule",
-        "per_mission",
+        "per_run",
     )
     assert AgentContext("x", "s").remaining_budget_ms() is None
     for name in ("engine", "scheduler"):
@@ -293,7 +293,7 @@ class TestAgent(BaseAgent):
         if msg.get('wait'):
             await self.wait(ctx, 'notice')
 
-    async def on_mission_reset(self, mid):
+    async def on_run_reset(self, mid):
         if mid == 'broken':
             raise RuntimeError('bad reset')
         self.log = ['reset:' + mid]
@@ -325,7 +325,7 @@ class TestAgent(BaseAgent):
             blocked = False
         yield {'event':'result','data':dict(
             initial=self.initial, log=self.log, uid=ctx.user_id, session=ctx.session_id,
-            mission=ctx.mission, remaining=ctx.remaining_budget_ms(), denied=blocked,
+            run=ctx.run, remaining=ctx.remaining_budget_ms(), denied=blocked,
             token=os.getenv('SOTABAND_OPS_TOKEN'), config=os.getenv('SOTABAND_ONBOARD_CONFIG'))}
         yield {'event':'done','data':{}}
 """
@@ -374,32 +374,33 @@ async def test_handshake_and_identity(factory, board):
     initial = report["initial"]["result"]
     assert initial["session"] == "rpc:origin"
     assert initial["uid"] == board.device_uid
-    assert initial["mission"]["caller_instance_id"] == "worker"
-    assert initial["mission"]["role_id"] == "assigned"
-    await f.call_agent("host", "worker", "publish", mission={"mission_id": "n"})
+    assert initial["run"]["caller_instance_id"] == "worker"
+    assert initial["run"]["role_id"] == "assigned"
+    await f.call_agent("host", "worker", "publish", run={"run_id": "n"})
     await wait_log(f, "from:origin", "notice:started")
-    assert (await f.cancel_scope("sink", mission_id="n"))["matched"] == 1
+    assert (await f.cancel_scope("sink", run_id="n"))["matched"] == 1
     await wait_log(f, "notice:stopped:True")
 
 
-async def test_interceptors_and_mission(factory):
+async def test_interceptors_and_run(factory):
     f = factory
     await start(f)
     await start(f, "origin")
     deadline = int(time.time() * 1000) + 10000
-    mission = {"mission_id": "m", "req_id": "root", "deadline_ms": deadline, "authority_epoch": 99}
+    run = {"run_id": "m", "req_id": "root", "deadline_ms": deadline, "scheme_version": 99}
 
     async def intercept(frame):
         if frame["from"] == "origin":
-            assert "authority_epoch" not in frame["mission"]
-            frame["mission"]["authority_epoch"] = 7
+            assert "scheme_version" not in frame["run"]
+            frame["run"]["scheme_version"] = 7
+            frame["run"]["deadline_ms"]=deadline
 
     f.set_rpc_interceptor(intercept)
-    reply = await f.call_agent("host", "origin", "nested", mission=mission)
+    reply = await f.call_agent("host", "origin", "nested", run=run)
     child = reply["result"]["result"]
     assert 0 < child["remaining"] <= 10000
-    assert child["mission"]["authority_epoch"] == 7
-    assert child["mission"]["parent_call_id"] == "root"
+    assert child["run"]["scheme_version"] == 7
+    assert child["run"]["parent_call_id"] == "root"
     f.set_rpc_interceptor(lambda frame: False)
     assert not (await f.call_agent("host", "sink", "info"))["ok"]
     f.set_rpc_interceptor(None)
@@ -415,12 +416,12 @@ async def test_cancel_all_paths_and_reset(factory):
     await start(f)
 
     async def stream():
-        return [e async for e in f.execute_stream("sink", context={"mission": {"mission_id": "m"}})]
+        return [e async for e in f.execute_stream("sink", context={"run": {"run_id": "m"}})]
 
     streaming = asyncio.create_task(stream())
-    call = asyncio.create_task(f.call_agent("host", "sink", "wait", mission={"mission_id": "m"}))
-    other = asyncio.create_task(f.call_agent("host", "sink", "wait", mission={"req_id": "other"}))
-    await f.bus_publish("news", {"wait": True}, mission={"mission_id": "m"})
+    call = asyncio.create_task(f.call_agent("host", "sink", "wait", run={"run_id": "m"}))
+    other = asyncio.create_task(f.call_agent("host", "sink", "wait", run={"req_id": "other"}))
+    await f.bus_publish("news", {"wait": True}, run={"run_id": "m"})
     await wait_log(
         f,
         "stream:started",
@@ -431,7 +432,7 @@ async def test_cancel_all_paths_and_reset(factory):
     )
     stages = []
     result = await f.cancel_scope(
-        "sink", mission_id="m", on_ack=lambda ack: stages.append((ack["stage"], time.monotonic()))
+        "sink", run_id="m", on_ack=lambda ack: stages.append((ack["stage"], time.monotonic()))
     )
     assert [stage for stage, _ in stages] == ["accepted", "stopped"]
     assert stages[1][1] - stages[0][1] >= 0.1
@@ -441,9 +442,11 @@ async def test_cancel_all_paths_and_reset(factory):
     assert not other.done()
     assert (await f.cancel_scope("sink", req_id="other"))["matched"] == 2
     assert not (await other)["ok"]
-    assert (await f.mission_reset("sink", "m"))["ok"]
+    assert (await f.run_reset("sink", "m"))["ok"]
     assert (await info(f))["log"] == ["reset:m"]
-    assert not (await f.mission_reset("sink", "broken"))["ok"]
+    assert not (await f.run_reset("sink", "broken"))["ok"]
+    assert not f.is_running("sink")
+    await start(f)
     assert (await info(f))["log"] == []
 
 
@@ -476,10 +479,10 @@ async def test_cancel_nested_rpc_and_tool_gateway(factory):
     f = factory
     await start(f)
     await start(f, "origin")
-    mission = {"mission_id": "nested"}
-    forwarded = asyncio.create_task(f.call_agent("host", "origin", "forward", mission=mission))
+    run = {"run_id": "nested"}
+    forwarded = asyncio.create_task(f.call_agent("host", "origin", "forward", run=run))
     await wait_log(f, "wait:started", "bg-wait:started")
-    ack = await f.cancel_scope("origin", mission_id="nested")
+    ack = await f.cancel_scope("origin", run_id="nested")
     assert ack["stage"] == "stopped"
     assert not (await forwarded)["ok"]
     assert "bg-wait:stopped:True" in (await info(f))["log"]
@@ -496,12 +499,12 @@ async def test_cancel_nested_rpc_and_tool_gateway(factory):
             cleaned.set()
 
     f.set_tool_gateway_handler(slow_tool)
-    rpc = asyncio.create_task(f.call_agent("host", "origin", "tool", mission=mission))
+    rpc = asyncio.create_task(f.call_agent("host", "origin", "tool", run=run))
     await asyncio.wait_for(entered.wait(), 3)
     acks = []
     await f.cancel_scope(
         "origin",
-        mission_id="nested",
+        run_id="nested",
         on_ack=lambda msg: acks.append((msg["stage"], cleaned.is_set())),
     )
     assert acks == [("accepted", False), ("stopped", True)]
@@ -608,22 +611,22 @@ async def test_cancel_fences_queued_work(factory):
         await release.wait()
 
     f.set_rpc_interceptor(delayed)
-    mission = {"mission_id": "aborted"}
-    pending = asyncio.create_task(f.call_agent("host", "sink", "wait", timeout=2, mission=mission))
+    run = {"run_id": "aborted"}
+    pending = asyncio.create_task(f.call_agent("host", "sink", "wait", timeout=2, run=run))
     await asyncio.wait_for(entered.wait(), 2)
-    assert (await f.cancel_scope("sink", mission_id="aborted"))["stage"] == "stopped"
+    assert (await f.cancel_scope("sink", run_id="aborted"))["stage"] == "stopped"
     release.set()
     assert (await pending)["error"] == "cancelled"
     assert not (await info(f))["log"]
 
     async def streaming():
-        return [e async for e in f.execute_stream("sink", context={"mission": mission})]
+        return [e async for e in f.execute_stream("sink", context={"run": run})]
 
     active = asyncio.create_task(streaming())
     await wait_log(f, "stream:started")
     queued = asyncio.create_task(streaming())
     await asyncio.sleep(0)
-    await f.cancel_scope("sink", mission_id="aborted")
+    await f.cancel_scope("sink", run_id="aborted")
     first, second = await asyncio.wait_for(asyncio.gather(active, queued), 2)
     assert first[-1]["data"]["cancelled"] and second[-1]["data"]["cancelled"]
     assert (await info(f))["log"].count("stream:started") == 1

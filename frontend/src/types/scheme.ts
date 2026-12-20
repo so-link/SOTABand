@@ -1,4 +1,4 @@
-import type { Isolation, Risk } from './resources'
+import type { Isolation } from './resources'
 
 export interface RoleBinding {
   agent_id: string
@@ -6,7 +6,6 @@ export interface RoleBinding {
   required: boolean
   max_concurrency: number
   allowed_tools: string[]
-  max_risk_level: Risk
 }
 export interface CollaborationEdge {
   from_role: string
@@ -15,12 +14,8 @@ export interface CollaborationEdge {
   methods: string[]
   channels: string[]
 }
-export interface SchemePolicyCeiling {
-  max_risk_level: Risk
-  forbidden_actions: string[]
-  mission_timeout_ms: number
-  max_review_iterations: number
-  action_cooldowns: Record<string, number>
+export interface ExecutionLimits {
+  timeout_ms: number
 }
 export interface TaskScheme {
   scheme_id: string
@@ -32,7 +27,7 @@ export interface TaskScheme {
   roles: Record<string, RoleBinding>
   edges: CollaborationEdge[]
   infra_deps: string[]
-  policy_ceiling: SchemePolicyCeiling
+  execution_limits: ExecutionLimits
 }
 export interface Validation {
   valid: boolean
@@ -59,12 +54,8 @@ export function newScheme(): TaskScheme {
     roles: {},
     edges: [],
     infra_deps: [],
-    policy_ceiling: {
-      max_risk_level: 'R1',
-      forbidden_actions: ['move_body', 'leave_route'],
-      mission_timeout_ms: 60000,
-      max_review_iterations: 2,
-      action_cooldowns: {},
+    execution_limits: {
+      timeout_ms: 60000,
     },
   }
 }

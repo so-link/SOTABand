@@ -5,60 +5,35 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock3,
-  FileImage,
+  FileText,
   Inbox,
   Radio,
   RefreshCw,
-  ShieldCheck,
   Square,
 } from 'lucide-react'
 import { confirmDialog } from '@/components/ui/confirm-dialog'
-import { useMissionMonitor } from '@/stores/mission-monitor-store'
-import { phases, type MissionRow } from '@/types/mission'
+import { useRunMonitor } from '@/stores/run-monitor-store'
+import { phases, type RunRow } from '@/types/run'
 import { action, chip, field } from './management-style'
 
 const tabs = [
   ['audit', '审计时间轴', Activity],
-  ['outbox', '补报队列', Archive],
-  ['files', '证据产物', FileImage],
+  ['operations', '工具调用', Archive],
+  ['files', '产物', FileText],
 ] as const
 const eventTypes = [
-  'mission_created',
-  'scheme_matched',
-  'authority_changed',
-  'rpc_dispatched',
-  'policy_allowed',
-  'policy_denied',
-  'tool_executed',
-  'cancel_ack',
-  'abort_requested',
-  'mission_finished',
-  'outbox_enqueued',
-  'outbox_delivered',
-  'outbox_expired',
-  'supervisor_exit',
-  'supervisor_restarted',
+  ...phases.map(p => 'run_' + p.toLowerCase()),
+  'rpc_dispatched', 'publish_queued', 'tool_rejected', 'tool_result', 'api_denied',
+  'runtime_call', 'instance_isolated', 'supervisor_exit', 'supervisor_restarted', 'run_reset',
 ]
 const time = (ms: number) => new Date(ms).toLocaleString('zh-CN', { hour12: false })
 const card = 'rounded-lg border border-maia-border bg-maia-surface p-3 space-y-2 break-all'
 
 function tone(value: string) {
-  if (['policy_denied', 'REVOKED', 'EXPIRED_HUMAN_REVIEW', 'FAILED', 'TIMED_OUT'].includes(value))
-    return 'text-maia-danger'
-  if (
-    [
-      'supervisor_restarted',
-      'RETRYING',
-      'INTERRUPTED',
-      'YIELDED_LOCAL_PRIORITY',
-      'HUMAN_REVIEW',
-      'INTERRUPTED_AFTER_RESTART',
-    ].includes(value)
-  )
-    return 'text-maia-warning'
-  if (['tool_executed', 'LOCAL_HELD', 'DELIVERED', 'COMPLETED', 'policy_allowed'].includes(value))
-    return 'text-maia-success'
-  if (['authority_changed', 'RUNNING'].includes(value)) return 'text-maia-accent'
+  if (['FAILED', 'TIMED_OUT', 'failed', 'rejected', 'tool_rejected'].includes(value)) return 'text-maia-danger'
+  if (['unknown', 'INTERRUPTED', 'CANCELLING'].includes(value)) return 'text-maia-warning'
+  if (['COMPLETED', 'succeeded'].includes(value)) return 'text-maia-success'
+  if (value === 'RUNNING') return 'text-maia-accent'
   return 'text-maia-text-secondary'
 }
 
@@ -121,21 +96,21 @@ function Pages({ page, more, change }: { page: number; more: boolean; change: (n
   )
 }
 
-async function confirmAbort(m: MissionRow) {
+async function confirmCancel(m: RunRow) {
   if (
     await confirmDialog({
-      title: '确认中止任务？',
+      title: '确认取消任务？',
       danger: true,
-      confirmText: '中止任务',
-      description: `${m.scheme_id} · ${m.mission_id} · 授权代次 ${m.authority_epoch}。宿主将撤权并取消在途工作，已发给设备的指令仍需核对。`,
+      confirmText: '取消任务',
+      description: `${m.scheme_id} · ${m.run_id}。停止后续派发并取消在途工作，已派发的操作仍需核对。`,
     })
   ) {
-    await useMissionMonitor.getState().abort(m)
+    await useRunMonitor.getState().cancel(m)
   }
 }
 
 export function TaskMonitorView() {
-  const st = useMissionMonitor()
+  const st = useRunMonitor()
   const { auto, refresh, overview: o, filter, detail, selected } = st
   const [tab, setTab] = useState<(typeof tabs)[number][0]>('audit')
   const [scheme, setScheme] = useState(st.scheme)
@@ -143,8 +118,8 @@ export function TaskMonitorView() {
     void refresh()
     if (!auto) return
     const timer = window.setInterval(() => {
-      const current = useMissionMonitor.getState()
-      if (!document.hidden && !current.busy && !current.aborting) void refresh()
+      const current = useRunMonitor.getState()
+      if (!document.hidden && !current.busy && !current.cancelling) void refresh()
     }, 5000)
     return () => window.clearInterval(timer)
   }, [auto, refresh])
@@ -157,14 +132,14 @@ export function TaskMonitorView() {
         <Radio size={16} className="text-maia-accent" />
         <strong className="text-sm">任务监控</strong>
         <span className="text-maia-text-muted">
-          {o?.source === 'onboard' ? '板端运行库' : '个人运行库'}
+          {o?.source === 'onboard' ? '宿主运行库' : '个人运行库'}
           {st.updated ? ' · ' + new Date(st.updated).toLocaleTimeString() : ''}
         </span>
         <label className="flex items-center gap-1.5 ml-auto">
           <input
             type="checkbox"
             checked={auto}
-            onChange={(e) => useMissionMonitor.setState({ auto: e.target.checked })}
+            onChange={(e) => useRunMonitor.setState({ auto: e.target.checked })}
           />
           自动刷新 · 5 秒
         </label>
@@ -174,28 +149,15 @@ export function TaskMonitorView() {
         </button>
       </header>
       <section className="grid grid-cols-2 @min-[720px]:grid-cols-[1.5fr_1fr_1fr_1fr] gap-4 px-4 py-3 bg-maia-surface border-b border-maia-border">
-        <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <ShieldCheck size={14} />
-            控制权 <Tag value={o?.authority.status || 'SUSPENDED'} />
-          </div>
-          <div className="text-maia-text-secondary">
-            代次 {o?.authority.authority_epoch ?? '—'} · 已启用 {o?.enabled_scheme_count ?? 0} 个方案
-          </div>
-          {(o?.authority.yield_reason || o?.authority.holder_mission_id) && (
-            <p className="break-all font-mono text-[11px] text-maia-text-muted">
-              {o.authority.yield_reason || o.authority.holder_mission_id}
-            </p>
-          )}
-        </div>
         <Health name="运行宿主" state={o?.host} />
-        <Health name="狗端边界" state={o?.boundary} />
         <div className="space-y-2">
-          <p className="font-medium">Outbox 补报</p>
-          <p>
-            待报 <strong>{o?.outbox.pending ?? 0}</strong> · 转人工{' '}
-            <strong className="text-maia-warning">{o?.outbox.expired ?? 0}</strong>
-          </p>
+          <p>已就绪服务 {o?.services.filter(s => s.ready).length ?? 0} / {o?.services.length ?? 0}</p>
+          {o?.services.map(s => <p key={s.service_id} className="break-all">{s.service_id} · {s.ready ? '就绪' : '未就绪'}</p>)}
+        </div>
+        <p>启用方案 {o?.enabled_scheme_count ?? 0}</p>
+        <div className="space-y-2">
+          <p>活跃任务 {o?.active_runs.length ?? 0} / {o?.max_active_runs ?? '—'}</p>
+          {o?.active_runs.map(r => <p className="break-all" key={r.run_id}>{r.run_id} · {r.phase}</p>)}
         </div>
       </section>
       {st.error && (
@@ -210,11 +172,11 @@ export function TaskMonitorView() {
       )}
       {!o?.host.alive && !st.busy && (
         <div className="px-4 py-2 text-maia-text-muted border-b border-maia-border">
-          宿主离线 · 仅显示已落盘的状态，无法中止任务
+          宿主离线 · 仅显示已落盘的状态，无法取消任务
         </div>
       )}
-      {o?.host.alive && !o.can_abort && (
-        <div className="px-4 py-2 text-maia-warning">只读监控 · 中止任务需超级用户登录并配置板端运维令牌</div>
+      {o?.host.alive && !o.can_cancel && (
+        <div className="px-4 py-2 text-maia-warning">只读监控 · 取消任务需超级用户登录并配置宿主运维令牌</div>
       )}
       <div className="grid min-h-[360px] flex-1 grid-cols-1 @min-[630px]:grid-cols-[minmax(230px,35%)_1fr]">
         <aside className="flex flex-col min-h-0 bg-maia-sidebar border-r border-maia-border">
@@ -258,42 +220,38 @@ export function TaskMonitorView() {
             {!st.rows.length && !st.busy && <Empty>暂无匹配任务</Empty>}
             {st.rows.map((m) => (
               <div
-                key={m.mission_id}
-                className={`rounded-lg border p-2.5 ${m.mission_id === selected ? 'border-maia-accent/60 bg-maia-accent-light' : 'border-transparent hover:bg-maia-sidebar-hover'}`}
+                key={m.run_id}
+                className={`rounded-lg border p-2.5 ${m.run_id === selected ? 'border-maia-accent/60 bg-maia-accent-light' : 'border-transparent hover:bg-maia-sidebar-hover'}`}
               >
                 <button
                   className="w-full text-left space-y-2"
-                  onClick={() => filter({ selected: m.mission_id })}
+                  onClick={() => filter({ selected: m.run_id })}
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <strong className="break-all">{m.scheme_id}</strong>
                     <span className="text-maia-text-muted">{m.trigger_type}</span>
                   </div>
-                  <p className="truncate text-maia-text-muted font-mono">{m.mission_id}</p>
+                  <p className="truncate text-maia-text-muted font-mono">{m.run_id}</p>
                   <div className="flex gap-1 flex-wrap">
-                    <span className={chip}>
-                      {m.holding && o?.host.alive ? '持权 · ' : ''}代次 {m.authority_epoch}
-                    </span>
                     <Tag value={m.phase} />
-                    <Tag value={m.sync_status} />
+                    <span>{time(m.created_ms)}</span>
                   </div>
                   {m.phase === 'RUNNING' &&
                     o?.host.alive &&
-                    o.active_mission?.mission_id === m.mission_id && <Remaining deadline={m.deadline_ms} />}
+                    o.active_runs.some(r => r.run_id === m.run_id) && <Remaining deadline={m.deadline_ms} />}
                 </button>
-                {m.phase === 'RUNNING' && (
+                {['CREATED', 'RUNNING'].includes(m.phase) && (
                   <button
                     disabled={
-                      st.aborting ||
-                      !o?.can_abort ||
-                      o.active_mission?.mission_id !== m.mission_id ||
-                      o.active_mission.authority_epoch !== m.authority_epoch
+                      st.cancelling ||
+                      !o?.can_cancel ||
+                      !o.active_runs.some(r => r.run_id === m.run_id)
                     }
                     className={action + ' text-maia-danger mt-1'}
-                    onClick={() => void confirmAbort(m)}
+                    onClick={() => void confirmCancel(m)}
                   >
                     <Square size={12} />
-                    中止任务
+                    取消任务
                   </button>
                 )}
               </div>
@@ -309,21 +267,23 @@ export function TaskMonitorView() {
         </aside>
         <section className="min-w-0 overflow-y-auto">
           {!detail ? (
-            <Empty>{st.busy ? '正在读取运行库' : '选择一条任务查看审计与证据'}</Empty>
+            <Empty>{st.busy ? '正在读取运行库' : '选择一条任务查看审计与产物'}</Empty>
           ) : (
             <>
               <div className="p-4 space-y-2">
                 <div className="flex items-center flex-wrap gap-2">
-                  <strong className="text-sm break-all">{detail.mission.mission_id}</strong>
-                  <Tag value={detail.mission.phase} />
+                  <strong className="text-sm break-all">{detail.run.run_id}</strong>
+                  <Tag value={detail.run.phase} />
                 </div>
                 <p className="break-all text-maia-text-secondary">
-                  预警 {detail.mission.alert_id} · 复审 {detail.mission.review_count} 次 ·{' '}
-                  {detail.mission.disposition || '尚未处置'}
+                  {detail.run.trigger_source} · {detail.run.initiator} · {detail.run.trigger_id}
+                </p>
+                <p className="whitespace-pre-wrap break-all">
+                  {detail.run.termination_reason || detail.run.result_summary || '暂无结果摘要'}
                 </p>
                 <div className="flex gap-1 items-center text-maia-text-muted">
                   <Clock3 size={13} />
-                  截止 {time(detail.mission.deadline_ms)}
+                  截止 {time(detail.run.deadline_ms)}
                 </div>
               </div>
               <div className="sticky top-0 z-10 flex items-center overflow-auto bg-maia-bg border-b border-maia-border px-3">
@@ -339,8 +299,8 @@ export function TaskMonitorView() {
                   >
                     <Icon size={14} />
                     {title}
-                    {id === 'outbox'
-                      ? ' · ' + detail.outbox.length
+                    {id === 'operations'
+                      ? ' · ' + detail.operations.length
                       : id === 'files'
                         ? ' · ' + detail.artifacts.length
                         : ''}
@@ -371,6 +331,7 @@ export function TaskMonitorView() {
                         />
                         <div className="flex flex-wrap items-center gap-2">
                           <Tag value={e.event_type} />
+                          <span>{e.source === 'host' ? '宿主记录' : '智能体自报'} · {e.actor}</span>
                           <span className="text-maia-text-muted">{time(e.at_ms)}</span>
                         </div>
                         <pre className="mt-2 whitespace-pre-wrap break-all text-[11px] text-maia-text-secondary">
@@ -387,38 +348,38 @@ export function TaskMonitorView() {
                     )}
                   </>
                 )}
-                {tab === 'outbox' &&
-                  (!detail.outbox.length ? (
-                    <Empty>暂无补报记录</Empty>
+                {tab === 'operations' &&
+                  (!detail.operations.length ? (
+                    <Empty>暂无工具调用</Empty>
                   ) : (
-                    detail.outbox.map((r) => (
-                      <article key={r.outbox_id} className={card}>
+                    detail.operations.map((r) => (
+                      <article key={r.operation_id} className={card} data-testid="run-operation">
                         <div className="flex flex-wrap items-center gap-2">
+                          <strong>{r.tool_id}</strong>
                           <Tag value={r.status} />
-                          {r.kind} · {r.target}
+                          {r.status === 'unknown' && <strong className="text-maia-warning">结果未知</strong>}
+                          {r.code}
                         </div>
-                        <p className="font-mono">{r.idempotency_key}</p>
-                        <p className="text-maia-text-secondary">
-                          已尝试 {r.attempt_count} 次 · TTL {r.ttl_ms} ms · 到期{' '}
-                          {time(r.created_ms + r.ttl_ms)}
-                        </p>
+                        <p>{r.actor} · {r.dispatch_state} · {time(r.updated_ms)}</p>
+                        <p>操作 ID · {r.operation_id}</p>
+                        <p>请求 ID · {r.request_id}</p>
+                        <p className="font-mono text-maia-text-muted">参数摘要 · {r.params_digest}</p>
                       </article>
                     ))
                   ))}
                 {tab === 'files' &&
                   (!detail.artifacts.length ? (
-                    <Empty>暂无证据产物</Empty>
+                    <Empty>暂无产物</Empty>
                   ) : (
                     detail.artifacts.map((f) => (
-                      <article key={f.file_id} className={card}>
+                      <article key={f.artifact_id} className={card} data-testid="run-artifact">
                         <div className="flex flex-wrap items-center gap-2">
-                          <strong>{f.file_name}</strong>
+                          <strong>{f.name}</strong>
                           {f.media_type}
-                          <Tag value={f.upload_state} />
                         </div>
-                        <p>文件 ID · {f.file_id}</p>
+                        <p>产物 ID · {f.artifact_id}</p>
                         <p className="font-mono text-maia-text-muted">SHA-256 · {f.sha256}</p>
-                        <p>质量 · {JSON.stringify(f.quality)}</p>
+                        <p>元数据 · {JSON.stringify(f.metadata)}</p>
                       </article>
                     ))
                   ))}

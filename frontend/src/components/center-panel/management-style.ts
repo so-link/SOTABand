@@ -7,14 +7,4 @@ export const primary =
 export const chip =
   'inline-flex items-center rounded border border-current/15 bg-current/5 px-1.5 py-0.5 text-[11px] leading-tight'
 export const grid = 'grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(155px,100%),1fr))]'
-export const isolation = ['per_mission', 'stateless_shared', 'stateful_resident'] as const
-export const risks = ['R0', 'R1', 'R2', 'R3'] as const
-
-export function parseObject(text: string): Record<string, unknown> | null {
-  try {
-    const value = JSON.parse(text)
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : null
-  } catch {
-    return null
-  }
-}
+export const isolation = ['per_run', 'stateless_shared', 'stateful_resident'] as const

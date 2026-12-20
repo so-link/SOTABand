@@ -187,7 +187,7 @@ class ToolRuntime:
             meta = ToolGovernanceMeta.model_validate(
                 (find_tool_entry(tool_id) or {}).get("governance", {})
             )
-            if meta.controlled or meta.trust_level != "standard":
+            if meta.execution_mode != "worker" or meta.trust_level != "standard":
                 return {"tool_id": tool_id, "status": "skipped", "reason": "使用一次性调试执行"}
             w = self._workers.get(tool_id)
             if w and w["proc"].returncode is None and w.get("ready"):
@@ -206,7 +206,7 @@ class ToolRuntime:
             except Exception as e:
                 logger.debug("_start_one 捕获异常", exc_info=True)
                 return {"tool_id": tool_id, "status": "failed", "error": f"读取工具代码失败: {e}"}
-            blocked = ToolExecutor._security_gate(tool_code)
+            blocked = ToolExecutor._registry_gate(tool_id, tool_code)
             if blocked is not None:
                 return {
                     "tool_id": tool_id,
@@ -296,6 +296,15 @@ class ToolRuntime:
                 "message": "ToolGateway required",
             }
         async with self._calls.setdefault(tool_id, asyncio.Lock()):
+            from core.executor.tool_executor import ToolExecutor
+            from core.resource.governance import ToolGovernanceMeta
+            from core.resource.registry.tool_registry import find_tool_entry
+
+            meta = ToolGovernanceMeta.model_validate((find_tool_entry(tool_id) or {}).get("governance", {}))
+            if ToolExecutor.requires_gateway(tool_id, meta):
+                return {"status":"rejected","code":"ACCESS_DENIED","dispatch_state":"not_dispatched"}
+            if meta.execution_mode!="worker" or meta.trust_level!="standard":
+                return None
             return await self._call_locked(tool_id, params, timeout)
 
     async def _call_locked(self, tool_id, params, timeout):

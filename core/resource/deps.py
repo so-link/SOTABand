@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 # 直连 PyPI 不通的部署环境默认走清华镜像；外部已设置则不覆盖
@@ -57,8 +58,7 @@ UV_INSTALL_HINT = (
 def uv_bin() -> str:
     """返回 uv 可执行文件路径；未安装时抛 RuntimeError（附安装指引）。
 
-    支持 ``SOTABAND_UV`` 环境变量显式指定路径；服务进程 PATH 不含
-    ``~/.local/bin`` 时按常规安装位置兜底探测。
+    依次检查 ``SOTABAND_UV``、PATH、当前解释器目录和 ``~/.local/bin``。
     """
     override = os.environ.get("SOTABAND_UV", "").strip()
     if override:
@@ -68,11 +68,11 @@ def uv_bin() -> str:
     found = shutil.which("uv")
     if found:
         return found
-    local = Path.home() / ".local" / "bin"
-    for name in ("uv", "uv.exe"):
-        cand = local / name
-        if cand.exists():
-            return str(cand)
+    for directory in (Path(sys.executable).parent, Path.home() / ".local" / "bin"):
+        for name in ("uv", "uv.exe"):
+            cand = directory / name
+            if cand.is_file():
+                return str(cand)
     raise RuntimeError(UV_INSTALL_HINT)
 
 
@@ -89,6 +89,10 @@ def ensure_uv(python_exe: str, mirror: str = "") -> str:
         return uv_bin()
     except RuntimeError:
         pass
+    # serve.py 的解释器可能与运行工具检查脚本的目标解释器不同。
+    target = Path(python_exe).parent / ("uv.exe" if os.name == "nt" else "uv")
+    if target.is_file():
+        return str(target)
     _check_install_allowed()
     argv = [python_exe, "-m", "pip", "install", "uv"]
     if mirror:
@@ -100,11 +104,7 @@ def ensure_uv(python_exe: str, mirror: str = "") -> str:
         raise RuntimeError(
             "自动安装 uv 失败：" + (tail[-1] if tail else "未知错误")
             + "\n请手动安装后重试: pip install uv")
-    # pip 可能刚把 uv 装进用户/venv 的 bin 目录，刷新 PATH 再找一次
-    for cand in (Path(python_exe).parent / ("uv.exe" if os.name == "nt" else "uv"),):
-        if cand.exists():
-            return str(cand)
-    return uv_bin()
+    return str(target) if target.is_file() else uv_bin()
 
 
 def uv_env() -> dict:

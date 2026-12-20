@@ -85,13 +85,12 @@ UI_ROUTES: dict[str, tuple[str, str]] = {
     "GET /api/cron/jobs/{job_id}": ("ui-consume", "test_07_settings_users_cron.py"),
     "GET /api/cron/jobs/{job_id}/runs": ("ui-consume", "test_07_settings_users_cron.py"),
     "GET /api/cron/runs/recent": ("ui-consume", "test_07_settings_users_cron.py"),
-    # 方案装配与 Mission 监控（test_21 驱动浏览器；outbox 列表与 abort 仍由 API 用例覆盖）
-    "GET /api/missions": ("ui-consume", "test_21_workbench_ui.py"),
-    "GET /api/missions/outbox": ("api", "test_20_workbench_management.py"),
-    "GET /api/missions/runtime-overview": ("ui-consume", "test_21_workbench_ui.py"),
-    "GET /api/missions/{mission_id}": ("ui-consume", "test_21_workbench_ui.py"),
-    "POST /api/missions/{mission_id}/abort": ("api", "test_20_workbench_management.py"),
-    "GET /api/missions/{mission_id}/audit": ("ui-consume", "test_21_workbench_ui.py"),
+    # 方案装配与 Run 监控（test_21 驱动浏览器，取消由 API 用例覆盖）
+    "GET /api/runs": ("ui-consume", "test_21_workbench_ui.py"),
+    "GET /api/runs/runtime-overview": ("ui-consume", "test_21_workbench_ui.py"),
+    "GET /api/runs/{run_id}": ("ui-consume", "test_21_workbench_ui.py"),
+    "POST /api/runs/{run_id}/cancel": ("api", "test_20_workbench_management.py"),
+    "GET /api/runs/{run_id}/audit": ("ui-consume", "test_21_workbench_ui.py"),
     "GET /api/schemes": ("ui-consume", "test_21_workbench_ui.py"),
     "POST /api/schemes": ("ui-action", "test_21_workbench_ui.py"),
     "DELETE /api/schemes/{scheme_id}": ("ui-action", "test_21_workbench_ui.py"),
@@ -239,6 +238,9 @@ def main() -> int:
         print(f"[classify] 路由清单不存在或为空：{args.inventory}")
         return 1
 
+    if args.check and set(entries) != {r["key"] for r in inventory["routes"]}:
+        print("[classify] 路由集合不一致")
+        return 1
     matched = _matched_keys(inventory, args.hits)
     newly_covered = 0
     for route in inventory["routes"]:

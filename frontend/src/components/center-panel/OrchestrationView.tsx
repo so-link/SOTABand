@@ -18,7 +18,7 @@ import { useResourceStore } from '@/stores/resource-store'
 import { useSchemeStore } from '@/stores/scheme-store'
 import type { CollaborationEdge, RoleBinding, TaskScheme } from '@/types/scheme'
 import { Field, NumberField, Select, Strings } from './ManagementFields'
-import { action, chip, field, grid, isolation, parseObject, primary, risks } from './management-style'
+import { action, chip, field, grid, isolation, primary } from './management-style'
 
 const section = 'space-y-3 p-4 border-b border-maia-border'
 const heading = 'flex gap-2 items-center text-[13px] font-semibold text-maia-text-heading'
@@ -150,21 +150,13 @@ function Assembly({ s }: { s: TaskScheme }) {
   const agents = useResourceStore((st) => st.agentResources)
   const tools = useResourceStore((st) => st.toolResources)
   const [roleName, setRoleName] = useState('')
-  const policy = s.policy_ceiling
-  const cooldowns =
-    useSchemeStore((st) => st.cooldownDraft) ?? JSON.stringify(policy.action_cooldowns, null, 2)
-  const parsed = parseObject(cooldowns)
-  const invalid =
-    !parsed || Object.values(parsed).some((n) => typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0)
-  const changePolicy = (patch: Partial<typeof policy>) => edit({ policy_ceiling: { ...policy, ...patch } })
   const names = Object.keys(s.roles)
   const canAdd = /^[\p{L}\p{N}_-]+$/u.test(roleName) && !(roleName in s.roles)
   function addRole() {
     const binding: RoleBinding = {
       agent_id: '',
       allowed_tools: [],
-      max_risk_level: 'R0',
-      state_isolation: 'per_mission',
+      state_isolation: 'per_run',
       max_concurrency: 1,
       required: true,
     }
@@ -181,24 +173,9 @@ function Assembly({ s }: { s: TaskScheme }) {
     })
   }
   function roleTag(name: string) {
-    const dog =
-      agents.find((a) => a.id === s.roles[name]?.agent_id)?.governance?.boundary_role === 'dog_coordinator'
-    return (
-      <span
-        className={
-          chip +
-          (name === s.entry_role
-            ? ' text-maia-accent'
-            : dog
-              ? ' text-maia-success'
-              : ' text-maia-text-secondary')
-        }
-      >
-        {name === s.entry_role ? '入口 · ' : ''}
-        {dog ? '狗端 · ' : ''}
-        {name}
-      </span>
-    )
+    return <span className={chip + (name === s.entry_role ? ' text-maia-accent' : ' text-maia-text-secondary')}>
+      {name === s.entry_role ? '入口 · ' : ''}{name}
+    </span>
   }
   return (
     <>
@@ -236,7 +213,7 @@ function Assembly({ s }: { s: TaskScheme }) {
               <input
                 className={field}
                 disabled={!creating}
-                placeholder="garbage"
+                placeholder="document.created"
                 value={s.scheme_id}
                 onChange={(e) => edit({ scheme_id: e.target.value })}
               />
@@ -299,7 +276,7 @@ function Assembly({ s }: { s: TaskScheme }) {
               aria-label="角色名"
               value={roleName}
               onChange={(e) => setRoleName(e.target.value)}
-              placeholder="新角色名，如 entry 或 dog"
+              placeholder="新角色名，如 entry 或 worker"
             />
             <button className={action} disabled={!canAdd} onClick={addRole}>
               <Plus size={14} />
@@ -351,12 +328,6 @@ function Assembly({ s }: { s: TaskScheme }) {
                     value={b.state_isolation}
                     onChange={(state_isolation) => bind({ state_isolation })}
                   />
-                  <Select
-                    label="风险上限"
-                    options={risks}
-                    value={b.max_risk_level}
-                    onChange={(max_risk_level) => bind({ max_risk_level })}
-                  />
                 </div>
                 <details>
                   <summary className="cursor-pointer text-maia-text-secondary">
@@ -385,7 +356,7 @@ function Assembly({ s }: { s: TaskScheme }) {
                             {t?.name || id}
                           </span>
                           <span className="font-mono ml-auto">
-                            {t?.governance?.risk_level || (!t ? '缺失' : 'R0')}
+                            {t?.governance?.execution_mode || (!t ? '缺失' : 'one_shot')}
                           </span>
                         </label>
                       )
@@ -476,61 +447,17 @@ function Assembly({ s }: { s: TaskScheme }) {
         <section className={section}>
           <h3 className={heading}>
             <ShieldCheck size={15} />
-            策略上限
+            执行设置
           </h3>
-          <Select
-            label="最高风险等级"
-            options={risks}
-            value={policy.max_risk_level}
-            onChange={(max_risk_level) => changePolicy({ max_risk_level })}
-          />
-          <Strings
-            label="禁止动作"
-            value={policy.forbidden_actions}
-            onChange={(forbidden_actions) => changePolicy({ forbidden_actions })}
-          />
-          <NumberField
-            label="任务硬超时（毫秒）"
-            min={1}
-            value={policy.mission_timeout_ms}
-            onChange={(mission_timeout_ms) => changePolicy({ mission_timeout_ms })}
-          />
-          <NumberField
-            label="复审次数上限"
-            value={policy.max_review_iterations}
-            onChange={(max_review_iterations) => changePolicy({ max_review_iterations })}
-          />
-          <Strings
-            label="依赖的基础设施角色"
-            value={s.infra_deps}
-            onChange={(infra_deps) => edit({ infra_deps })}
-          />
-          <Field label="工具冷却时间（毫秒）">
-            <textarea
-              className={field + ' font-mono'}
-              rows={3}
-              value={cooldowns}
-              onChange={(e) => {
-                useSchemeStore.setState({ cooldownDraft: e.target.value })
-                const obj = parseObject(e.target.value)
-                edit(
-                  obj &&
-                    Object.values(obj).every(
-                      (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0,
-                    )
-                    ? { policy_ceiling: { ...policy, action_cooldowns: obj as Record<string, number> } }
-                    : {},
-                )
-              }}
-            />
-          </Field>
-          {invalid && <p className="text-maia-danger">请填写工具 ID 到非负整数的 JSON 对象</p>}
-          <p className="text-maia-text-muted break-all">设备能力 · {capabilities.join('、') || '未声明'}</p>
+          <NumberField label="任务硬超时（毫秒）" min={1} value={s.execution_limits.timeout_ms}
+            onChange={(timeout_ms) => edit({ execution_limits: { timeout_ms } })} />
+          <Strings label="依赖的常驻服务 ID" value={s.infra_deps}
+            onChange={(infra_deps) => edit({ infra_deps })} />
+          <p className="text-maia-text-muted break-all">部署能力 · {capabilities.join('、') || '未声明'}</p>
         </section>
         <section className={section}>
           <button
             className={action + ' w-full border border-maia-border'}
-            disabled={invalid}
             onClick={() => void run('validate')}
           >
             <ShieldCheck size={14} />
@@ -562,7 +489,7 @@ function Assembly({ s }: { s: TaskScheme }) {
         <div className="sticky bottom-0 flex gap-2 p-3 bg-maia-sidebar border-t border-maia-border">
           <button
             className={primary + ' flex-1'}
-            disabled={invalid || !dirty}
+            disabled={!dirty}
             onClick={() => void run('save')}
           >
             <Save size={14} />

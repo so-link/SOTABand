@@ -116,10 +116,6 @@ async function _consumeSse(
   throw new Error('流意外结束，未收到 done 事件')
 }
 
-export function isControlledTool(meta: ToolGovernanceMeta) {
-  return meta.tool_class !== 'software' || meta.risk_level !== 'R0' || meta.requires_authority
-}
-
 function extractIdName(md: string) {
   const idMatch = md.match(/^id:\s*(.+)$/m)
   const nameMatch = md.match(/^name:\s*(.+)$/m)

@@ -1,9 +1,8 @@
-import { isControlledTool } from '@/services/api/tool'
 import type { ReactNode } from 'react'
 import { ChevronRight, ShieldCheck } from 'lucide-react'
 import type { AgentGovernanceMeta, ToolGovernanceMeta } from '@/types/resources'
 import { Field, NumberField, Select, Strings } from './ManagementFields'
-import { field, grid, isolation, risks, parseObject } from './management-style'
+import { field, grid, isolation } from './management-style'
 
 type Props<T> = { value: T; onChange?: (value: T, error?: string) => void }
 const trust = ['standard', 'trusted_boundary'] as const
@@ -43,7 +42,7 @@ export function AgentGovernance({ value: v, onChange }: Props<AgentGovernanceMet
   return (
     <Panel
       title="运行与治理配置"
-      summary={[v.lifecycle, v.access_mode, v.boundary_role].join(' · ')}
+      summary={[v.lifecycle, v.access_mode, v.state_isolation].join(' · ')}
       readonly={!onChange}
     >
       <Select
@@ -54,7 +53,7 @@ export function AgentGovernance({ value: v, onChange }: Props<AgentGovernanceMet
       />
       <Select
         label="接入方式"
-        options={['bus', 'http', 'boundary'] as const}
+        options={['bus', 'http'] as const}
         value={v.access_mode}
         onChange={(access_mode) => update({ access_mode })}
       />
@@ -71,19 +70,13 @@ export function AgentGovernance({ value: v, onChange }: Props<AgentGovernanceMet
         onChange={(state_isolation) => update({ state_isolation })}
       />
       <Select
-        label="边界角色"
-        options={['none', 'dog_coordinator', 'cloud_gateway', 'local_trigger'] as const}
-        value={v.boundary_role}
-        onChange={(boundary_role) => update({ boundary_role })}
-      />
-      <Select
         label="信任级别"
         options={trust}
         value={v.trust_level}
         onChange={(trust_level) => update({ trust_level })}
       />
       <Strings
-        label="必需设备能力"
+        label="所需能力"
         value={v.capabilities_required}
         onChange={(capabilities_required) => update({ capabilities_required })}
       />
@@ -93,112 +86,42 @@ export function AgentGovernance({ value: v, onChange }: Props<AgentGovernanceMet
           checked={v.allowed_http}
           onChange={(e) => update({ allowed_http: e.target.checked })}
         />
-        允许 HTTP 服务
+        申请 HTTP 服务权限
       </label>
     </Panel>
   )
 }
 
-export function ToolGovernance({
-  value: v,
-  onChange,
-  draft,
-}: {
-  value: ToolGovernanceMeta
-  onChange?: (value: ToolGovernanceMeta, error?: string, boundsDraft?: string) => void
-  draft?: string | null
-}) {
-  const raw = draft ?? JSON.stringify(v.param_bounds, null, 2)
-  const error = '参数边界须为有效的 JSON 对象'
-  const update = (patch: Partial<ToolGovernanceMeta>) =>
-    onChange?.({ ...v, ...patch }, parseObject(raw) ? '' : error)
-  const mandatory = ['R1', 'R2'].includes(v.risk_level)
+export function ToolGovernance({ value: v, onChange }: Props<ToolGovernanceMeta>) {
+  const update = (patch: Partial<ToolGovernanceMeta>) => {
+    const next = { ...v, ...patch }
+    if (!['none', 'idempotent'].includes(next.side_effect)) next.retry_policy = 'never'
+    onChange?.(next)
+  }
   return (
-    <Panel
-      title="分级与安全治理"
-      warning={isControlledTool(v) ? '工作台调试未经过板端 ToolGateway，可能触发实际操作' : undefined}
-      summary={[v.risk_level, v.tool_class, v.trust_level].join(' · ')}
-      readonly={!onChange}
-    >
-      <Select
-        label="工具分类"
-        options={['software', 'heavy_compute', 'hardware_exclusive'] as const}
-        value={v.tool_class}
-        onChange={(tool_class) => update({ tool_class, retryable: tool_class === 'software' && v.retryable })}
-      />
-      <Select
-        label="风险级别"
-        options={[...risks, 'SAFE'] as const}
-        value={v.risk_level}
-        onChange={(risk_level) =>
-          update({ risk_level, requires_authority: ['R1', 'R2'].includes(risk_level), retryable: false })
-        }
-      />
-      <Select
-        label="信任级别"
-        options={trust}
-        value={v.trust_level}
-        onChange={(trust_level) => update({ trust_level })}
-      />
-      <Strings
-        label="允许调用方"
-        value={v.allowed_callers}
-        onChange={(allowed_callers) => update({ allowed_callers })}
-      />
-      <Strings
-        label="必需设备能力"
-        value={v.requires_capabilities}
-        onChange={(requires_capabilities) => update({ requires_capabilities })}
-      />
-      <NumberField
-        label="冷却时间（毫秒）"
-        value={v.cooldown_ms}
-        onChange={(cooldown_ms) => update({ cooldown_ms })}
-      />
-      <NumberField
-        label="每分钟次数上限"
-        value={v.rate_limit_per_min}
-        onChange={(rate_limit_per_min) => update({ rate_limit_per_min })}
-      />
-      <div className="flex gap-3 items-center text-xs text-maia-text">
-        <label>
-          <input
-            type="checkbox"
-            checked={v.retryable}
-            onChange={(e) => update({ retryable: e.target.checked })}
-          />{' '}
-          可重试
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            disabled={mandatory || v.risk_level === 'SAFE'}
-            checked={v.requires_authority}
-            onChange={(e) => update({ requires_authority: e.target.checked })}
-          />{' '}
-          需持权
-        </label>
-      </div>
-      <div className="col-span-full">
-        <Field label="参数边界 JSON">
-          <textarea
-            rows={4}
-            value={raw}
-            className={field + ' font-mono'}
-            aria-invalid={!parseObject(raw)}
-            onChange={(e) => {
-              const text = e.target.value
-              const parsed = parseObject(text)
-              onChange?.({ ...v, param_bounds: parsed ?? v.param_bounds }, parsed ? '' : error, text)
-            }}
-          />
-          {!parseObject(raw) && (
-            <span role="alert" className="text-maia-danger">
-              {error}
-            </span>
-          )}
-        </Field>
-      </div>
+    <Panel title="执行与治理配置" readonly={!onChange}
+      warning={v.side_effect !== 'none' ? '自动调试限一轮' : undefined}
+      summary={[v.execution_mode, v.side_effect, v.trust_level].join(' · ')}>
+      <Select label="执行方式" options={['one_shot', 'worker'] as const} value={v.execution_mode}
+        onChange={execution_mode => update({ execution_mode })} />
+      <NumberField label="并发上限" min={1} value={v.concurrency_limit}
+        onChange={concurrency_limit => update({ concurrency_limit })} />
+      <Select label="副作用" options={['none','idempotent','non_idempotent','unknown'] as const}
+        value={v.side_effect} onChange={side_effect => update({ side_effect })} />
+      <Select label="重试条件" options={['none','idempotent'].includes(v.side_effect)
+        ? ['never','before_dispatch'] as const : ['never'] as const}
+        value={v.retry_policy} onChange={retry_policy => update({ retry_policy })} />
+      <Select label="信任级别" options={trust} value={v.trust_level}
+        onChange={trust_level => update({ trust_level })} />
+      <Strings label="允许的 Agent ID（仍需部署批准）" value={v.allowed_callers}
+        onChange={allowed_callers => update({ allowed_callers })} />
+      <Strings label="所需能力" value={v.requires_capabilities}
+        onChange={requires_capabilities => update({ requires_capabilities })} />
+      <Field label="最多调试轮次">
+        <input type="number" className={field} min={1} value={v.max_debug_rounds ?? ''}
+          placeholder="默认" onChange={e => update({ max_debug_rounds: e.target.value
+            ? Math.max(1, Math.trunc(Number(e.target.value))) : null })} />
+      </Field>
     </Panel>
   )
 }

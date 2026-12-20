@@ -1,4 +1,4 @@
-"""Git 工作目录加载器。只读取启用方案引用的实现，执行前再次验证内容哈希。"""
+"""Git 工作目录加载器。只读取启用方案和已声明服务引用的实现，执行前再次验证内容哈希。"""
 
 import hashlib
 import json
@@ -9,6 +9,8 @@ from types import MappingProxyType
 from typing import Protocol
 
 from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta, normalize
+from core.runtime.access_control import AccessControl
+from core.runtime.deployment import Deployment, load_deployment
 from core.scheme.store import SchemeStore, resource_whitelist
 from core.scheme.validator import SchemeValidator
 from core.security.code_scan import scan_code
@@ -26,7 +28,30 @@ class Release:
     hashes: MappingProxyType
     manifests: MappingProxyType
     capabilities: frozenset
-    device_model: str
+    deployment: Deployment
+
+    @property
+    def services(self):
+        return self.deployment.services
+
+    def api_ids(self, agent_id=None, *, tool=False):
+        from core.api.policy import deployment_apis
+
+        return deployment_apis(self.deployment, agent_id, tool=tool)
+
+    def access_control(self, current, run_valid):
+        return AccessControl(
+            self.deployment,
+            self.manifests,
+            {k: self.read_code(*k).encode() for k in self.hashes},
+            current=current,
+            run_valid=run_valid,
+            protected_tools={
+                tid
+                for tid, t in self.tools.items()
+                if t.allowed_callers or t.side_effect == "non_idempotent"
+            },
+        )
 
     @property
     def allowed_agent_ids(self):
@@ -64,15 +89,16 @@ class LocalWorkspaceReleaseLoader:
 
     def load(self):
         schemes = tuple(s for s in self.store.load() if s.enabled)
-        agents, tools = resource_whitelist(schemes)
+        deployment = load_deployment(self.root)
+        services = deployment.services
+        agents, tools = resource_whitelist(schemes, services)
         manifests = load_manifests(self.root)
-        device = self.root / "device.json"
-        if not device.resolve().is_relative_to(self.root):
-            raise ValueError("device outside release")
-        info = json.loads(device.read_bytes()) if device.is_file() else {}
-        capabilities = frozenset(info.get("capabilities", []))
+        capabilities = frozenset(deployment.capabilities)
         hashes = {}
-        content = {"schemes": [s.model_dump() for s in schemes], "device": info}
+        content = {
+            "schemes": [s.model_dump() for s in schemes],
+            "deployment": deployment.model_dump(exclude_unset=True),
+        }
 
         def read(kind, allowed, model):
             directory = self.root / f"{kind}s"
@@ -103,13 +129,20 @@ class LocalWorkspaceReleaseLoader:
                 if spec.exists():
                     if not spec.resolve().is_relative_to(self.root):
                         raise ValueError("spec outside release")
+                    # 注册表内嵌的声明也必须合法，不能被外部文档覆盖后跳过校验。
+                    if "raw_md" in row:
+                        normalize(row, model)
                     row["raw_md"] = spec.read_text(encoding="utf8")
                 meta = model.model_validate(normalize(row, model)["governance"])
                 data = path.read_bytes()
                 code = data.decode("utf8")
-                manifest = manifests.get(rid)
+                manifest = manifests.get((kind, rid))
                 scan = scan_code(
-                    code, resource_id=rid, trust_level=meta.trust_level, manifest=manifest
+                    code,
+                    resource_kind=kind,
+                    resource_id=rid,
+                    trust_level=meta.trust_level,
+                    manifest=manifest,
                 )
                 violations = block_violations(review_code(code, strip_template=False))
                 if not scan.ok or violations:
@@ -126,16 +159,67 @@ class LocalWorkspaceReleaseLoader:
 
         agent_meta = read("agent", agents, AgentGovernanceMeta)
         tool_meta = read("tool", tools, ToolGovernanceMeta)
-        SchemeValidator(agent_meta, tool_meta, capabilities).validate(schemes)
+        SchemeValidator(agent_meta, tool_meta, capabilities, services).validate(schemes)
+        by_agent = {s.agent_id: s for s in services}
+        if len(by_agent) != len(services):
+            raise ValueError("duplicate service implementation")
+        for aid, agent in agent_meta.items():
+            if set(agent.capabilities_required) - capabilities:
+                raise ValueError("missing agent capability")
+            service = by_agent.get(aid)
+            if agent.lifecycle == "resident" and not service:
+                raise ValueError("missing service declaration")
+            if (
+                agent.access_mode == "http" and not agent.allowed_http
+            ) or agent.allowed_http != bool(service and service.allowed_http):
+                raise PermissionError("HTTP approval mismatch")
+        for service in services:
+            for tid in service.allowed_tools:
+                meta = tool_meta.get(tid)
+                if not meta or set(meta.requires_capabilities) - capabilities:
+                    raise ValueError("missing service tool or capability")
+                if meta.allowed_callers and service.agent_id not in meta.allowed_callers:
+                    raise PermissionError("service caller denied")
+        for grant in deployment.runtime_permissions:
+            if set(grant.schemes) - {s.scheme_id for s in schemes}:
+                raise ValueError("missing permission target")
+        for acl in deployment.tool_acl:
+            for sid in acl.allowed_services:
+                service = next(s for s in services if s.service_id == sid)
+                if acl.scope == "service":
+                    bound = acl.tool_id in service.allowed_tools
+                else:
+                    bound = any(
+                        b.agent_id == service.agent_id and acl.tool_id in b.allowed_tools
+                        for scheme in schemes
+                        for b in scheme.roles.values()
+                    )
+                if not bound:
+                    raise PermissionError("missing tool binding")
+        for scheme in schemes:
+            for binding in scheme.roles.values():
+                for acl in deployment.tool_acl:
+                    if acl.tool_id in binding.allowed_tools:
+                        service = by_agent.get(binding.agent_id)
+                        if (
+                            acl.scope != "run"
+                            or not service
+                            or service.service_id not in acl.allowed_services
+                        ):
+                            raise PermissionError("tool ACL denied")
+
         release_id = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
-        return Release(
+        release = Release(
             release_id,
             self.root,
             schemes,
             MappingProxyType(agent_meta),
             MappingProxyType(tool_meta),
             MappingProxyType(hashes),
-            MappingProxyType({k: v for k, v in manifests.items() if k in agents | tools}),
+            MappingProxyType({k: v for k, v in manifests.items() if k in hashes}),
             capabilities,
-            info.get("model", ""),
+            deployment,
         )
+        release.access_control(lambda _: False, lambda _: False)
+        release.api_ids()
+        return release

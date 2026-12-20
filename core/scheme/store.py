@@ -46,8 +46,9 @@ class SchemeStore:
         return path
 
 
-def resource_whitelist(schemes):
-    agents, tools = set(), set()
+def resource_whitelist(schemes, services=()):
+    agents = {s.agent_id for s in services}
+    tools = {tool for s in services for tool in s.allowed_tools}
     for scheme in schemes:
         if scheme.enabled:
             for binding in scheme.roles.values():

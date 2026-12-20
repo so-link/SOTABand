@@ -900,10 +900,7 @@ class AgentCodeBuilder(BaseBuilder):
                 return
 
             status = result.get("status") if isinstance(result, dict) else None
-            # ToolResult 必须有成功终态。网关受理或未确认的结果不能触发下一步。
-            if isinstance(result, dict) and "phase" in result and "final" in result:
-                status = "success" if result["phase"] == "SUCCEEDED" and result["final"] is True else "failed"
-            if status == "failed":
+            if status not in ("success", "succeeded"):
                 msg = result.get("message") or result.get("code") or "未知错误"
                 self._log_step(f"步骤{{idx}}", "工具执行失败", {{"message": msg}})
                 yield self._step(f"step{{idx}}", f"{{tool_label}} 失败", "error")
@@ -1026,10 +1023,7 @@ class AgentCodeBuilder(BaseBuilder):
                 return
 
             status = result.get("status") if isinstance(result, dict) else None
-            # ToolResult 必须有成功终态。网关受理或未确认的结果不能触发下一步。
-            if isinstance(result, dict) and "phase" in result and "final" in result:
-                status = "success" if result["phase"] == "SUCCEEDED" and result["final"] is True else "failed"
-            if status == "failed":
+            if status not in ("success", "succeeded"):
                 msg = result.get("message") or result.get("code") or "未知错误"
                 self._log_step(f"步骤{{idx}}", "工具执行失败", {{"message": msg}})
                 yield self._step(f"step{{idx}}", "工具执行失败", "error")

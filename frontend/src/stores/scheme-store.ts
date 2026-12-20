@@ -13,7 +13,6 @@ interface SchemeState {
   report: Validation | null
   error: string
   notice: string
-  cooldownDraft: string | null
   revision: number
   load: () => Promise<void>
   open: (id: string) => Promise<void>
@@ -34,7 +33,6 @@ const empty = {
   error: '',
   notice: '',
   revision: 0,
-  cooldownDraft: null,
 }
 export const useSchemeStore = create<SchemeState>((set, get) => {
   let seq = 0
@@ -55,7 +53,6 @@ export const useSchemeStore = create<SchemeState>((set, get) => {
     draft,
     dirty: false,
     creating: false,
-    cooldownDraft: null,
     revision: get().revision + 1,
     report: rows.find((r) => r.scheme_id === draft?.scheme_id)?.validation ?? null,
   })

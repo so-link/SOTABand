@@ -1,4 +1,4 @@
-"""系统 API 的执行权限。板端按实际主体和已知实现放行，未知 API 一律拒绝。"""
+"""系统 API 的执行权限。无头模式按实际主体和已知实现放行，未知 API 一律拒绝。"""
 
 import json
 import logging
@@ -9,7 +9,7 @@ from contextvars import ContextVar
 
 from config.settings import settings
 
-logger = logging.getLogger("sotaband.core.policy")
+logger = logging.getLogger("sotaband.core.api.policy")
 
 denial_reporter = ContextVar("api_denial_reporter", default=None)
 
@@ -21,11 +21,40 @@ _READS = {
 }
 
 
-# 数据集枚举限设备宿主。业务 Agent 及其派生工具按名称读取，不需要全量目录。
 _AGENT_READS = frozenset({"api-data-get", "api-model-get", "api-tool-list"})
 
 
-# 板端身份属于进程，不随请求或线程改变。空字符串表示无权调用，只有宿主返回 None。
+def deployment_apis(deployment, agent_id=None, *, tool=False):
+    """A configured list replaces defaults. Child tools never inherit service grants."""
+    if "api_permissions" not in deployment.model_fields_set:
+        return sorted(_AGENT_READS if agent_id or tool else _READS)
+    policy = deployment.api_permissions
+    if set(policy.host).union(*policy.services.values()) - _READS.keys():
+        raise ValueError("unsupported system API")
+    if tool:
+        return []
+    if agent_id is None:
+        return list(policy.host)
+    sid = next((s.service_id for s in deployment.services if s.agent_id == agent_id), None)
+    return list(policy.services.get(sid, ()))
+
+
+def _allowed(caller):
+    from core.resource.governance import active_release
+
+    if caller is not None and not re.fullmatch(r"[a-zA-Z0-9_-]+", caller):
+        return ()
+    if release := active_release():
+        return release.api_ids(caller)
+    if caller is not None and "SOTABAND_API_PERMISSIONS" in os.environ:
+        if not _child or caller != _caller():
+            return ()
+        ids = json.loads(os.environ["SOTABAND_API_PERMISSIONS"])
+        return ids if isinstance(ids, list) else ()
+    return _READS if caller is None else _AGENT_READS
+
+
+# 无头模式身份属于进程，不随请求或线程改变。空字符串表示无权调用，只有宿主返回 None。
 _host_pid = None
 _child = None
 _protected = (
@@ -33,6 +62,7 @@ _protected = (
     "SOTABAND_TOOL_CONTEXT",
     "SOTABAND_MODE",
     "SOTABAND_RESOURCE_SCOPE",
+    "SOTABAND_API_PERMISSIONS",
 )
 
 
@@ -78,12 +108,12 @@ def bind_child(agent_id: str, tool_id: str | None = None):
     """在加载业务代码前只绑定一次，并保护授权依赖的进程环境。"""
     global _child
     if _child or _host_pid or not agent_id or _env_caller(tool_id) != agent_id:
-        raise PermissionError("板端子进程身份无效")
+        raise PermissionError("无头模式子进程身份无效")
     _child = (agent_id, tuple(os.getenv(k) for k in _protected))
 
     def guard(event, args):
         if event in ("os.putenv", "os.unsetenv") and os.fsdecode(args[0]) in _protected:
-            raise PermissionError("禁止修改板端身份与运行模式")
+            raise PermissionError("禁止修改无头模式身份与运行模式")
 
     sys.addaudithook(guard)
 
@@ -104,14 +134,7 @@ def check_system_api_allowed(
         return
     expected = _READS.get(api_id)
 
-    if (
-        mode == "onboard"
-        and expected
-        and (
-            caller_agent_id is None
-            or (api_id in _AGENT_READS and re.fullmatch(r"[a-zA-Z0-9_-]+", caller_agent_id))
-        )
-    ):
+    if mode == "onboard" and expected and api_id in _allowed(caller_agent_id):
         module, cls = expected
         if spec is None or (
             spec.get("impl_module") == "core.api.implementations." + module

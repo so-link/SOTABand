@@ -1,7 +1,8 @@
 import asyncio
-import fcntl
 import logging
 from pathlib import Path
+
+from core.runtime.file_lock import FileLock
 
 
 class RuntimeSupervisor:
@@ -20,41 +21,25 @@ class RuntimeSupervisor:
     def acquire(self):
         if self._lock:
             raise RuntimeError("host already running")
-        self.directory.mkdir(parents=True, exist_ok=True)
-        lock = (self.directory / "host.lock").open("a+")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            lock.close()
-            raise RuntimeError("host already running") from exc
-        self._lock = lock
+        self._lock = FileLock(self.directory / "host.lock").acquire()
         self.alive = True
 
     def release(self):
         if self._lock:
-            self._lock.close()
+            self._lock.release()
             self._lock = None
         self.alive = False
 
     @property
     def ready(self):
-        return (
-            self.alive
-            and bool(self.residents)
-            and all(self.factory.is_running(a) for a in self.residents)
-        )
+        return self.alive and all(self.factory.is_running(a) for a in self.residents)
 
     async def start(self, release, lost):
         self.release_view = release
         self.lost = lost
-        self.residents = {
-            aid
-            for aid, meta in release.agents.items()
-            if meta.lifecycle == "resident" or meta.boundary_role == "dog_coordinator"
-        }
-        for aid in sorted(
-            self.residents, key=lambda a: release.agents[a].boundary_role != "dog_coordinator"
-        ):
+        self.services = {s.agent_id: s for s in release.services}
+        self.residents = set(self.services)
+        for aid in self.services:
             try:
                 await self.ensure(aid)
             except (RuntimeError, OSError, PermissionError):
@@ -65,12 +50,13 @@ class RuntimeSupervisor:
         if not self.alive:
             raise RuntimeError("host stopping")
         r = self.release_view
-        meta = r.agents[aid]
+        service = self.services.get(aid)
+        r.read_code("agent", aid)
         result = await self.factory.start(
             aid,
             str(r.code_path("agent", aid).parent),
-            role_id=meta.boundary_role,
-            allowed_http=meta.allowed_http,
+            role_id=service.service_id if service else "",
+            allowed_http=bool(service and service.allowed_http),
         )
         if not result.get("running"):
             raise RuntimeError(result.get("error", "agent not ready"))
@@ -88,12 +74,11 @@ class RuntimeSupervisor:
                     attempt = 0
             if not self.alive:
                 return
-            mid, alert = self.lost(aid) or (None, None)
+            run_id = self.lost(aid, record)
             if self.audit:
                 self.audit.record(
                     "supervisor_exit",
-                    mid,
-                    alert,
+                    run_id,
                     agent_id=aid,
                     generation=getattr(record, "generation", None),
                 )
@@ -103,7 +88,7 @@ class RuntimeSupervisor:
                 try:
                     # stop 内等待具体代次退出，on_start 在 ready 前完成重订阅。
                     if record and record is self.factory._instances.get(aid):
-                        await self.factory.stop(aid, graceful_timeout=1)
+                        await self.factory.stop(aid, graceful_timeout=1, expected=record)
                     result = await self.ensure(aid)
                 except (RuntimeError, OSError, PermissionError):
                     logging.getLogger(__name__).exception("重启失败 %s", aid)
@@ -111,8 +96,7 @@ class RuntimeSupervisor:
                 if self.audit:
                     self.audit.record(
                         "supervisor_restarted",
-                        mid,
-                        alert,
+                        run_id,
                         agent_id=aid,
                         generation=result["generation"],
                         attempt=attempt,

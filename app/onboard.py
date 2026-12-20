@@ -14,8 +14,8 @@ class OnboardRuntimeHost(Protocol):
     async def start(self) -> None: ...
     async def stop(self) -> None: ...
     def status(self) -> dict: ...
-    async def trigger(self, observation: dict) -> dict: ...
-    async def abort(self, mission_id: str, authority_epoch: int) -> dict: ...
+    async def trigger(self, event: dict) -> dict: ...
+    async def cancel(self, run_id: str) -> dict: ...
 
 
 @asynccontextmanager
@@ -53,7 +53,8 @@ def create_ops_app(host: OnboardRuntimeHost | None = None):
         return {"alive": True}
 
     @app.get("/onboard/status")
-    async def status():
+    async def status(token: str = Header("", alias="X-Onboard-Ops-Token")):
+        authorize(token)
         return {"device_id": runtime.device_id, **(host.status() if host else {"ready": False})}
 
     @app.get("/onboard/ready")
@@ -62,33 +63,39 @@ def create_ops_app(host: OnboardRuntimeHost | None = None):
         response.status_code = 200 if ok else 503
         return {"ready": ok}
 
-    @app.post("/onboard/trigger")
-    async def trigger(observation: dict, token: str = Header("", alias="X-Onboard-Ops-Token")):
+    def authorize(token):
         if not runtime.ops_token or not hmac.compare_digest(
             token.encode(), runtime.ops_token.encode()
         ):
             raise HTTPException(403, "运维鉴权失败")
         if host is None:
             raise HTTPException(503, "任务宿主尚未挂载")
-        return await host.trigger(observation)
 
-    @app.post("/onboard/missions/{mission_id}/abort")
-    async def abort(
-        mission_id: str,
-        authority_epoch: str | None = None,
-        token: str = Header("", alias="X-Onboard-Ops-Token"),
+    @app.post("/onboard/trigger")
+    async def trigger(
+        event: dict, response: Response, token: str = Header("", alias="X-Onboard-Ops-Token")
     ):
-        if not runtime.ops_token or not hmac.compare_digest(
-            token.encode(), runtime.ops_token.encode()
-        ):
-            raise HTTPException(403, "运维鉴权失败")
-        if host is None:
-            raise HTTPException(503, "任务宿主尚未挂载")
+        from core.agent.protocol import validate_runtime_request
+
+        authorize(token)
         try:
-            epoch = int(authority_epoch or "")
+            validate_runtime_request("http", "run.start", event)
         except ValueError as exc:
-            raise HTTPException(422, "缺少或无效的 authority_epoch") from exc
-        return await host.abort(mission_id, epoch)
+            raise HTTPException(422, "事件格式无效") from exc
+        result = await host.trigger(event)
+        if not result.get("accepted"):
+            response.status_code = {
+                "RUN_BUSY": 409,
+                "EVENT_CONFLICT": 409,
+                "NO_MATCHING_SCHEME": 422,
+                "INVALID_REQUEST": 422,
+            }.get(result.get("code"), 503)
+        return result
+
+    @app.post("/onboard/runs/{run_id}/cancel")
+    async def cancel(run_id: str, token: str = Header("", alias="X-Onboard-Ops-Token")):
+        authorize(token)
+        return await host.cancel(run_id)
 
     return app
 
@@ -96,10 +103,24 @@ def create_ops_app(host: OnboardRuntimeHost | None = None):
 async def _headless(host):
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stopped.set)
-    async with _lifetime(host):
-        await stopped.wait()
+    installed, fallback = [], {}
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stopped.set)
+                installed.append(sig)
+            except NotImplementedError:
+                # Windows event loops have no add_signal_handler.
+                fallback[sig] = signal.signal(
+                    sig, lambda *_: loop.call_soon_threadsafe(stopped.set)
+                )
+        async with _lifetime(host):
+            await stopped.wait()
+    finally:
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+        for sig, previous in fallback.items():
+            signal.signal(sig, previous)
 
 
 def main(argv=None, *, host_factory=None):
