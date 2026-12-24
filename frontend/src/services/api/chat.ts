@@ -16,9 +16,13 @@ export class ApiChatService implements IChatService {
 
   async *sendMessage(
     input: CreateMessageInput,
-    opts?: { onTitle?: (title: string, sessionId: string) => void },
+    opts?: {
+      onTitle?: (title: string, sessionId: string) => void
+      onPlatformOpUpdate?: (data: { op_id?: string; status?: string }) => void
+    },
   ): AsyncGenerator<Message> {
     const onTitle = opts?.onTitle
+    const onPlatformOpUpdate = opts?.onPlatformOpUpdate
     // 创建新的 AbortController
     this.currentAbortController = new AbortController()
     this.currentSessionId = input.sessionId || 'default'
@@ -173,6 +177,11 @@ export class ApiChatService implements IChatService {
                   // 会话标题总结完成：回调 store 刷新「对话历史」列表
                   // （不构造消息，title 事件是流内最后一条，无需 yield）
                   onTitle?.(payload.title || '', payload.session_id || '')
+                  break
+
+                case 'platform_op_update':
+                  // 平台确认单状态变更（如文字取消联动网关取消）：回调 store 原地更新旧卡，不构造新消息
+                  onPlatformOpUpdate?.(payload as { op_id?: string; status?: string })
                   break
 
                 case 'stopped':

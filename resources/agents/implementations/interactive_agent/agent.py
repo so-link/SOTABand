@@ -206,15 +206,26 @@ class InteractiveAgent(BaseAgent):
         if pending_agent:
             if content.strip().lower() in self._EXEC_CANCEL_WORDS:
                 self._pending_agents.pop(session_key, None)
+                cancelled_op_id = ""
                 # 启动待确认分支与 _pending_agent_request 成对登记：取消时一并清掉，
-                # 防止之后 start_agent 成功回执又把已取消的原请求续跑出去。
+                # 并联动取消主进程网关里 start_agent 的待确认单（不能只清内存）。
                 if pending_agent.get("agent"):
                     self._pending_agent_request.pop(session_key, None)
+                    op_id = str(pending_agent.get("op_id") or "")
+                    if op_id:
+                        r_cancel = await self._cancel_gateway_op(op_id)
+                        # 已是 cancelled 状态也按已取消处理（确认门绝不会再执行它）
+                        if r_cancel.get("status") == "ok" or "cancelled" in str(r_cancel.get("error") or ""):
+                            cancelled_op_id = op_id
                 _cancel_text = (
                     "已取消本次 Agent 选择。还需要我做什么？"
                     if pending_agent.get("candidates")
                     else "已取消对该 Agent 的任务派发。还需要我做什么？"
                 )
+                if cancelled_op_id:
+                    # 通知当前前端页把对应 platform-confirm 旧卡同步标为已取消（隐藏按钮）
+                    yield {"event": "platform_op_update",
+                           "data": {"op_id": cancelled_op_id, "status": "cancelled"}}
                 yield {"event": "content", "data": {"text": _cancel_text}}
                 return
             candidates = pending_agent.get("candidates")
@@ -237,7 +248,14 @@ class InteractiveAgent(BaseAgent):
                                                         ctx.user_id or ""):
                     yield ev
                 return
-            if len(content) <= 60:
+            # 若用户在卡片上点了「取消」（网关 op 已非 pending），同步作废这里的重投待办，
+            # 防止下一句短回复仍把「原请求，…」发给该 Agent（与文字取消形成双向闭环）。
+            start_op_id = str(pending_agent.get("op_id") or "")
+            if start_op_id and not await self._is_start_op_pending(start_op_id):
+                self._pending_agents.pop(session_key, None)
+                self._pending_agent_request.pop(session_key, None)
+                pending_agent = None
+            if pending_agent and len(content) <= 60:
                 # 短回复（「继续」/用户补充说明）合并到原请求上重投；
                 # 但若这条回复本身就是原请求（例如前端在启动确认成功后
                 # 自动重发原话），不能拼成「问题，问题」重复一遍。
@@ -253,7 +271,10 @@ class InteractiveAgent(BaseAgent):
                                                         ctx.user_id or ""):
                     yield ev
                 return
-            # 非短回复且非取消：不 pop、不静默丢待办，保留 _pending_agents 并把本条新长输入按普通新请求处理
+            # >60 字的新长输入说明用户已开启新话题而非回复「继续」重投：放弃旧重投待办（pop）。
+            # 若保留 _pending_agents 落入后续工具/对话流程，下一轮 ≤60 字短回复（如工具参数答案）
+            # 会被优先级最高的 ⓪ 截走并拼给旧 Agent（上游原有语义即为 pop 后进入主流程）。
+            self._pending_agents.pop(session_key, None)
 
         # ① 正在等待用户选择模式
         pending_mode = self._pending_modes.get(session_key)
@@ -1590,6 +1611,44 @@ class InteractiveAgent(BaseAgent):
                 return last
         return last
 
+    async def _cancel_gateway_op(self, op_id: str) -> dict:
+        """取消主进程网关里的待确认操作（子进程经总线 RPC，owner 由主进程按执行身份绑定）。
+
+        与 _audit_workspace_op 同一模式：有总线时走主进程统一入口，无总线（进程内测试）直连网关。
+        返回 gateway.cancel_op 结果（{"status": "ok"|"error", ...}），不抛异常。
+        """
+        if not op_id:
+            return {"status": "error", "error": "缺少 op_id"}
+        try:
+            if getattr(self, "_bus", None) is not None and hasattr(self._bus, "cancel_platform_op"):
+                return await self._bus.cancel_platform_op(op_id)
+            from core.chat_control import gateway
+            from core.user_paths import current_uid
+            return gateway.cancel_op(op_id, owner=current_uid())
+        except Exception as e:
+            return {"status": "error", "error": f"{type(e).__name__}: {e}"}
+
+    async def _is_start_op_pending(self, op_id: str) -> bool:
+        """核对 _pending_agents 对应的网关 start_agent 待确认单是否仍处于 pending。
+
+        仅对经网关下发过 start_agent 确认卡的待办（有 op_id）调用；假总线或未实现该查询时
+        回退 True（保持既有重投行为）；明确查到非 pending（如卡片已被取消/过期）返回 False。
+        """
+        if not op_id:
+            return True
+        try:
+            if getattr(self, "_bus", None) is not None and hasattr(self._bus, "get_platform_op_status"):
+                st = await self._bus.get_platform_op_status(op_id)
+            elif getattr(self, "_bus", None) is None:
+                from core.chat_control import confirm
+                op = confirm.get(op_id)
+                st = op.status if op is not None else "not_found"
+            else:
+                return True
+            return st in ("", "pending")
+        except Exception:
+            return True
+
     async def _dispatch_to_agent(self, agent_entry: dict, request: str, session_key: str,
                                  user_id: str = "", start_wait_s: float = 5.0):
         """把用户请求转发给指定 Agent（经主进程 RPC），聚合结果后返回。
@@ -1636,8 +1695,12 @@ class InteractiveAgent(BaseAgent):
                 "start_agent", {"agent_id": aid},
                 session_id=session_key, user_id=user_id or "default")
             if isinstance(r, dict) and r.get("status") == "pending" and r.get("confirm"):
-                # 启动是写操作，仍需用户确认；保留原请求以便确认后补提交
-                self._pending_agents[session_key] = {"agent": agent_entry, "request": request}
+                # 启动是写操作，仍需用户确认；保留原请求以便确认后补提交；同时记下网关 op_id，
+                # 供用户文字「取消」时经总线调用 gateway.cancel_op 真正取消待确认单。
+                self._pending_agents[session_key] = {
+                    "agent": agent_entry, "request": request,
+                    "op_id": str((r.get("confirm") or {}).get("op_id") or ""),
+                }
                 # 待处理请求按 agent_id 登记：回执轮（start_agent 成功）据此续跑，
                 # 与服务端「启动完成继续处理原始提问」保持同一语义。
                 self._pending_agent_request[session_key] = {

@@ -1099,15 +1099,9 @@ def _set_policy(page, policy: str) -> None:
 
 
 def _restore_manual(page, api, session_ids, created) -> None:
-    try:
-        _set_policy(page, "manual")
-    except Exception:
-        pass
+    _set_policy(page, "manual")
     for sid in list(session_ids):
-        try:
-            api.post("/api/chat/stop", json_body={"session_id": sid})
-        except Exception:
-            pass
+        api.post("/api/chat/stop", json_body={"session_id": sid})
     _cleanup(api, created, session_ids)
 
 
@@ -1267,10 +1261,7 @@ def test_am15_add_workspace_tool_busy_multi_click_deduped(page, api):
     finally:
         page.remove_listener("request", listener)
         for sid in list(session_ids):
-            try:
-                api.post("/api/chat/stop", json_body={"session_id": sid})
-            except Exception:
-                pass
+            api.post("/api/chat/stop", json_body={"session_id": sid})
         _cleanup(api, created or [t["id"] for t in (anchor + repo_tools)], session_ids)
 
 
@@ -1332,10 +1323,7 @@ def test_am16_switch_away_and_back_does_not_replay_deferred(page, api):
         if listener is not None:
             page.remove_listener("request", listener)
         for sid in list(session_ids):
-            try:
-                api.post("/api/chat/stop", json_body={"session_id": sid})
-            except Exception:
-                pass
+            api.post("/api/chat/stop", json_body={"session_id": sid})
         _cleanup(api, created or [t["id"] for t in tools], session_ids)
 
 
@@ -1383,3 +1371,176 @@ def test_am17_auto_policy_manual_double_trigger_runs_once(page, api):
     finally:
         page.remove_listener("request", listener)
         _restore_manual(page, api, session_ids, created)
+
+
+def test_am18_cancel_syncs_platform_card_and_stale_confirm_sends_no_request(page, api):
+    """第 2 轮审查回归 #2（前端链）：platform_op_update 实时取消旧卡；旧卡在网关已取消后确认也绝不重发原话。"""
+    _open_fresh_chat(page)
+    sid = f"e2e-r2-{ _run_id() }".replace(" ", "")
+    original = "广州明天天气怎么样"
+    agents_resp = api.get("/api/agent/list")
+    agents_body = agents_resp.json()
+    agent_list = agents_body if isinstance(agents_body, list) else (agents_body.get("agents") or [])
+    assert agent_list, "环境内应有至少一个已注册 Agent 供创建 start_agent 待确认单"
+    agent_id = agent_list[0]["id"]
+
+    # 真实网关造 start_agent 待确认单（写操作只生成 pending，不会启动进程）。
+    # 两个单子用不同 sessionId，避免 confirm.create 的「同会话新 pending 顶替旧 pending」互相置 superseded。
+    r1 = api.post("/api/chat/platform-call", json_body={
+        "tool": "start_agent", "args": {"agent_id": agent_id}, "session_id": sid})
+    assert r1.status == 200 and r1.json().get("status") == "pending", r1.text[:300]
+    op1 = r1.json()["confirm"]
+
+    sid_b = f"{sid}-b"
+    rb = api.post("/api/chat/platform-call", json_body={
+        "tool": "start_agent", "args": {"agent_id": agent_id}, "session_id": sid_b})
+    assert rb.status == 200 and rb.json().get("status") == "pending"
+    op_b = rb.json()["confirm"]
+
+    def _card_for(op: dict) -> dict:
+        return {
+            "id": op["op_id"], "type": "platform-confirm",
+            "title": "请确认平台操作", "summary": op.get("summary", ""),
+            "data": {**op, "tool": "start_agent", "status": "pending", "request": original},
+        }
+
+    page.evaluate(
+        """({ sid, cards }) => {
+            return import('/src/stores/chat-store.ts').then((mod) => {
+                mod.useChatStore.setState({
+                    sessionId: sid,
+                    isSending: false,
+                    messages: [{
+                        id: 'msg-exec-pending', role: 'agent', content: '需要先确认启动',
+                        timestamp: new Date().toISOString(), cards,
+                    }],
+                });
+            });
+        }""",
+        {"sid": sid, "cards": [_card_for(op1)]},
+    )
+
+    # 拦截本轮 /api/chat/send：像真实后端一样先在网关取消 op1，再推 platform_op_update + content + done SSE。
+    sse_chunks = []
+    def _fake_cancel_turn(route):
+        cancel_r = api.post("/api/chat/platform-call/cancel", json_body={
+            "opId": op1["op_id"], "sessionId": sid})
+        assert cancel_r.status == 200 and cancel_r.json().get("status") == "ok", cancel_r.text[:200]
+        body = (
+            f'event: platform_op_update\r\ndata: {{"op_id": "{op1["op_id"]}", "status": "cancelled"}}\r\n\r\n'
+            'event: content\r\ndata: {"text": "已取消对该 Agent 的任务派发。还需要我做什么？"}\r\n\r\n'
+            'event: done\r\ndata: {"messageId": "m-r2-cancel"}\r\n\r\n'
+        )
+        sse_chunks.append(body)
+        route.fulfill(status=200, headers={"Content-Type": "text/event-stream"}, body=body)
+
+    page.route("**/api/chat/send", _fake_cancel_turn)
+    try:
+        page.get_by_test_id(S.chat_input).fill("取消")
+        page.get_by_test_id(S.chat_send).click()
+        _wait_agent_text(page, ["已取消对该 Agent 的任务派发"])
+        assert sse_chunks, "应消费了 platform_op_update SSE 事件"
+
+        # 当前页面旧卡立即变「已取消」徽标、隐藏确认按钮
+        assert page.get_by_text("已取消", exact=True).count() >= 1
+        assert page.get_by_role("button", name="确认执行", exact=True).count() == 0, (
+            "已取消的旧 platform-confirm 卡不应再显示可点的「确认执行」按钮"
+        )
+
+        # Part 2：模拟极端情况下前端事件未达（旧卡仍是 pending 被程序/用户触发），网关已取消 → confirm 被拒且绝不重发原话。
+        sent_bodies: list[dict] = []
+        page.unroute("**/api/chat/send", _fake_cancel_turn)
+
+        def _track_late(route):
+            req = route.request
+            if req.method == "POST":
+                sent_bodies.append(req.post_data_json or {})
+            route.fulfill(
+                status=200, headers={"Content-Type": "text/event-stream"},
+                body=('event: content\r\ndata: {"text":"回执已知悉"}\r\n\r\n'
+                      'event: done\r\ndata: {"messageId":"x"}\r\n\r\n'))
+
+        page.route("**/api/chat/send", _track_late)
+        page.evaluate(
+            """({ sid, card }) => {
+                return import('/src/stores/chat-store.ts').then((mod) => {
+                    mod.useChatStore.setState({
+                        sessionId: sid,
+                        messages: [{
+                            id: 'msg-stale-card', role: 'agent', content: '旧卡',
+                            timestamp: new Date().toISOString(), cards: [card],
+                        }],
+                    });
+                });
+            }""",
+            {"sid": sid_b, "card": _card_for(op_b)},
+        )
+        # 在网关把 op_b 取消（模拟别处已取消），但本地卡仍 pending
+        api.post("/api/chat/platform-call/cancel", json_body={"opId": op_b["op_id"], "sessionId": sid_b})
+        page.evaluate(
+            """async () => {
+                const mod = await import('/src/stores/chat-store.ts');
+                const st = mod.useChatStore.getState();
+                await st.resolvePlatformOp('msg-stale-card', st.messages[0].cards[0].id, 'confirm');
+            }"""
+        )
+        # 允许既有「失败回执解读」隐藏轮（kind=platform_receipt，非用户原话），但绝不能把被取消的原话/普通用户消息发出
+        user_like = [b for b in sent_bodies if b.get("kind") != "platform_receipt"]
+        assert user_like == [], f"已取消网关单被确认失败后竟重发了原话/用户消息：{user_like}"
+        assert all(original not in str(b.get("content", "")) for b in sent_bodies)
+        assert page.locator('[data-role="user"]').count() == 0, "不应多出携带被取消原话的用户气泡"
+        status_after = page.evaluate(
+            """() => import('/src/stores/chat-store.ts').then((mod) =>
+                mod.useChatStore.getState().messages[0].cards[0].data.status)"""
+        )
+        assert status_after == "cancelled", f"网关已取消的 op 确认被拒后卡片应标为 cancelled，实际 {status_after}"
+    finally:
+        page.unroute("**/api/chat/send")
+
+
+def test_am19_switch_session_500_does_not_stick_is_sending(page, api):
+    """第 2 轮审查回归 #3：switchSession 拉取 500 且旧流在 fetch 期间结束时，isSending 不永久卡 true。"""
+    _open_fresh_chat(page)
+    out = page.evaluate(
+        """async () => {
+            const mod = await import('/src/stores/chat-store.ts');
+            const st = mod.useChatStore;
+            const origFetch = window.fetch;
+            let sendCalls = 0;
+            window.fetch = (input, init) => {
+                const url = typeof input === 'string' ? input : (input.url || '');
+                if (url.includes('/api/chat/sessions/sess-fail-500')) {
+                    // fetch 在 150ms 后返回 500，旧流在更早（约 40ms 流响应到达 + 消费）结束
+                    return new Promise(r => setTimeout(() => r(new Response('{}', { status: 500 })), 150));
+                }
+                if (url.endsWith('/api/chat/send')) {
+                    sendCalls++;
+                    const sse = 'event: content\\r\\ndata: {"text":"ok"}\\r\\n\\r\\nevent: done\\r\\ndata: {"messageId":"m1"}\\r\\n\\r\\n';
+                    return new Promise(r => setTimeout(() => r(new Response(sse, {
+                        status: 200, headers: { 'Content-Type': 'text/event-stream' },
+                    })), 30));
+                }
+                return origFetch(input, init);
+            };
+            try {
+                st.setState({ isSending: false, messages: [] });
+                const pSend = st.getState().sendMessage({ content: '首轮旧流', attachments: [] });
+                const isBusyAtStart = st.getState().isSending;
+                await new Promise(r => setTimeout(r, 5));
+                const pSwitch = st.getState().switchSession('sess-fail-500');
+                await Promise.all([pSend, pSwitch]);
+                await new Promise(r => setTimeout(r, 100));
+                const busyAfterAll = st.getState().isSending;
+                // 之后点卡片/直发消息必须真正发出 /api/chat/send，而不是压在队列里
+                await st.getState().sendDirectMessage('恢复后的直发消息');
+                await new Promise(r => setTimeout(r, 200));
+                return { isBusyAtStart, busyAfterAll, sendCalls };
+            } finally {
+                window.fetch = origFetch;
+                st.setState({ isSending: false });
+            }
+        }"""
+    )
+    assert out["isBusyAtStart"] is True
+    assert out["busyAfterAll"] is False, f"switchSession 500 失败后 isSending 卡死在 true：{out}"
+    assert out["sendCalls"] == 2, f"恢复后的直发被卡在队列未发出（/send 次数应为 2）：{out}"

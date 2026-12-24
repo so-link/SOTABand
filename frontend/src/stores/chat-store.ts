@@ -467,10 +467,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
   // 点击「对话历史」中的会话：加载消息并把当前会话切过去，后续消息接在该会话上
   switchSession: async (sessionId) => {
     if (!sessionId) return
-    // 在 await 拉取历史前作废旧流队列并回滚乐观 selected（趁旧 messages 还在内存里可定位），
-    // 防止切走再切回后 A→B→A 让旧排队点击满足 sessionId 相等而复活补发。
+    // 在 await 拉取历史前作废旧流队列（回滚趁旧 messages 还在内存）并同步复位 isSending——
+    // 必须同步复位：递增 stopEpoch 后旧流 finally 不再复位 isSending，若 fetch 失败才复位会永久卡在 true。
     stopEpoch += 1
     cancelPendingTurnQueues(set)
+    set({ isSending: false })
     try {
       const res = await fetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}`)
       if (!res.ok) return
@@ -502,7 +503,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       )
       // 落库的卡片是下发时的 pending 快照：用审计流水把已确认/已执行/已取消的
       // 操作回放成终态，并补上缺失的执行结果卡，刷新后不再看到假「待确认」。
-      set({ messages: markExecCardStatus(restored), sessionId, isSending: false })
+      // isSending 已在切换开始时同步复位；此处不再强写，避免拉取期间用户新发起一轮被误清忙态
+      set({ messages: markExecCardStatus(restored), sessionId })
       void replayPlatformCards(sessionId)
     } catch { /* ignore */ }
   },
@@ -589,10 +591,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // confirm：成功/失败都追加结果卡（结果只认网关回执）
     const ok = receipt.status === 'ok' || receipt.status === 'executed'
     const tool = String(receipt.tool || d.tool || '')
+    const errText = receipt.error || ''
     patchCard({
       submitting: undefined,
-      status: ok ? 'confirmed' : 'failed',
-      error: ok ? undefined : receipt.error || '执行失败',
+      // 若确认前该 op 已在别处被取消（网关拒绝），卡片如实显示已取消而非执行失败
+      status: ok ? 'confirmed' : (errText.includes('cancelled') ? 'cancelled' : 'failed'),
+      error: ok ? undefined : errText || '执行失败',
     })
     appendCard({
       id: `card-${Date.now()}-platform-result`,
@@ -844,6 +848,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
         {
           // 后端标题总结完成后立即推送：刷新「对话历史」即时显示新标题
           onTitle: () => set((s) => ({ sessionsVersion: s.sessionsVersion + 1 })),
+          // 文字「取消」已在网关取消对应 pending 单后下发：实时把当前页旧确认卡标为已取消（隐藏按钮）
+          onPlatformOpUpdate: (data) => {
+            const opId = String(data?.op_id || '')
+            if (!opId || data?.status !== 'cancelled') return
+            set((s) => ({
+              messages: s.messages.map((m) => {
+                if (!m.cards?.some((c) =>
+                  c.type === 'platform-confirm' && c.data?.op_id === opId && c.data?.status === 'pending')) {
+                  return m
+                }
+                return {
+                  ...m,
+                  cards: m.cards.map((c) =>
+                    c.type === 'platform-confirm' && c.data?.op_id === opId && c.data?.status === 'pending'
+                      ? { ...c, data: { ...c.data, status: 'cancelled', submitting: undefined } }
+                      : c
+                  ),
+                }
+              }),
+            }))
+          },
         },
       )
 

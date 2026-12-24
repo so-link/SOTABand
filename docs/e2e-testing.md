@@ -2,13 +2,13 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前工作树状态：**2026-12-24，HEAD `29a32f9`（已把 `df531e9`/`8e7a217`/`a58c589` 与第 19 节所述测试侧 5 个文件压平合入为单一提交，随后工作区干净）+ 工作区未提交的 PR 审查修复改动（含 `am12`–`am17` 新增 E2E，见第 20 节）**。第 19 节全量 74/74 记录属于压平前 `a58c589` 时点；第 20 节记录 `29a32f9` 之上 PR 审查修复的实测结果。
+> 当前工作树状态：**2026-12-24，分支 `fix/agent-file-params-and-selection-ux`（PR #34），HEAD `5e676e1`（第 1 轮审查修复，已推送 PR；`df531e9`/`8e7a217`/`a58c589` 与测试侧 5 文件已压平在 `29a32f9`）+ 工作区未提交的第 2 轮审查回归修复（见第 21 节，含 `am18`–`am19`）**。第 19 节全量 74/74 属于压平前 `a58c589` 时点记录；第 20、21 节记录对应轮次的实测结果。
 
 ## 0. 当前基线
 
 | 项 | 结果 |
 |---|---|
-| 浏览器/API 用例 | 第 19 节历史全量（压平前 `a58c589`）：**74 通过 / 0 失败 / 0 跳过**；当前工作树（第 20 节修复后）：**文件级全量 `test_23` 17/17 通过、`test_04_chat` 2/2 通过**（本轮未重跑全量 `run_e2e.py` 套件门禁） |
+| 浏览器/API 用例 | 第 19 节历史全量（压平前 `a58c589`）：**74 通过 / 0 失败 / 0 跳过**；第 2 轮修复后当前工作树（第 21 节）：**文件级全量 `test_23` 19/19 通过、`test_04_chat` 2/2 通过**（第 20/21 轮未重跑全量 `run_e2e.py` 套件门禁） |
 | 路由覆盖 | **185 操作：137 / 137 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
 | 工具静态冒烟 | **58 / 58 通过** |
 | 工具执行回归（fast） | **4 通过 / 0 失败**（按需，不阻断） |
@@ -600,4 +600,30 @@ Q1 完整根因链：
   - 修改后复跑全量 `test_23_agent_attachment_flow.py`（am1–am17 共 17 条，含新增 auto 无参只执行 1 次 `am12`、auto 文件参数无幽灵补参 `am13`、manual 重试双按钮取消闭环 `am14`、加入工具空间忙窗去重 `am15`、切会话 A→B→A 不复活 `am16`、auto+手点重复调用幂等 `am17`）：**17 passed（90.12s）**。另跑全文件 `test_04_chat.py`：**2 passed**。
 - **后端单测**：相关 4 个单测文件（`test_workspace_confirm_gate.py`、`test_dataset_lookup_exact.py`、`test_user_files.py`、`test_agent_dispatch_after_start.py`）全过；全量 `pytest -q -m unit` 实测 **614 通过 / 3 失败 / 8 跳过**，3 个失败与第 9 节既有基线完全一致（Windows 符号链接特权 WinError 1314、宿主 `.env` API key 串扰、内置工具 `os.replace` block），零新增失败。
 - **前端门禁**：`npm run build`（`tsc -b` + `vite build`）通过，`npm run lint`（`oxlint`）**0 errors**（17 个 warnings 均为存量文件既有告警，未新增）。
-- **环境清理**：本轮隔离测试结束后已 `taskkill /F /T` 清理全部子进程并确认 8211/5183/8111 端口关闭、删除临时运行目录；未改动路由与 `coverage-manifest.json`。上述改动保留在工作区未 commit。
+- **环境清理**：本轮隔离测试结束后已 `taskkill /F /T` 清理全部子进程并确认 8211/5183/8111 端口关闭、删除临时运行目录；未改动路由与 `coverage-manifest.json`。上述改动随后已提交为 `5e676e1` 并推送至 PR #34（第 2 轮审查见下节）。
+
+## 21. 2026-12-24 第 2 轮 PR 审查回归核实与修复（`5e676e1` 之上的工作区改动）
+
+第 2 轮复审（`PR审查-第2轮.md`）指出 3 个功能回归与 1 项文档/PR 描述过时。逐条核实结果：**3 个回归全部属实，均已修复并通过回归测试**。
+
+| 审查项 | 核实结论与根因 | 本轮修复 |
+|---|---|---|
+| 回归 1：⓪ `>60` 字输入保留 `_pending_agents` 导致下一轮短回复/工具参数答案被旧 Agent 截走 | **属实（由第 1 轮 5e676e1 把上游 `>60` pop 改为保留引入）**。上游原语义「`>60` 新长输入 = 放弃旧重投并进入主流程」是对的；保留后 `_pending_agents` 与后续工具 `_pending_calls` 并存，而 ⓪ 优先级高于 ③，`"random_forest"` 被拼成 `原请求，random_forest` 发给旧 `weather-agent` | 恢复 `>60` 落入主流程前 `pop _pending_agents`；新增单测覆盖下一轮「谢谢」不派发给旧 Agent，以及长输入带附件进 `_pending_calls` 后下一轮 `random_forest` 正确写入 `model_type` 并进入执行确认卡（替换掉第 1 轮写错预期的单测） |
+| 回归 2：文字「取消」只清内存 pending，网关 `start_agent` op 与前端确认卡仍 pending，点旧卡确认后 `resolvePlatformOp` 重发 `original` | **属实**。子进程总线原本没有取消网关 op 的能力，`_pending_agents` 也未存 `op_id`；网关对已取消 op 再 confirm 本就会拒绝（`mark_confirmed` 校验 `status != "pending"`），但前端实时卡未同步且取消时根本没调 `gateway.cancel_op` | ① `_dispatch_to_agent` 在 `_pending_agents` 中记录网关 `op_id`；② `AgentBusClient` 新增 `cancel_platform_op`（复用 `platform_call` 帧 + `action="cancel_op"`，不新增帧类型），主进程 `_handle_platform_call` 经同一身份交叉校验后以登记 `bound` uid 调 `gateway.cancel_op`（网关再核 `op.owner`，防跨用户）；③ ⓪ 文字取消先调 `gateway.cancel_op` 成功后再下发 `platform_op_update` 事件与取消文案（自定义事件经 `_read_round` 与 `chat_routes.py` 原样透传），前端仿照 `onTitle` 新增 `onPlatformOpUpdate` 回调原地将旧卡 `status` 置为 `cancelled`（隐藏按钮、徽标显示「已取消」）；④ `resolvePlatformOp` 对含 `cancelled` 的确认拒绝错误映射为 `cancelled`（即便事件前用户已点，网关拒绝 → `ok=false` → 绝不触发 `sendDirectMessage(original)`） |
+| 回归 3：`switchSession` 在 `await fetch` 前递增 `stopEpoch` 却未同步复位 `isSending`，fetch 500/异常时永久卡 true | **属实**（违反了我自己在 `clearMessages` 注释写下的不变量） | `switchSession` 在递增 `stopEpoch` 清队列时**同步 `set({ isSending: false })`**；移除 `await fetch` 成功后才写 `isSending` 的做法（post-await `set` 不再带 `isSending`，避免覆盖拉取期间新起一轮的忙态） |
+| 镜像补充：用户不输入文字而是点卡片「取消」按钮（网关 op 已 cancelled、卡已标 cancelled），子进程 `_pending_agents` 仍留旧重投 | **属实（修复回归 2 时顺带核出）**。点卡取消不经过 ⓪ 分支，下一句短回复仍会触发 `原请求，…` 重投 | 非 candidates 重投分支在合并前若带 `op_id`，经总线只读 `action="op_status"`（`get_platform_op_status`，校验同 owner）核对网关状态，非 `pending` 则同步清 `_pending_agents` 与 `_pending_agent_request` 并落入正常主流程；补单测覆盖 |
+| 非阻塞：PR body 与文档仍写「未提交 / 11 条 E2E / 确认门不重发卡」 | 属实：PR body 是 `29a32f9` 首次创建时的内容；文档第 20 节末写「保留在工作区未 commit」已被后续提交改变 | 文档顶部、基线表与第 20 节末注记已按 `5e676e1` 及本轮实测同步；PR body 属 GitHub 远端状态，待提交推送本轮修复后由用户确认是否 `gh pr edit 34` 更新 |
+
+### 本轮新增测试与实测结果
+
+- **新增/更新单测**：
+  - `tests/test_workspace_confirm_gate.py`：替换旧 `>60` 单测为 2 个防劫持用例（下一轮「谢谢」不派发旧 Agent；长输入带附件进 `_pending_calls` 后 `random_forest` 进入工具确认参数）；新增真实 `confirm.create` 网关 pending op 的文字取消测试（验证 `op.status == "cancelled"`、下发 `platform_op_update` 事件、随后 `gateway.confirm_op` 返回 `status="error"` 拒绝执行）。
+  - `tests/test_bus_authorization.py`：新增 `cancel_op` 总线动作身份绑定测试（用登记 `bound` uid 取消成功且后续 `confirm` 被拒）、伪造 uid 与跨用户 `op_id` 取消被拒（目标 op 保持 `pending`）。
+- **新增浏览器 E2E（`test_23` 内 `am18`/`am19`）**：
+  - `test_am18`：用 API 在真实网关造 `start_agent` pending op → 消费 SSE `platform_op_update` 后当前页旧卡立即显示「已取消」且 `确认执行` 按钮消失；另造一单在网关已取消而本地卡仍 `pending` 的场景调 `resolvePlatformOp('confirm')`，确认只可能走既有的失败回执解读隐藏轮（`kind="platform_receipt"`），**绝不重发被取消原话、不出用户气泡**，卡片状态标为 `cancelled`。
+  - `test_am19`：在真实浏览器 store 中复刻「旧流在 `switchSession` 的 fetch 期间结束且 fetch 返回 HTTP 500」→ 全流程结束后 `isSending === false`，随后 `sendDirectMessage` 能真实发出新的 `/api/chat/send`（不被压在队列里）。
+- **实测门禁结果**：
+  - 隔离临时 E2E 环境全文件运行：`test_23_agent_attachment_flow.py` **19 passed（102.42s）**（am1–am19 全绿）；`test_04_chat.py` **2 passed**。
+  - 全量单元测试 `pytest -q -m unit`：**619 通过 / 3 失败 / 8 跳过**，3 个失败仍为文档第 9 节既有基线（Windows 符号链接特权 WinError 1314、宿主 `.env` key 串扰、内置工具 `os.replace` block），零新增失败；核心三个单测文件（`test_workspace_confirm_gate.py`、`test_bus_authorization.py`、`test_agent_dispatch_after_start.py`）单独运行 **64/64 通过**。
+  - 前端 `npm run build`（`tsc -b` + `vite build`）通过，`npm run lint`（`oxlint`）**0 errors**（17 个既有 warnings 未新增）；`ruff check` 对 `core/agent/bus.py`、`core/agent/factory.py`、`test_23_agent_attachment_flow.py` 均 **0 告警**；清理包装简化后复跑 4 个相关 E2E 用例 **4 passed**。
+  - 本轮改动目前在工作区未 commit、未 push；GitHub PR body 也未修改。隔离测试临时目录与进程已全部清理，8211/5183/8111 端口关闭。

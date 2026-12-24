@@ -33,6 +33,7 @@ def _bare_agent(bus=None):
     agent._pending_confirm = {}
     agent._pending_modes = {}
     agent._pending_agents = {}
+    agent.config = {"max_history": 20, "max_tokens": 1000, "temperature": 0.7}
     agent._bus = bus
     return agent
 
@@ -1107,31 +1108,164 @@ def test_pending_agents_start_pending_cancel_clears_both_dicts(monkeypatch):
     assert dispatched == []
 
 
-def test_pending_agents_long_reply_does_not_silently_drop(monkeypatch):
-    """⓪ 待启动分支收到 >60 字非取消新输入：不静默 pop 掉 _pending_agents 待办。"""
+def test_pending_agents_long_reply_abandons_retry_next_short_not_hijacked(monkeypatch):
+    """第 2 轮审查回归 #1：>60 字新话题放弃旧重投后，下一轮「谢谢」不得被 ⓪ 截走发给旧 Agent。"""
     agent = _bare_agent()
     agent._pending_agent_request = {}
-    original_req = "原始天气请求"
     agent._pending_agents["s1"] = {
-        "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": original_req,
+        "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": "广州明天天气",
     }
-    long_text = "这是一条全新的长问题描述，用来确认旧待办不会被提前弹出后静默丢失" * 3
+    long_text = "这是一个全新的长话题，用户已经不再关心之前的天气启动确认，直接问点别的事情" * 2
     assert len(long_text) > 60
 
+    dispatched = []
+
     async def fake_match_agent(q):
-        assert q == long_text
         return {"id": "other-agent", "name": "另一助手"}
     monkeypatch.setattr(agent, "_match_agent", fake_match_agent)
 
     async def fake_dispatch(target, req, session_key, user_id=""):
-        yield {"event": "content", "data": {"text": f"DISPATCHED:{target['id']}:{req}"}}
+        dispatched.append((target["id"], req))
+        yield {"event": "content", "data": {"text": "OK"}}
     monkeypatch.setattr(agent, "_dispatch_to_agent", fake_dispatch)
+    ctx = types.SimpleNamespace(session_id="s1", user_id="0")
 
-    async def run():
-        return [ev async for ev in agent._execute_impl(
-            types.SimpleNamespace(session_id="s1", user_id="0"), long_text, [], [])]
+    async def run(txt):
+        return [ev async for ev in agent._execute_impl(ctx, txt, [], [])]
 
-    events = run_coro(run())
-    assert "s1" in agent._pending_agents, "长消息不应把旧 _pending_agents 静默弹掉"
-    assert agent._pending_agents["s1"]["request"] == original_req
-    assert any("DISPATCHED:other-agent:" in e["data"].get("text", "") for e in events if e.get("event") == "content")
+    run_coro(run(long_text))
+    assert "s1" not in agent._pending_agents, ">60 新话题应放弃旧重投 pending，防止残留劫持下一轮"
+    # 下一轮短回复「谢谢」走全新流程，绝不能被拼成「广州明天天气，谢谢」发给旧 weather-agent
+    run_coro(run("谢谢"))
+    assert all(aid != "weather-agent" for aid, _ in dispatched), f"旧 Agent 截走了下一轮短回复：{dispatched}"
+    assert not any("广州明天天气" in req for _, req in dispatched if _ == "谢谢")
+
+
+def test_pending_agent_long_input_tool_param_answer_not_hijacked(monkeypatch, tmp_path):
+    """第 2 轮审查回归 #1 关键场景：长输入后进入工具 _pending_calls，下一轮参数值写入工具而非旧 Agent。"""
+    t1 = {
+        "id": "t-hijack-check", "name": "参数防劫持工具", "status": "active",
+        "param_meta": [
+            {"name": "csv_file", "type": "string", "required": True, "desc": "CSV 文件路径"},
+            {"name": "model_type", "type": "string", "required": True, "desc": "模型类型"},
+        ],
+    }
+    env = _setup_flow(monkeypatch, tmp_path, [t1])
+    p1, att1 = env.register_file("f_hijack_csv", "data.csv")
+    agent = env.agent
+    agent._pending_agent_request = {}
+    agent._pending_agents["s1"] = {
+        "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": "广州明天天气",
+    }
+    dispatched = []
+
+    async def fake_dispatch(target, req, session_key, user_id=""):
+        dispatched.append((target["id"], req))
+        yield {"event": "content", "data": {"text": "AGENT_OK"}}
+    monkeypatch.setattr(agent, "_dispatch_to_agent", fake_dispatch)
+    env.state["pre_match"] = lambda q, ws: ([t1], None, [])
+    ctx = env.make_ctx("s1")
+
+    # >60 字带附件进入工具参数收集（csv_file 已填，追问 model_type）
+    long_q = "请使用这个工具来分析我的数据文件并且补充足够长的说明文字以超过六十个字的长度限制" * 2
+    assert len(long_q) > 60
+    ev1 = env.run_turn(ctx, long_q, [att1])
+    assert "model_type" in _content_text(ev1)
+    assert "s1" in agent._pending_calls and "s1" not in agent._pending_agents
+
+    # 下一轮参数答案 random_forest 必须进入工具参数，而非被 ⓪ 拼接发给 weather-agent
+    ev2 = env.run_turn(ctx, "random_forest")
+    assert _cards_of(ev2, "tool-confirm", "workspace-exec"), f"参数补齐后应进入执行确认卡：{ev2}"
+    args = agent._pending_confirm["s1"]["arguments"]
+    assert args["model_type"] == "random_forest" and args["csv_file"] == str(p1)
+    assert dispatched == [], f"工具参数答案被旧 Agent 劫持：{dispatched}"
+
+
+def test_pending_agent_text_cancel_cancels_real_gateway_op(monkeypatch):
+    """第 2 轮审查回归 #2 后端硬底线：文字取消真正调 gateway.cancel_op，之后 confirm 该 op 被网关拒绝。"""
+    from core.chat_control import audit, confirm, gateway
+    from core.user_paths import current_uid
+
+    monkeypatch.setattr(audit, "record", lambda **kw: None)
+    uid = current_uid()
+    op = confirm.create(tool="start_agent", args={"agent_id": "weather-agent"}, risk="write",
+                        summary="启动天气 Agent", args_view={"agent": "天气"}, owner=uid, session_id="s1")
+    agent = _bare_agent()
+    agent._bus = None  # 走进程内直连 gateway.cancel_op 分支（与总线分支同一下游 gateway.cancel_op）
+    agent._pending_agent_request = {}
+    agent._pending_agents["s1"] = {
+        "agent": {"id": "weather-agent", "name": "天气Agent"},
+        "request": "广州明天天气怎么样", "op_id": op.op_id,
+    }
+    agent._pending_agent_request["s1"] = {
+        "agent_id": "weather-agent", "agent_name": "天气Agent", "request": "广州明天天气怎么样",
+    }
+    try:
+        async def run():
+            return [ev async for ev in agent._execute_impl(
+                types.SimpleNamespace(session_id="s1", user_id=uid), "取消", [], [])]
+        events = run_coro(run())
+
+        assert confirm.get(op.op_id).status == "cancelled"
+        assert "s1" not in agent._pending_agents and "s1" not in agent._pending_agent_request
+        upd = [e["data"] for e in events if e.get("event") == "platform_op_update"]
+        assert upd == [{"op_id": op.op_id, "status": "cancelled"}]
+
+        # 取消后用户再去点旧确认卡的「确认执行」：网关 confirm_op 必须拒绝，start_agent 不执行
+        receipt = run_coro(gateway.confirm_op(
+            op.op_id, owner=uid, token=op.token, fingerprint=op.fp))
+        assert receipt.get("status") == "error", f"已取消的网关 op 竟被确认执行：{receipt}"
+        assert confirm.get(op.op_id).status == "cancelled"
+    finally:
+        confirm._ops.pop(op.op_id, None)
+
+
+def test_card_button_cancel_invalidates_start_agent_retry_pending(monkeypatch):
+    """镜像场景：用户不输入文字而是点卡片「取消」按钮（网关 op 变 cancelled）后，下一轮短回复不劫持旧重投。"""
+    from core.chat_control import audit, confirm, gateway
+    from core.user_paths import current_uid
+
+    monkeypatch.setattr(audit, "record", lambda **kw: None)
+    uid = current_uid()
+    op = confirm.create(tool="start_agent", args={"agent_id": "weather-agent"}, risk="write",
+                        summary="启动天气 Agent", args_view={}, owner=uid, session_id="s1")
+    agent = _bare_agent()
+    agent._bus = None  # 无假总线时 _is_start_op_pending 直接查真实 confirm.get
+    agent._pending_agent_request = {}
+    agent._pending_agents["s1"] = {
+        "agent": {"id": "weather-agent", "name": "天气Agent"},
+        "request": "广州明天天气怎么样", "op_id": op.op_id,
+    }
+    dispatched = []
+
+    async def fake_dispatch(target, req, session_key, user_id=""):
+        dispatched.append((target["id"], req))
+        yield {"event": "content", "data": {"text": "OK"}}
+    monkeypatch.setattr(agent, "_dispatch_to_agent", fake_dispatch)
+    match_calls = []
+
+    async def fake_match_agent(q):
+        match_calls.append(q)
+        return None
+    monkeypatch.setattr(agent, "_match_agent", fake_match_agent)
+    async def _empty_match(q, ws):
+        return [], None, []
+    monkeypatch.setattr(agent, "_pre_match_tool", _empty_match)
+
+    async def fake_stream(*a, **kw):
+        yield "OK"
+    agent.llm = types.SimpleNamespace(chat_stream=fake_stream)
+    monkeypatch.setattr(agent, "_platform_tool_schemas", lambda: [])
+    ctx = types.SimpleNamespace(session_id="s1", user_id=uid)
+    try:
+        # 用户点击卡片「取消」→ 网关 op 被取消，但子进程内存 _pending_agents 还没清
+        r_cancel = gateway.cancel_op(op.op_id, owner=uid)
+        assert r_cancel["status"] == "ok" and confirm.get(op.op_id).status == "cancelled"
+
+        async def run():
+            return [ev async for ev in agent._execute_impl(ctx, "谢谢", [], [])]
+        ev = run_coro(run())
+        assert "s1" not in agent._pending_agents, "网关单已取消后旧重投待办应被同步清掉"
+        assert dispatched == [] and "谢谢" in match_calls, f"卡片取消后短回复仍触发旧重投：{ev}"
+    finally:
+        confirm._ops.pop(op.op_id, None)
