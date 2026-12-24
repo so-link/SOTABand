@@ -158,6 +158,20 @@ def platform_db(uid: str | None = None) -> Path:
     return user_home(uid) / "platform.db"
 
 
+def robot_data_dir(uid: str | None = None) -> Path:
+    """04 动作适配的机器人运行数据目录（adapter.db / progress-<run>.jsonl 所在）。
+
+    API 调试路由（app/api/routes/robot_routes.py）与两个机器人工具
+    （ptz-closed-loop-control / robot-observe）共用本函数，避免两边各拼一份路径。
+    """
+    return user_home(uid) / "data" / "robot"
+
+
+def robot_db_path(uid: str | None = None) -> Path:
+    """机器人动作适配的本地 SQLite（requests / tool_results / audit / media 等）。"""
+    return robot_data_dir(uid) / "adapter.db"
+
+
 def runtime_env(extra: dict | None = None) -> dict:
     """子进程（工具脚本 / Agent / 调试沙箱）统一环境变量。
 
@@ -181,7 +195,14 @@ def runtime_env(extra: dict | None = None) -> dict:
     if extra:
         env.update({k: str(v) for k, v in extra.items()})
     # 覆盖宿主继承来的凭据，也防止子进程重新从工作台 .env 加载。
-    env.update(SOTABAND_CHILD_PROCESS="1", SOTABAND_OPS_TOKEN="", SOTABAND_ONBOARD_CONFIG="")
+    # 机器人网关配置由工具每次直读项目根 .env，不经进程环境传递。
+    env.update(
+        SOTABAND_CHILD_PROCESS="1",
+        SOTABAND_OPS_TOKEN="",
+        SOTABAND_ONBOARD_CONFIG="",
+        ROBOT_GATEWAY_URL="",
+        ROBOT_TOKEN="",
+    )
     if is_onboard_mode():
         runtime = settings.runtime
         env.update(
