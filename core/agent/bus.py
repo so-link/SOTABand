@@ -194,17 +194,6 @@ class AgentBusClient:
             tool="cancel_platform_op", action="cancel_op", op_id=op_id, user_id="default",
         )
 
-    async def get_platform_op_status(self, op_id: str, *, timeout: float = 5) -> str:
-        """查询网关待确认操作当前状态（只读 action=op_status，供使用前核对是否已被取消/过期）。
-
-        返回 op.status（pending/cancelled/expired/...），查询失败或超时返回空串。
-        """
-        r = await self._request(
-            "platform_call", timeout,
-            tool="platform_op_status", action="op_status", op_id=op_id, user_id="default",
-        )
-        return str((r or {}).get("op_status") or "") if isinstance(r, dict) else ""
-
     async def workspace_audit(self, *, op_id: str, session_id: str, owner: str,
                               tool: str, args: dict, risk: str, status: str,
                               result: dict | None = None, error: str = "",

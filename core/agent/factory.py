@@ -422,12 +422,6 @@ class AgentFactory:
                     op_id = str(frame.get("op_id") or "")
                     result = (gateway.cancel_op(op_id, owner=owner) if op_id
                               else {"status": "error", "error": "缺少 op_id"})
-                elif frame.get("action") == "op_status":
-                    # 只读状态查询（供 Agent 使用前核对 pending 是否已被取消）：只返回同 owner 的状态
-                    from core.chat_control import confirm
-                    op = confirm.get(str(frame.get("op_id") or ""))
-                    op_state = (op.status if (op is not None and op.owner == owner) else "not_found")
-                    result = {"status": "ok", "op_status": op_state}
                 else:
                     result = await gateway.platform_call(
                         str(frame.get("tool", "")), frame.get("args") or {},

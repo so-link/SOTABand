@@ -1544,3 +1544,70 @@ def test_am19_switch_session_500_does_not_stick_is_sending(page, api):
     assert out["isBusyAtStart"] is True
     assert out["busyAfterAll"] is False, f"switchSession 500 失败后 isSending 卡死在 true：{out}"
     assert out["sendCalls"] == 2, f"恢复后的直发被卡在队列未发出（/send 次数应为 2）：{out}"
+
+
+def test_am20_card_cancel_cleans_pending_silently(page, api):
+    """第 3 轮修复配套（镜像闭环前端链）：点 start_agent 确认卡「取消」→ 网关取消 + 静默隐藏清理请求，零气泡。"""
+    _open_fresh_chat(page)
+    run = _run_id()
+    sid = f"e2e-am20-{run}"
+    agents_resp = api.get("/api/agent/list")
+    agents_body = agents_resp.json()
+    agent_list = agents_body if isinstance(agents_body, list) else (agents_body.get("agents") or [])
+    agent_id = agent_list[0]["id"]
+
+    r = api.post("/api/chat/platform-call", json_body={
+        "tool": "start_agent", "args": {"agent_id": agent_id}, "session_id": sid})
+    assert r.status == 200 and r.json().get("status") == "pending", r.text[:300]
+    op = r.json()["confirm"]
+    card = {
+        "id": op["op_id"], "type": "platform-confirm",
+        "title": "请确认平台操作", "summary": op.get("summary", ""),
+        "data": {**op, "tool": "start_agent", "status": "pending", "request": "广州明天天气怎么样"},
+    }
+    page.evaluate(
+        """({ sid, card }) => import('/src/stores/chat-store.ts').then((mod) => {
+            mod.useChatStore.setState({
+                sessionId: sid, isSending: false,
+                messages: [{
+                    id: 'msg-am20', role: 'agent', content: '待启动',
+                    timestamp: new Date().toISOString(), cards: [card],
+                }],
+            });
+        })""",
+        {"sid": sid, "card": card},
+    )
+
+    sent_bodies: list[dict] = []
+
+    def _handle_send(route):
+        sent_bodies.append(route.request.post_data_json or {})
+        route.fulfill(status=200, headers={"Content-Type": "text/event-stream"},
+                      body='event: done\r\ndata: {"messageId":"m-silent"}\r\n\r\n')
+
+    page.route("**/api/chat/send", _handle_send)
+    try:
+        with page.expect_response(
+            lambda resp: resp.url.split("?", 1)[0].endswith("/api/chat/platform-call/cancel")
+            and resp.request.method == "POST",
+            timeout=15_000,
+        ) as cancel_info:
+            page.get_by_role("button", name="取消", exact=True).click()
+        assert cancel_info.value.status == 200
+        assert cancel_info.value.json().get("status") == "ok"
+
+        wait_until(lambda: len(sent_bodies) >= 1, timeout=5,
+                   description="卡片取消后发出静默清理隐藏请求")
+        page.wait_for_load_state("networkidle", timeout=10)
+
+        assert len(sent_bodies) == 1, f"取消应只发一条静默清理请求，实际 {len(sent_bodies)} 条：{sent_bodies}"
+        b = sent_bodies[0]
+        assert b.get("kind") == "platform_receipt", f"清理请求应为 platform_receipt 隐藏轮：{b}"
+        assert (b.get("receipt") or {}).get("tool") == "cancel_agent_pending", f"清理类型不符：{b}"
+        assert (b.get("receipt") or {}).get("op_id") == op["op_id"], f"清理 op_id 不匹配：{b}"
+        assert page.get_by_text("已取消", exact=True).count() >= 1
+        assert page.get_by_role("button", name="确认执行", exact=True).count() == 0
+        assert page.locator('[data-role="user"]').count() == 0, "静默清理不应产生用户气泡"
+        assert page.locator('[data-role="agent"]').count() == 1, "静默清理不应新增助手气泡"
+    finally:
+        page.unroute("**/api/chat/send")

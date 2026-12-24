@@ -1220,52 +1220,37 @@ def test_pending_agent_text_cancel_cancels_real_gateway_op(monkeypatch):
         confirm._ops.pop(op.op_id, None)
 
 
-def test_card_button_cancel_invalidates_start_agent_retry_pending(monkeypatch):
-    """镜像场景：用户不输入文字而是点卡片「取消」按钮（网关 op 变 cancelled）后，下一轮短回复不劫持旧重投。"""
-    from core.chat_control import audit, confirm, gateway
-    from core.user_paths import current_uid
+def test_cancel_agent_pending_receipt_clears_memory_silently():
+    """镜像场景（卡片点「取消」）：显式 cancel_agent_pending 隐藏通知清对应内存待办，零 LLM、零正文/卡片事件。"""
 
-    monkeypatch.setattr(audit, "record", lambda **kw: None)
-    uid = current_uid()
-    op = confirm.create(tool="start_agent", args={"agent_id": "weather-agent"}, risk="write",
-                        summary="启动天气 Agent", args_view={}, owner=uid, session_id="s1")
+    class _NoLLM:
+        async def chat_stream(self, *a, **k):
+            raise AssertionError("取消清理隐藏轮绝不能调用 LLM")
+            yield
+
     agent = _bare_agent()
-    agent._bus = None  # 无假总线时 _is_start_op_pending 直接查真实 confirm.get
+    agent.llm = _NoLLM()
     agent._pending_agent_request = {}
     agent._pending_agents["s1"] = {
         "agent": {"id": "weather-agent", "name": "天气Agent"},
-        "request": "广州明天天气怎么样", "op_id": op.op_id,
+        "request": "广州明天天气怎么样", "op_id": "op_cancel_target",
     }
-    dispatched = []
+    agent._pending_agent_request["s1"] = {
+        "agent_id": "weather-agent", "request": "广州明天天气怎么样",
+    }
 
-    async def fake_dispatch(target, req, session_key, user_id=""):
-        dispatched.append((target["id"], req))
-        yield {"event": "content", "data": {"text": "OK"}}
-    monkeypatch.setattr(agent, "_dispatch_to_agent", fake_dispatch)
-    match_calls = []
+    async def run(receipt):
+        return [ev async for ev in agent.execute(
+            types.SimpleNamespace(session_id="s1", user_id="u1"),
+            content="", kind="platform_receipt", receipt=receipt)]
 
-    async def fake_match_agent(q):
-        match_calls.append(q)
-        return None
-    monkeypatch.setattr(agent, "_match_agent", fake_match_agent)
-    async def _empty_match(q, ws):
-        return [], None, []
-    monkeypatch.setattr(agent, "_pre_match_tool", _empty_match)
+    # 1) 迟到的旧 op_id 取消通知不能误清当前新 pending
+    ev_stale = run_coro(run({"tool": "cancel_agent_pending", "op_id": "op_OLD_STALE"}))
+    assert "s1" in agent._pending_agents, "op_id 不匹配的迟到取消通知不应误清当前待办"
+    assert all(e.get("event") != "content" for e in ev_stale)
 
-    async def fake_stream(*a, **kw):
-        yield "OK"
-    agent.llm = types.SimpleNamespace(chat_stream=fake_stream)
-    monkeypatch.setattr(agent, "_platform_tool_schemas", lambda: [])
-    ctx = types.SimpleNamespace(session_id="s1", user_id=uid)
-    try:
-        # 用户点击卡片「取消」→ 网关 op 被取消，但子进程内存 _pending_agents 还没清
-        r_cancel = gateway.cancel_op(op.op_id, owner=uid)
-        assert r_cancel["status"] == "ok" and confirm.get(op.op_id).status == "cancelled"
-
-        async def run():
-            return [ev async for ev in agent._execute_impl(ctx, "谢谢", [], [])]
-        ev = run_coro(run())
-        assert "s1" not in agent._pending_agents, "网关单已取消后旧重投待办应被同步清掉"
-        assert dispatched == [] and "谢谢" in match_calls, f"卡片取消后短回复仍触发旧重投：{ev}"
-    finally:
-        confirm._ops.pop(op.op_id, None)
+    # 2) 匹配的取消通知清掉 _pending_agents 与 _pending_agent_request，只产出 done
+    ev = run_coro(run({"tool": "cancel_agent_pending", "op_id": "op_cancel_target"}))
+    assert "s1" not in agent._pending_agents and "s1" not in agent._pending_agent_request
+    assert not any(e.get("event") in ("content", "card") for e in ev), f"不应产生可见正文/卡片：{ev}"
+    assert any(e.get("event") == "done" for e in ev), f"必须产出 done 结束流：{ev}"

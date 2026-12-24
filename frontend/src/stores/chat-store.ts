@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import type { Message, FileAttachment, InlineCard } from '@/types/chat'
 import { MockChatService } from '@/services/mock/chat'
-import { ApiChatService, confirmPlatformCall, cancelPlatformCall } from '@/services/api/chat'
+import { ApiChatService, confirmPlatformCall, cancelPlatformCall, notifyAgentPendingCancelled } from '@/services/api/chat'
 
 // 开发模式下可通过 VITE_USE_MOCK 切换回 mock 服务
 const useMock = import.meta.env.VITE_USE_MOCK === 'true'
@@ -585,6 +585,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ? { submitting: undefined, status: 'cancelled' }
           : { submitting: undefined, error: receipt.error || '取消失败' },
       )
+      // start_agent 卡片取消成功后，静默通知子进程清掉对应 _pending_agents 内存待办
+      // （网关 op 已取消、前端无气泡、后端不调 LLM），与文字取消形成双向闭环且不碰正向确认续跑。
+      if (receipt.status === 'ok' && String(d.tool || '') === 'start_agent') {
+        await notifyAgentPendingCancelled({ sessionId: get().sessionId, opId: opId })
+      }
       return
     }
 

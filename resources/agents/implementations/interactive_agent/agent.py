@@ -131,10 +131,22 @@ class InteractiveAgent(BaseAgent):
         # 助手必须用自然语言把执行结果解读进对话（结果会进入会话历史，
         # 供用户后续针对结果继续讨论），而不是让 JSON 停在卡片里。
         if kwargs.get("kind") == "platform_receipt":
+            receipt = kwargs.get("receipt") or {}
+            if receipt.get("tool") == "cancel_agent_pending":
+                # 用户在 start_agent 平台确认卡上点了「取消」：网关 op 已在路由层取消，这里只清子进程内存
+                # 重投待办（不调 LLM、不产出正文/卡片故路由层不落库任何消息）。按 op_id 匹配防止迟到
+                # 的旧取消通知误清新一轮待办（receipt 未带 op_id 时兼容清理本会话当前项）。
+                _sk = ctx.session_id or "default"
+                _pend = self._pending_agents.get(_sk)
+                _req_op = str(receipt.get("op_id") or "")
+                if _pend and (not _req_op or str(_pend.get("op_id") or "") == _req_op):
+                    self._pending_agents.pop(_sk, None)
+                    self._pending_agent_request.pop(_sk, None)
+                yield {"event": "done", "data": {"messageId": f"msg-{int(time.time() * 1000)}"}}
+                return
             try:
                 async for event in self._explain_platform_receipt(
-                    ctx, kwargs.get("receipt") or {},
-                    ctx.session_id or "default"):
+                    ctx, receipt, ctx.session_id or "default"):
                     yield event
             except Exception as e:
                 yield {"event": "error",
@@ -248,18 +260,14 @@ class InteractiveAgent(BaseAgent):
                                                         ctx.user_id or ""):
                     yield ev
                 return
-            # 若用户在卡片上点了「取消」（网关 op 已非 pending），同步作废这里的重投待办，
-            # 防止下一句短回复仍把「原请求，…」发给该 Agent（与文字取消形成双向闭环）。
-            start_op_id = str(pending_agent.get("op_id") or "")
-            if start_op_id and not await self._is_start_op_pending(start_op_id):
-                self._pending_agents.pop(session_key, None)
-                self._pending_agent_request.pop(session_key, None)
-                pending_agent = None
-            if pending_agent and len(content) <= 60:
+            if len(content) <= 60:
                 # 短回复（「继续」/用户补充说明）合并到原请求上重投；
                 # 但若这条回复本身就是原请求（例如前端在启动确认成功后
                 # 自动重发原话），不能拼成「问题，问题」重复一遍。
+                # 重投已被本条对话消费：_pending_agents 与 _pending_agent_request 一并清掉，
+                # 避免残留的 _pending_agent_request 在下一次平台回执轮被误弹出二次续跑。
                 self._pending_agents.pop(session_key, None)
+                self._pending_agent_request.pop(session_key, None)
                 if content.strip() == str(pending_agent["request"]).strip():
                     merged = content
                 else:
@@ -1627,27 +1635,6 @@ class InteractiveAgent(BaseAgent):
             return gateway.cancel_op(op_id, owner=current_uid())
         except Exception as e:
             return {"status": "error", "error": f"{type(e).__name__}: {e}"}
-
-    async def _is_start_op_pending(self, op_id: str) -> bool:
-        """核对 _pending_agents 对应的网关 start_agent 待确认单是否仍处于 pending。
-
-        仅对经网关下发过 start_agent 确认卡的待办（有 op_id）调用；假总线或未实现该查询时
-        回退 True（保持既有重投行为）；明确查到非 pending（如卡片已被取消/过期）返回 False。
-        """
-        if not op_id:
-            return True
-        try:
-            if getattr(self, "_bus", None) is not None and hasattr(self._bus, "get_platform_op_status"):
-                st = await self._bus.get_platform_op_status(op_id)
-            elif getattr(self, "_bus", None) is None:
-                from core.chat_control import confirm
-                op = confirm.get(op_id)
-                st = op.status if op is not None else "not_found"
-            else:
-                return True
-            return st in ("", "pending")
-        except Exception:
-            return True
 
     async def _dispatch_to_agent(self, agent_entry: dict, request: str, session_key: str,
                                  user_id: str = "", start_wait_s: float = 5.0):

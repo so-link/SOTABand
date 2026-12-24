@@ -2,13 +2,13 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前工作树状态：**2026-12-24，分支 `fix/agent-file-params-and-selection-ux`（PR #34），HEAD `5e676e1`（第 1 轮审查修复，已推送 PR；`df531e9`/`8e7a217`/`a58c589` 与测试侧 5 文件已压平在 `29a32f9`）+ 工作区未提交的第 2 轮审查回归修复（见第 21 节，含 `am18`–`am19`）**。第 19 节全量 74/74 属于压平前 `a58c589` 时点记录；第 20、21 节记录对应轮次的实测结果。
+> 当前工作树状态：**2026-12-24，分支 `fix/agent-file-params-and-selection-ux`（PR #34），HEAD `1efaaed`（第 2 轮审查修复，已推送 PR）+ 工作区未提交的第 3 轮审查回归修复（见第 22 节，含 `am20`）**。第 19 节全量 74/74 属于压平前 `a58c589` 时点记录；第 20–22 节记录各轮审查修复的实测结果。
 
 ## 0. 当前基线
 
 | 项 | 结果 |
 |---|---|
-| 浏览器/API 用例 | 第 19 节历史全量（压平前 `a58c589`）：**74 通过 / 0 失败 / 0 跳过**；第 2 轮修复后当前工作树（第 21 节）：**文件级全量 `test_23` 19/19 通过、`test_04_chat` 2/2 通过**（第 20/21 轮未重跑全量 `run_e2e.py` 套件门禁） |
+| 浏览器/API 用例 | 第 19 节历史全量（压平前 `a58c589`）：**74 通过 / 0 失败 / 0 跳过**；第 3 轮修复后当前工作树（第 22 节）：**文件级全量 `test_23` 20/20 通过、`test_04_chat` 2/2 通过**（第 20–22 轮未重跑全量 `run_e2e.py` 套件门禁） |
 | 路由覆盖 | **185 操作：137 / 137 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
 | 工具静态冒烟 | **58 / 58 通过** |
 | 工具执行回归（fast） | **4 通过 / 0 失败**（按需，不阻断） |
@@ -626,4 +626,29 @@ Q1 完整根因链：
   - 隔离临时 E2E 环境全文件运行：`test_23_agent_attachment_flow.py` **19 passed（102.42s）**（am1–am19 全绿）；`test_04_chat.py` **2 passed**。
   - 全量单元测试 `pytest -q -m unit`：**619 通过 / 3 失败 / 8 跳过**，3 个失败仍为文档第 9 节既有基线（Windows 符号链接特权 WinError 1314、宿主 `.env` key 串扰、内置工具 `os.replace` block），零新增失败；核心三个单测文件（`test_workspace_confirm_gate.py`、`test_bus_authorization.py`、`test_agent_dispatch_after_start.py`）单独运行 **64/64 通过**。
   - 前端 `npm run build`（`tsc -b` + `vite build`）通过，`npm run lint`（`oxlint`）**0 errors**（17 个既有 warnings 未新增）；`ruff check` 对 `core/agent/bus.py`、`core/agent/factory.py`、`test_23_agent_attachment_flow.py` 均 **0 告警**；清理包装简化后复跑 4 个相关 E2E 用例 **4 passed**。
-  - 本轮改动目前在工作区未 commit、未 push；GitHub PR body 也未修改。隔离测试临时目录与进程已全部清理，8211/5183/8111 端口关闭。
+  - 上述改动随后已提交为 `1efaaed` 并推送至 PR #34（PR body 已同步更新），随后进入第 3 轮审查（见下节）。
+
+## 22. 2026-12-24 第 3 轮 PR 审查回归核实与修复（`1efaaed` 之上的工作区改动）
+
+第 3 轮复审（`PR审查-第3轮.md`）确认第 2 轮 3 个回归均已修复、网关取消鉴权与 `platform_op_update` 链路无权限或透传问题，新指出 1 个主路径功能回归。**核实属实并已根治**。
+
+- **回归现象与根因**：用户点 `start_agent` 确认卡「确认执行」后，网关 `confirm.finish` 会把 op 从 `_ops` 移除（`confirm.get` 返回 `None`），前端 `resolvePlatformOp` 发 `sendDirectMessage(original)` 走普通文本轮续跑（此时后端 `platform_receipt` 回执续跑因前端 `isSending` 互斥不触发）。上一轮为「点卡取消镜像闭环」加的 `_is_start_op_pending` 守卫只把 `("", "pending")` 视为有效，查到 `not_found`/`executed` 就把 `_pending_agents` 和兜底的 `_pending_agent_request` 一起 pop，迫使原话落入 ④ 重新 `_match_agent`——漏匹配时原话不派发，漂移时派给未经确认的别的 Agent。
+  - **更深一层的机制缺陷**：`confirm.py` 的 `_purge_locked` 会在新建 pending 时把含 `cancelled` 在内的 `TERMINAL` 状态从 `_ops` 清除，而 `finish` 同样移除——**「已取消后被清理」与「已确认执行完」在 `not_found` 上不可区分**。因此「查询网关状态推断是否取消」这条路本身就不成立。
+  - **审查指出的测试盲区属实**：`test_agent_dispatch_after_start.py` 原续跑用例直接调 `_dispatch_to_agent`（绕过 `execute`/`_execute_impl` ⓪ 状态机），且 `FakeBus` 返回的 `confirm` 缺生产必带的 `op_id`。
+- **修复方案（改为取消发生时显式通知，去掉状态推断）**：
+  - **移除** `_is_start_op_pending`、`AgentBusClient.get_platform_op_status` 与 `factory` 的 `action="op_status"` 分支，⓪ 短回复重投恢复不查网关状态的直接锁定派发；且在 ⓪ 消费重投时一并 `pop _pending_agent_request`（消除「前端原话轮已续跑、残留 `_pending_agent_request` 在下次回执轮被弹出二次续跑」的隐患）。
+  - **文字取消**保持第 2 轮已验证链路（⓪ 直接调总线 `cancel_op` 取消网关单并发 `platform_op_update` 同步前端卡）。
+  - **卡片按钮「取消」闭环**：前端 `resolvePlatformOp` 在 `start_agent` 取消网关成功（`receipt.status === 'ok'` 且 `tool === 'start_agent'`）后调用新增的 `notifyAgentPendingCancelled`（`api/chat.ts`），向 `/api/chat/send` 发 `{ kind: 'platform_receipt', content: '', receipt: { tool: 'cancel_agent_pending', op_id } }` 并静默读尽响应流（不进 store、无气泡）；后端 `agent.execute` 在 `platform_receipt` 分支最前面拦截该 `tool`：按 `op_id` 匹配清理（防迟到旧通知误清新待办）对应 session 的 `_pending_agents` 与 `_pending_agent_request`，只 yield `done`（零 LLM 调用、无正文/卡片事件，路由层 `is_receipt` 不落用户消息且 `_persist_reply` 空内容不落助手消息）。
+
+### 补齐测试与实测结果
+
+- **单测**：
+  - `tests/integration/test_agent_dispatch_after_start.py`：`FakeBus` 改用真实内存 `confirm.create` / `op.public()` 生成带 `op_id`/`token`/`fingerprint` 的真实网关 pending 数据；`_make_agent` 补齐 `config` 等；原「确认后重投」用例改为**两轮都走真实 `agent.execute` 入口**，并参数化模拟网关 `mark_confirmed`+`finish` 把 op 移出 `_ops`、二次 `_match_agent` 若被调会返回 `None` 或 `other-agent`——断言**续跑轮 `_match_agent` 调用次数为 0**、原话只派给锁定的 `weather-agent` 拿到 `result-summary`、两个 pending 字典都清空。另新增 `_collect_turn` 生产入口测试。
+  - `tests/test_workspace_confirm_gate.py`：新增 `cancel_agent_pending` 隐藏轮测试（旧 `op_id` 迟到通知不误清当前待办；匹配通知只清内存、不调用 LLM、零正文/卡片事件、只回 `done`）。
+  - `tests/test_bus_authorization.py`：移除已下线的 `op_status` 断言，新增 `AgentBusClient.cancel_platform_op` → `factory._handle_platform_call` → `platform_call_response` → `resolve_platform` 的完整帧往返测试。
+- **浏览器 E2E**：新增 `test_am20`（点 `start_agent` 平台确认卡真实「取消」按钮 → 真实网关取消 200 ok → 前端发出唯一一条 `kind=platform_receipt` 且 `receipt.tool="cancel_agent_pending"`、`op_id` 匹配的隐藏请求，卡片显示「已取消」且确认按钮消失，用户气泡 0 个、助手气泡不增加）。
+- **实测门禁**：
+  - 隔离临时环境全文件 E2E：`test_23_agent_attachment_flow.py`（am1–am20）**20 passed（83.52s）**，`test_04_chat.py` **2 passed**。
+  - 全量 `pytest -q -m unit`：**621 通过 / 3 失败 / 8 跳过**（3 个失败仍仅为既有基线：符号链接权限、宿主 `.env` key 串扰、内置工具 `os.replace` block）；定向相关 4 个测试文件单独运行 **88/88 通过**。
+  - 前端 `npm run build`（`tsc -b` + `vite build`）与 `oxlint` **0 errors**；`core/agent/bus.py`、`core/agent/factory.py` 与 `test_23` 的 `ruff check` **0 告警**（测试文件仅存的 `I001` 等为 HEAD 既有风格提示）。
+  - 本轮改动目前在工作区未 commit、未 push，GitHub PR body 也未随本轮更新。临时测试进程与目录已全部清理，8211/5183/8111 端口关闭。

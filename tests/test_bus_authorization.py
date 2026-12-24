@@ -496,15 +496,43 @@ async def test_platform_call_cancel_op_uses_bound_owner():
         frame = _collect_frames(f, "a")[0]
         assert frame["result"]["status"] == "ok", frame
         assert confirm.get(op.op_id).status == "cancelled"
-        # op_status 只读查询同样走身份交叉校验且只返回同 owner 状态
-        await f._handle_platform_call("a", {
-            "v": 1, "dir": "o", "type": "platform_call", "req": "r2",
-            "tool": "platform_op_status", "action": "op_status", "op_id": op.op_id,
-            "user_id": "default"})
-        st_frame = _collect_frames(f, "a")[-1]
-        assert st_frame["result"] == {"status": "ok", "op_status": "cancelled"}, st_frame
         receipt = await gateway.confirm_op(op.op_id, owner="1000", token=op.token)
         assert receipt["status"] == "error"
+    finally:
+        confirm._ops.pop(op.op_id, None)
+
+
+@pytest.mark.asyncio
+async def test_bus_client_cancel_platform_op_roundtrip():
+    """验证 AgentBusClient.cancel_platform_op 发出的帧能被 factory._handle_platform_call 路由并被 resolve_platform 解包。"""
+    from core.agent.bus import AgentBusClient
+    from core.agent.factory import AgentFactory
+    from core.chat_control import confirm
+
+    op = confirm.create(tool="start_agent", args={"agent_id": "a"}, risk="write",
+                        summary="启动", args_view={}, owner="1000", session_id="s1")
+    try:
+        f = AgentFactory()
+        proc = _FakeProc()
+        f._processes["a"] = proc
+        f._exec_uid["a"] = "1000"
+
+        bus = AgentBusClient("a")
+
+        async def fake_send(frame: dict) -> bool:
+            # 模拟主进程收到子进程 stdout 帧并回写 platform_call_response 到子进程
+            assert frame["type"] == "platform_call" and frame.get("action") == "cancel_op"
+            await f._handle_platform_call("a", frame)
+            resp = proc.frames[-1]
+            assert resp["type"] == "platform_call_response" and resp.get("req") == frame.get("req")
+            bus.resolve_platform(resp)
+            return True
+
+        bus._writer = object()  # 非 None 即可；_send 被覆盖
+        bus._send = fake_send  # type: ignore[method-assign]
+        result = await bus.cancel_platform_op(op.op_id)
+        assert result.get("status") == "ok", result
+        assert confirm.get(op.op_id).status == "cancelled"
     finally:
         confirm._ops.pop(op.op_id, None)
 
