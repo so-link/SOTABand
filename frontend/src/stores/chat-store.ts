@@ -43,8 +43,8 @@ interface ChatState {
   addPathRef: (ref: PathRef) => void
   removePathRef: (name: string) => void
   pruneAttachmentsToValidIds: (validIds: Set<string>) => void
-  sendMessage: () => Promise<void>
-  sendDirectMessage: (content: string) => Promise<void>
+  sendMessage: (opts?: { content: string; attachments: FileAttachment[] }) => Promise<void>
+  sendDirectMessage: (content: string, origin?: { messageId?: string; cardId: string }) => Promise<void>
   /** 隐藏轮次：把平台操作回执交给助手解读，生成一条新的助手气泡 */
   explainPlatformReceipt: (receipt: Record<string, unknown>) => Promise<void>
   stopMessage: () => void
@@ -251,6 +251,56 @@ async function replayPlatformCards(sessionId: string): Promise<void> {
   } catch { /* 回放失败保持快照展示 */ }
 }
 
+// 流式忙线尾段（如首轮 done 后标题总结期间 isSending 仍为 true）收到的卡片/程序直发消息暂存队列。
+// 忙线时既不丢弃点击也不并发发起新轮次，等本轮流 finally 复位 isSending 后按序补发。
+// 用户主动点「停止」时递增 stopEpoch 并清空队列：旧纪元条目即使残留也永远作废，停止后绝不补发。
+let stopEpoch = 0
+const deferredDirectSends: Array<{
+  sessionId: string
+  content: string
+  epoch: number
+  origin?: { messageId?: string; cardId: string }
+}> = []
+
+function clearDeferredDirectSends(
+  set?: (fn: (s: ChatState) => Partial<ChatState>) => void,
+): void {
+  const origins = deferredDirectSends
+    .map((item) => item.origin)
+    .filter((o): o is { messageId: string; cardId: string } => Boolean(o && o.messageId && o.cardId))
+  deferredDirectSends.length = 0
+  // 只回滚「尚未发出就被取消」的暂存来源卡片：能入队的卡片入队前均未作答（按钮 disabled 含 answered），
+  // 去掉乐观写入的 selected 即恢复未作答可点；已经出队发出的条目不在此数组中，不会被误回滚。
+  if (!set || origins.length === 0) return
+  const keys = new Set(origins.map((o) => `${o.messageId}::${o.cardId}`))
+  set((s) => ({
+    messages: s.messages.map((m) => {
+      if (!m.cards?.some((c) => keys.has(`${m.id}::${c.id}`) && typeof c.data.selected === 'string')) return m
+      return {
+        ...m,
+        cards: m.cards.map((c) => {
+          if (!keys.has(`${m.id}::${c.id}`)) return c
+          const nextData = { ...c.data }
+          delete nextData.selected
+          return { ...c, data: nextData }
+        }),
+      }
+    }),
+  }))
+}
+
+function flushDeferredDirectSends(get: () => ChatState): void {
+  if (get().isSending || deferredDirectSends.length === 0) return
+  const batch = deferredDirectSends.splice(0, deferredDirectSends.length)
+  for (const item of batch) {
+    // 只补发当前纪元且仍属于当前会话的消息，避免停止后补发或切会话后串到新会话；
+    // 首条 sendMessage 会同步把 isSending 置 true，其余条目携带来源回到队列下轮再发，保持串行且可回滚。
+    if (item.epoch === stopEpoch && item.sessionId === get().sessionId) {
+      void get().sendDirectMessage(item.content, item.origin)
+    }
+  }
+}
+
 export const useChatStore = create<ChatState>((set, get) => ({
   messages: [],
   isSending: false,
@@ -333,6 +383,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   // 登出/换人：上一个账号的对话与输入草稿一律丢弃
   resetForUserSwitch: () => {
+    clearDeferredDirectSends()
     set((s) => ({
       messages: [],
       attachedFiles: [],
@@ -417,6 +468,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   stopMessage: () => {
+    // 先作废本轮暂存的直发消息（并回滚它们尚未发出的本地 selected 标记）并递增停止纪元，
+    // 再触发 abort / 后端 stop：保证停止后既不补发新请求，也不残留假「已选择」禁用卡片。
+    stopEpoch += 1
+    clearDeferredDirectSends(set)
     chatService.stopChat().catch(() => {})
     set({ isSending: false })
   },
@@ -526,6 +581,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   explainPlatformReceipt: async (receipt) => {
     // 平台确认卡执行成功后的隐藏轮次：不落 user 消息，仅生成助手解读气泡
     if (get().isSending) return
+    const streamEpoch = stopEpoch
     set({ isSending: true })
     const agentMsgId = genId()
     set((s) => ({
@@ -551,14 +607,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } catch { /* 解读失败不影响结果卡本身 */ }
     finally {
       set((s) => ({ isSending: false, sessionsVersion: s.sessionsVersion + 1 }))
+      if (stopEpoch === streamEpoch) flushDeferredDirectSends(get)
     }
   },
 
-  sendDirectMessage: async (content) => {
-    // 直接发送一条消息（不走输入框）
-    if (!content.trim() || get().isSending) return
-    set({ inputText: content })
-    await get().sendMessage()
+  sendDirectMessage: async (content, origin) => {
+    // 直接发送一条消息（不走输入框，也不携带/清空输入框里未发出的草稿文本与附件）。
+    // 忙线期间暂存而非丢弃，待本轮流结束复位 isSending 后由 flushDeferredDirectSends 补发。
+    const text = content.trim()
+    if (!text) return
+    if (get().isSending) {
+      deferredDirectSends.push({ sessionId: get().sessionId, content: text, epoch: stopEpoch, origin })
+      return
+    }
+    await get().sendMessage({ content: text, attachments: [] })
   },
 
   markCardSelected: (messageId, cardId, label) => {
@@ -598,29 +660,40 @@ export const useChatStore = create<ChatState>((set, get) => ({
     })
   },
 
-  sendMessage: async () => {
-    const { inputText, attachedFiles, pathRefs } = get()
-    if (!inputText.trim() && attachedFiles.length === 0 && pathRefs.length === 0) return
+  sendMessage: async (opts?: { content: string; attachments: FileAttachment[] }) => {
+    const streamEpoch = stopEpoch
+    let textWithDatasets: string
+    let allAttachments: FileAttachment[]
+    if (opts) {
+      // 卡片动作/程序续跑：只发指定内容与给定附件，不读取也不清空输入框草稿
+      textWithDatasets = opts.content.trim()
+      allAttachments = opts.attachments
+      if (!textWithDatasets && allAttachments.length === 0) return
+      set({ isSending: true })
+    } else {
+      const { inputText, attachedFiles, pathRefs } = get()
+      if (!inputText.trim() && attachedFiles.length === 0 && pathRefs.length === 0) return
 
-    // 引用分两类：文件作为附件传（后端读内容进 prompt）；数据集引用只把
-    // id 拼进消息文本，由 LLM 用平台工具查到（不传内容）。
-    const finalText = inputText.trim()
-    const fileRefs = pathRefs.filter((r) => r.kind !== 'dataset')
-    const datasetRefs = pathRefs.filter((r) => r.kind === 'dataset')
-    const datasetTokens = datasetRefs.map((r) => r.fileId).filter(Boolean)
-    const textWithDatasets = [finalText, ...datasetTokens].filter(Boolean).join(' ')
-    // 附件只带 file_id：真实大小/格式由后端从登记表解析（前端不猜、不查）
-    const fileAttachments: FileAttachment[] = fileRefs.map((r) => ({
-      id: r.fileId,
-      fileName: r.name,
-      fileId: r.fileId,
-      filePath: '',
-      fileSize: 0,
-      format: '',
-    }))
-    const allAttachments = [...attachedFiles, ...fileAttachments]
+      // 引用分两类：文件作为附件传（后端读内容进 prompt）；数据集引用只把
+      // id 拼进消息文本，由 LLM 用平台工具查到（不传内容）。
+      const finalText = inputText.trim()
+      const fileRefs = pathRefs.filter((r) => r.kind !== 'dataset')
+      const datasetRefs = pathRefs.filter((r) => r.kind === 'dataset')
+      const datasetTokens = datasetRefs.map((r) => r.fileId).filter(Boolean)
+      textWithDatasets = [finalText, ...datasetTokens].filter(Boolean).join(' ')
+      // 附件只带 file_id：真实大小/格式由后端从登记表解析（前端不猜、不查）
+      const fileAttachments: FileAttachment[] = fileRefs.map((r) => ({
+        id: r.fileId,
+        fileName: r.name,
+        fileId: r.fileId,
+        filePath: '',
+        fileSize: 0,
+        format: '',
+      }))
+      allAttachments = [...attachedFiles, ...fileAttachments]
 
-    set({ isSending: true, inputText: '', attachedFiles: [], pathRefs: [] })
+      set({ isSending: true, inputText: '', attachedFiles: [], pathRefs: [] })
+    }
 
     // 添加用户消息
     const userMsg: Message = {
@@ -712,13 +785,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
         set((s) => ({
           messages: markExecCardStatus(s.messages.map((m) => {
             if (m.id !== agentMsgId) return m
-            // done 帧回带的 cards 是后端原始快照，不含前端轮询后写入的运行时字段。
-            // 按 id 把 taskTerminal 并回去：否则快速失败的长任务会被这一帧冲成
-            // 「已执行」，组件随后虽能自愈，但会多一次闪烁与整列重渲染。
+            // done 帧回带的 cards 是后端原始快照，不含前端点击/轮询后写入的运行时字段
+            // （taskTerminal / selected）。按 id 并回去：避免流尾快照把刚点选或刚终态的卡片冲掉。
             const cards = chunk.cards
               ? chunk.cards.map((c) => {
-                  const terminal = m.cards?.find((p) => p.id === c.id)?.data?.taskTerminal
-                  return terminal ? { ...c, data: { ...c.data, taskTerminal: terminal } } : c
+                  const prev = m.cards?.find((p) => p.id === c.id)?.data
+                  const terminal = prev?.taskTerminal
+                  const selected = prev?.selected
+                  if (!terminal && !selected) return c
+                  return {
+                    ...c,
+                    data: {
+                      ...c.data,
+                      ...(terminal ? { taskTerminal: terminal } : {}),
+                      ...(selected ? { selected } : {}),
+                    },
+                  }
                 })
               : m.cards
             return { ...m, content: chunk.content, cards, steps: chunk.steps || m.steps }
@@ -740,8 +822,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     } finally {
       set((s) => ({ isSending: false, sessionsVersion: s.sessionsVersion + 1 }))
-      // 忙线解除后再执行自动确认（队列保序，逐条发起新一轮对话/网关确认）
-      for (const run of autoConfirmQueue) run()
+      // 仅本轮未被用户停止时才冲刷自动确认与暂存直发（队列保序，逐条串行发起）。
+      // 用户点停止后若照常冲刷，会在 /api/chat/stop 之后重发 /api/chat/send 或自动执行工具，反转停止意图。
+      if (stopEpoch === streamEpoch) {
+        for (const run of autoConfirmQueue) run()
+        flushDeferredDirectSends(get)
+      }
       // 标题由后端 LLM 异步总结，稍后再刷一次会话列表让标题显示出来
       setTimeout(() => set((s) => ({ sessionsVersion: s.sessionsVersion + 1 })), 3000)
       // 刷新任务历史与最近使用（后端在 done 事件前已写入 SQLite）

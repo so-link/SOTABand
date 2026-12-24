@@ -19,6 +19,20 @@ try:  # 工作空间工具确认 TTL 与网关确认协议（core/chat_control/c
 except Exception:  # pragma: no cover - 导入异常时退回同源常量
     _CONFIRM_TTL_SECONDS = 900
 
+# 参数名里的路径强信号：按 _ 分段或词尾匹配 path/file/dir/folder/root 等
+_PATH_PARAM_NAME_RE = re.compile(
+    r"(?:^|_)(?:path|paths|file|files|dir|dirs|directory|folder"
+    r"|filepath|dirpath|outdir|indir|root)(?:$|_)"
+    r"|(?:path|filepath|dirpath)$"
+)
+# 逻辑标识 / 计数 / 枚举形态的参数名：即使 desc 里顺带提到路径或目录也不当路径参数
+_NON_PATH_PARAM_NAME_RE = re.compile(
+    r"_(?:id|ids|name|names|count|num|number|size|mode|type|format|seed|list)$"
+    r"|^(?:id|ids|name|names|mode|type|format|seed|n|count|req|request"
+    r"|query|keyword|keywords|provider|model)$"
+)
+_EXPLICIT_PATH_FORMATS = {"path", "file", "dir", "directory", "folder"}
+
 
 SYSTEM_PROMPT = """你是 SOTABand Engine 的交互 Agent，一个多智能体多模态智能处理引擎的对话入口。
 
@@ -197,6 +211,13 @@ class InteractiveAgent(BaseAgent):
                 if selected is None:
                     self._pending_agents[session_key] = pending_agent
                     yield {"event": "content", "data": {"text": "请回复编号或 Agent 名称来选择要使用的 Agent。"}}
+                    # 重选补发新卡：前端旧卡按 hasLaterMessage 保持禁用，新卡在当前最后一条消息上可点
+                    yield {
+                        "event": "card",
+                        "data": self._candidate_select_card(
+                            candidates, "请确认要使用的 Agent",
+                            f"找到 {len(candidates)} 个可能匹配的 Agent，请选择其中一个"),
+                    }
                     return
                 # 用户回复仅用于选 Agent，原请求文本才是给目标 Agent 的输入
                 async for ev in self._dispatch_to_agent(selected, pending_agent["request"], session_key,
@@ -222,17 +243,42 @@ class InteractiveAgent(BaseAgent):
         # ① 正在等待用户选择模式
         pending_mode = self._pending_modes.get(session_key)
         if pending_mode:
+            if content.strip().lower() in self._EXEC_CANCEL_WORDS:
+                self._pending_modes.pop(session_key, None)
+                yield {"event": "content", "data": {"text": "已取消本次模式选择。还需要我做什么？"}}
+                return
             selected_mode = self._resolve_mode_selection(content, pending_mode["modes"])
             if selected_mode is None:
+                if attachments:
+                    pending_mode["attachments"] = self._merge_attachments(
+                        pending_mode.get("attachments") or [], attachments
+                    )
                 self._pending_modes[session_key] = pending_mode
                 yield {"event": "content", "data": {"text": "请回复编号或模式名称来选择要使用的模式。"}}
+                yield {
+                    "event": "card",
+                    "data": self._mode_select_card(
+                        pending_mode["tool_name"], pending_mode["modes"]),
+                }
                 return
             self._pending_modes.pop(session_key, None)
             matched_tool = {"id": pending_mode["tool_id"], "name": pending_mode["tool_name"]}
             selected_mode_id = selected_mode["id"]
             selected_mode_name = selected_mode["name"] or selected_mode_id
+            # 本轮回复只是选模式（如 "predict"）：恢复首轮的提问与附件，
+            # 首轮已拖入的文件可直接填入路径参数，原话里的参数也不丢。
+            attachments = self._merge_attachments(
+                pending_mode.get("attachments") or [], attachments or []
+            )
+            dataset_paths = self._resolve_dataset_paths(attachments)
+            original_query = str(pending_mode.get("original_query") or "").strip()
+            cur_query = (content or "").strip()
+            if original_query and original_query != cur_query:
+                extract_query = f"{original_query}\n{cur_query}" if cur_query else original_query
+            else:
+                extract_query = cur_query or original_query
             params = await self._extract_params_for_mode(
-                content, matched_tool["id"], selected_mode_id, dataset_paths
+                extract_query, matched_tool["id"], selected_mode_id, dataset_paths
             )
             missing = await self._check_missing_params(matched_tool["id"], params, selected_mode_id)
             if missing:
@@ -293,12 +339,27 @@ class InteractiveAgent(BaseAgent):
                     return
             else:
                 # 多候选工具选择（无缓存参数，选完仍会走统一确认门后才执行）
-                self._pending_confirm.pop(session_key, None)
+                if content.strip().lower() in self._EXEC_CANCEL_WORDS:
+                    self._pending_confirm.pop(session_key, None)
+                    yield {"event": "content", "data": {"text": "已取消本次工具选择。还需要我做什么？"}}
+                    return
                 selected = self._resolve_tool_selection(content, pending_confirm["candidates"])
                 if selected is None:
+                    if attachments:
+                        pending_confirm["attachments"] = self._merge_attachments(
+                            pending_confirm.get("attachments") or [], attachments
+                        )
                     self._pending_confirm[session_key] = pending_confirm
                     yield {"event": "content", "data": {"text": "请回复编号或工具名称来选择要使用的工具。"}}
+                    pending_candidates = pending_confirm["candidates"]
+                    yield {
+                        "event": "card",
+                        "data": self._candidate_select_card(
+                            pending_candidates, "请确认要使用的工具",
+                            f"找到 {len(pending_candidates)} 个可能匹配的工具，请选择其中一个"),
+                    }
                     return
+                self._pending_confirm.pop(session_key, None)
                 matched_tool = selected
                 # 本次回复用于「选择工具」，不可再用作模式提示依据，
                 # 否则用户回复的编号（如 "1"）会被误判为模式编号，导致跳过模式选择。
@@ -309,30 +370,50 @@ class InteractiveAgent(BaseAgent):
                 original_query = pending_confirm.get("original_query")
                 if original_query:
                     content = original_query
+                # 首轮随消息拖入的附件一并恢复，后续路径参数可直接填充
+                attachments = self._merge_attachments(
+                    pending_confirm.get("attachments") or [], attachments or []
+                )
+                dataset_paths = self._resolve_dataset_paths(attachments)
 
         # ③ 正在收集参数
         elif self._pending_calls.get(session_key):
             pending = self._pending_calls[session_key]
-            if content.strip() in ("取消", "取消执行", "算了", "cancel"):
+            if content.strip().lower() in self._EXEC_CANCEL_WORDS:
                 self._pending_calls.pop(session_key, None)
                 yield {"event": "content", "data": {"text": f"已取消 **{pending['tool_name']}** 的执行。还需要我做什么？"}}
                 return
             target_param = pending["missing"][0]
             # 「请提供 source」这类场景，用户往往直接贴一张图/一个文件。
-            # 此时 content 为空，但附件本身就是要的答案（工具参数收的是本地路径），
-            # 直接把 file_id 解析成绝对路径，比让 LLM 从空文本里猜可靠得多。
-            attachment_path = "" if content.strip() else self._attachment_local_path(attachments)
+            # 附件只填当前缺失的路径类参数（按声明顺序，不覆盖已填参数），
+            # 绝不把文件路径塞给 model_type 等非路径参数，也不写入空串值。
+            attachment_params: dict = {}
+            if attachments:
+                new_paths = self._resolve_dataset_paths(attachments)
+                missing_path_names = [
+                    p["name"] for p in pending["missing"]
+                    if p.get("name") and self._is_path_param(p)
+                ]
+                for name, path in zip(missing_path_names, new_paths):
+                    if path and name not in pending["params"]:
+                        attachment_params[name] = path
+            answer_params = dict(attachment_params)
             try:
-                if attachment_path:
-                    answer_params = {target_param["name"]: attachment_path}
-                else:
-                    answer_params = await self._extract_answer_params(
+                if target_param["name"] not in attachment_params and content.strip():
+                    answer_params.update(await self._extract_answer_params(
                         content, pending["tool_id"], target_param
-                    )
+                    ))
             except ValueError as e:
                 # 类型校验失败（如 int 参数收到无法解析的文本）：
                 # 不写入参数、保持 pending 状态，提示用户重新输入该参数。
                 yield {"event": "content", "data": {"text": str(e)}}
+                return
+            if not answer_params and not content.strip():
+                # 空文本 + 附件，但本次没填进任何参数（如当前在问非路径参数）：
+                # 不写入空串，保持 pending 并提示直接输入该参数的值。
+                yield {"event": "content", "data": {
+                    "text": f"已收到附件，但当前还需要输入 **{target_param['name']}** ({target_param.get('desc', '')}) 的值，请直接回复该参数的值。"
+                }}
                 return
             pending["params"].update(answer_params)
             pending["missing"] = await self._check_missing_params(
@@ -364,17 +445,12 @@ class InteractiveAgent(BaseAgent):
                 candidates = agent_hit if isinstance(agent_hit, list) else [agent_hit]
                 if len(candidates) > 1:
                     # 多个 Agent 名称都可能匹配 → 请用户确认，不擅自选一个
-                    infos = [{"id": a.get("id", ""), "name": a.get("name", ""), "index": i}
-                             for i, a in enumerate(candidates, 1)]
                     yield {"event": "step", "data": {"id": "match_agent", "text": "找到多个候选 Agent，等待选择", "status": "done"}}
                     yield {
                         "event": "card",
-                        "data": {
-                            "type": "tool-confirm",
-                            "title": "请确认要使用的 Agent",
-                            "summary": f"找到 {len(candidates)} 个可能匹配的 Agent，请选择其中一个",
-                            "data": {"candidates": infos},
-                        },
+                        "data": self._candidate_select_card(
+                            candidates, "请确认要使用的 Agent",
+                            f"找到 {len(candidates)} 个可能匹配的 Agent，请选择其中一个"),
                     }
                     self._pending_agents[session_key] = {"candidates": candidates, "request": content}
                     return
@@ -400,21 +476,17 @@ class InteractiveAgent(BaseAgent):
 
         # 多个候选工具 → 请用户确认选择哪一个
         if not matched_tool and len(matched_tools) > 1:
-            self._pending_confirm[session_key] = {"candidates": matched_tools, "original_query": content}
-            # 构建候选列表展示
-            candidates_info = []
-            for i, t in enumerate(matched_tools, 1):
-                name = t.get("name", t.get("id", ""))
-                candidates_info.append({"id": t.get("id", ""), "name": name, "index": i})
+            self._pending_confirm[session_key] = {
+                "candidates": matched_tools,
+                "original_query": content,
+                "attachments": list(attachments or []),
+            }
             # 发确认卡片（卡片本身已提供候选列表与选择交互，不再额外发重复文本引导）
             yield {
                 "event": "card",
-                "data": {
-                    "type": "tool-confirm",
-                    "title": "请确认要使用的工具",
-                    "summary": f"找到 {len(matched_tools)} 个可能匹配的工具，请选择其中一个",
-                    "data": {"candidates": candidates_info},
-                },
+                "data": self._candidate_select_card(
+                    matched_tools, "请确认要使用的工具",
+                    f"找到 {len(matched_tools)} 个可能匹配的工具，请选择其中一个"),
             }
             yield {"event": "step", "data": {"id": "match_tool", "text": "找到多个候选工具，等待选择", "status": "done"}}
             return
@@ -478,26 +550,14 @@ class InteractiveAgent(BaseAgent):
                             "tool_id": matched_tool["id"],
                             "tool_name": matched_tool["name"],
                             "modes": modes,
+                            "original_query": content,
+                            "attachments": list(attachments or []),
                         }
                         # 与工具选择一致：发可点击的模式选择卡片 + 文本引导，
                         # 用户既可在输入框回复编号/名称，也可直接点击卡片选择。
-                        modes_info = [
-                            {
-                                "id": m.get("id", ""),
-                                "name": m.get("name", ""),
-                                "desc": m.get("desc", "") or "",
-                                "index": i,
-                            }
-                            for i, m in enumerate(modes, 1)
-                        ]
                         yield {
                             "event": "card",
-                            "data": {
-                                "type": "mode-selection",
-                                "title": f"「{matched_tool['name']}」支持以下模式",
-                                "summary": "请选择要使用的模式，可点击选择或回复编号",
-                                "data": {"modes": modes_info, "tool_name": matched_tool["name"]},
-                            },
+                            "data": self._mode_select_card(matched_tool["name"], modes),
                         }
                         options = "、".join(
                             f"{i}.{m['name']}" + (f"（{m['desc']}）" if m.get('desc') else "")
@@ -2348,17 +2408,34 @@ class InteractiveAgent(BaseAgent):
         if name in ("model", "base_model", "model_id", "vision_model"):
             return False
         # 服务商名是枚举值（deepseek / doubao / openai …），不是文件路径。
-        #
-        # 这是补丁不是根治：param_meta 没有「路径」类型，这里只能按参数名和
-        # 说明文字猜，说明里出现「图像 / 文件 / 目录」就会被误判。全仓还有
-        # 一批同类参数（req、n、dataset_name 等）靠下游的标量兜底侥幸跑通，
-        # 逐个加白名单只会越加越长。根治要给 param_meta 加显式类型，属于
-        # 规范变更，需先改文档再改代码。
         if name == "provider":
             return False
-        return (
-            any(kw in desc for kw in ("文件", "路径", "目录", "pdf", "图片", "图像", "csv", "文档"))
-            or "path" in ptype or "file" in ptype or "file" in name or "_path" in name
+        # param_meta 若显式声明了 format，直接以声明为准（根治方向：
+        # 让参数元数据带显式语义，而不是靠说明文字猜）。
+        fmt = (param.get("format", "") or "").lower()
+        if fmt:
+            return fmt in _EXPLICIT_PATH_FORMATS
+        # 非字符串标量（bool/int/float/number）不可能是文件路径；
+        # list/array 只有参数名明确是路径形态时才按路径参数处理（如 material_paths）。
+        if any(k in ptype for k in ("path", "file", "dir", "folder")):
+            return True
+        if ptype in ("bool", "boolean", "int", "integer", "float", "number"):
+            return False
+        if ptype in ("list", "array"):
+            return bool(_PATH_PARAM_NAME_RE.search(name)) and not _NON_PATH_PARAM_NAME_RE.search(name)
+        if ptype not in ("", "string", "str", "text"):
+            return False
+        if _NON_PATH_PARAM_NAME_RE.search(name):
+            return False
+        # 参数名强信号：image_path / file_path / data_path / model_dir / outdir / dir / file …
+        if _PATH_PARAM_NAME_RE.search(name):
+            return True
+        # 描述兜底：只认明确的路径语义表述，不再因为提到「图像/图片/文件/
+        # CSV/PDF/文档」等名词就当成路径参数（曾把 sample_ids「要生成图像
+        # 的样本 ID」误判为路径，用户答 c201 时被要求找文件或数据集）。
+        return any(
+            kw in desc
+            for kw in ("路径", "保存目录", "输出目录", "所在目录", "文件夹")
         )
 
     @staticmethod
@@ -2471,6 +2548,39 @@ class InteractiveAgent(BaseAgent):
             return missing
         except Exception:
             return []
+
+    @staticmethod
+    def _candidate_select_card(candidates: list[dict], title: str, summary: str) -> dict:
+        """多候选选择卡（工具/Agent 通用；不带 kind，不会触发 workspace-exec 自动确认）。"""
+        candidates_info = []
+        for i, t in enumerate(candidates or [], 1):
+            name = t.get("name", t.get("id", ""))
+            candidates_info.append({"id": t.get("id", ""), "name": name, "index": i})
+        return {
+            "type": "tool-confirm",
+            "title": title,
+            "summary": summary,
+            "data": {"candidates": candidates_info},
+        }
+
+    @staticmethod
+    def _mode_select_card(tool_name: str, modes: list[dict]) -> dict:
+        """模式选择卡（首次选模式与未识别重选补发共用）。"""
+        modes_info = [
+            {
+                "id": m.get("id", ""),
+                "name": m.get("name", ""),
+                "desc": m.get("desc", "") or "",
+                "index": i,
+            }
+            for i, m in enumerate(modes or [], 1)
+        ]
+        return {
+            "type": "mode-selection",
+            "title": f"「{tool_name}」支持以下模式",
+            "summary": "请选择要使用的模式，可点击选择或回复编号",
+            "data": {"modes": modes_info, "tool_name": tool_name},
+        }
 
     def _get_tool_modes(self, tool_id: str) -> list[dict]:
         """从 registry 读取工具的 modes 列表（空表示单模式工具）。
@@ -2694,6 +2804,37 @@ class InteractiveAgent(BaseAgent):
             if path is not None:
                 return str(path)
         return ""
+
+    @staticmethod
+    def _merge_attachments(*groups: list) -> list:
+        """合并多轮附件并去重（先历史后本轮），保持首次出现顺序。
+
+        去重凭证优先 fileId/file_id，其次 filePath/file_path，最后 fileName；
+        兼容 dict 与带属性的附件对象，避免重复拖同一文件时路径重复占位。
+        """
+        merged = []
+        seen = set()
+        for group in groups:
+            for att in group or []:
+                if isinstance(att, dict):
+                    fid = att.get("fileId") or att.get("file_id") or ""
+                    fpath = att.get("filePath") or att.get("file_path") or ""
+                    fname = att.get("fileName") or att.get("file_name") or ""
+                else:
+                    fid = getattr(att, "fileId", "") or getattr(att, "file_id", "") or ""
+                    fpath = getattr(att, "filePath", "") or getattr(att, "file_path", "") or ""
+                    fname = getattr(att, "fileName", "") or getattr(att, "file_name", "") or ""
+                if fid:
+                    key = ("fid", str(fid))
+                elif fpath:
+                    key = ("fpath", str(fpath))
+                else:
+                    key = ("fname", str(fname))
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(att)
+        return merged
 
     def _resolve_dataset_paths(self, attachments: list) -> list[str]:
         """从附件中解析真实文件路径（`_extract_params` 用它自动填路径类参数）。

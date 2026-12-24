@@ -804,8 +804,8 @@ function ToolConfirmCard({ cardId, title, summary, data, messageId }: {
   const handleSelect = (candidate: { id: string; name: string; index: number }) => {
     const label = `我选择第${candidate.index}个工具：${candidate.name}`
     if (messageId) markCardSelected(messageId, cardId, candidate.name)
-    // 发送选择消息，让后端识别并继续引导参数
-    sendDirectMessage(label)
+    // 发送选择消息，让后端识别并继续引导参数；忙窗入队若随后被取消，凭来源定位回滚本地 selected
+    sendDirectMessage(label, { messageId, cardId })
   }
 
   // 历史快照兜底禁用所需的"后面还有消息"判定（新数据一律走 selected 标记）
@@ -814,6 +814,8 @@ function ToolConfirmCard({ cardId, title, summary, data, messageId }: {
     const idx = s.messages.findIndex((m) => m.id === messageId)
     return idx >= 0 && idx < s.messages.length - 1
   })
+  // 徽标与按钮禁用只看终态语义（已选/已执行/已有后续消息），不含瞬态 isSending——
+  // busy ≠ expired：流尾忙窗内未作答的新卡仍显示候选数，忙窗内点击由 sendDirectMessage 排队补发。
   const disabled = answered || !!execStatus || hasLaterMessage
 
   return (
@@ -879,8 +881,8 @@ function ModeSelectionCard({ cardId, title, summary, data, messageId }: {
 
   const handleSelect = (mode: { name: string; index: number }) => {
     if (messageId) markCardSelected(messageId, cardId, mode.name)
-    // 发送选择消息（回复模式名称），由后端解析并继续
-    sendDirectMessage(mode.name)
+    // 发送选择消息（回复模式名称），由后端解析并继续；忙窗入队若被取消同样支持回滚
+    sendDirectMessage(mode.name, { messageId, cardId })
   }
 
   return (

@@ -5,7 +5,8 @@
 - ``POST /v1/chat/completions``（stream=True 走 SSE chunked，stream=False 走 JSON）
 - ``GET /v1/models``、``GET /health``
 
-响应脚本按「提示词包含关键字」匹配（见 ``frontend/e2e/fixtures/llm-script.json``）；
+响应脚本按「提示词包含关键字」匹配（见 ``tests/e2e/fixtures/llm-script.json``）：
+单条件用 ``match``，多子串同时命中用 ``all_match``（均支持 ``{{nonce}}`` 占位）；
 未命中时返回带 run nonce 的固定文本，用于证明对话内容确实被前端渲染。
 
 所有请求写入 JSONL 日志（Authorization / Cookie 脱敏），便于失败排查。
@@ -66,7 +67,10 @@ def _load_script(path: Path | None) -> None:
     data = json.loads(path.read_text(encoding="utf-8"))
     rules = data.get("rules") if isinstance(data, dict) else data
     if isinstance(rules, list):
-        _RULES = [rule for rule in rules if isinstance(rule, dict) and rule.get("match")]
+        _RULES = [
+            rule for rule in rules
+            if isinstance(rule, dict) and (rule.get("match") or rule.get("all_match"))
+        ]
     if isinstance(data, dict) and data.get("default"):
         _DEFAULT_RESPONSE = str(data["default"])
     for rule in _RULES:
@@ -96,13 +100,29 @@ def _select_response(messages: list) -> tuple[str, str | None, str]:
     text = _message_text(messages)
     for rule in _RULES:
         match = str(rule.get("match") or "")
+        all_match = [
+            str(item).replace("{{nonce}}", _NONCE)
+            for item in (rule.get("all_match") or [])
+            if str(item)
+        ]
         if match == "__default__":
             continue
-        if match and match in text:
-            response = str(rule.get("response") or "").replace("{{nonce}}", _NONCE)
-            repeat = int(rule.get("repeat") or 1)
-            reasoning = str(rule.get("reasoning") or "").replace("{{nonce}}", _NONCE)
-            return response * max(1, repeat), match, reasoning
+        if all_match:
+            if not all(item in text for item in all_match):
+                continue
+            label = " & ".join(all_match)
+        elif match and match in text:
+            label = match
+        else:
+            continue
+        response = str(rule.get("response") or "").replace("{{nonce}}", _NONCE)
+        repeat = int(rule.get("repeat") or 1)
+        reasoning = str(rule.get("reasoning") or "").replace("{{nonce}}", _NONCE)
+        # 模拟模型延迟（如首轮 done 后的会话标题总结耗时），用于验证忙态窗口
+        delay_ms = int(rule.get("delay_ms") or 0)
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+        return response * max(1, repeat), label, reasoning
     response = _DEFAULT_RESPONSE.replace("{{nonce}}", _NONCE)
     return response, None, ""
 
