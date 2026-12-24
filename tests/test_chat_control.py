@@ -180,7 +180,7 @@ def test_run_tool_confirmed_flag_bypasses_second_confirm():
     calls = []
 
     async def _fake_run_tool(args, ctx):
-        calls.append((args.tool_id, args.params))
+        calls.append((args.tool_id, args.params, getattr(args, "run", None)))
         return {"status": "success", "output_format": "text", "message": "ok", "data": {}}
 
     # monkeypatch 无法替换「模块内直接引用」的名称，这里直接改注册表登记的
@@ -201,13 +201,24 @@ def test_run_tool_confirmed_flag_bypasses_second_confirm():
             owner="alice", session_id="u-rt"))
         assert r2["status"] == "ok", r2
         assert calls and calls[0][0] == "any-tool"
+        assert calls[0][2] is None
+
+        # 内部字段 run（本次调用运行标识）原样传进 handler
+        r3 = run_coro(gateway.platform_call(
+            "run_tool", {"tool_id": "any-tool", "params": {"a": 1},
+                         "confirmed": True, "run": "r-abc"},
+            owner="alice", session_id="u-rt"))
+        assert r3["status"] == "ok", r3
+        assert calls[-1][2] == "r-abc"
     finally:
         tool.handler = original_handler
 
-    # LLM 可见 schema 里不能暴露 confirmed
+    # LLM 可见 schema 里不能暴露 confirmed / run
     for s in reg.schemas():
         if s["function"]["name"] == "run_tool":
-            assert "confirmed" not in (s["function"]["parameters"].get("properties") or {})
+            props = s["function"]["parameters"].get("properties") or {}
+            assert "confirmed" not in props
+            assert "run" not in props
 
 
 def test_read_tool_never_creates_pending():

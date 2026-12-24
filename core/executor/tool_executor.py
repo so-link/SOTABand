@@ -563,6 +563,7 @@ class ToolExecutor:
         code: str | None = None,
         *,
         _ticket=None,
+        run_id: str | None = None,
     ) -> dict:
         """异步执行工具。
 
@@ -630,6 +631,10 @@ class ToolExecutor:
         proc = None
         try:
             _env, _cwd = cls._launch_env_cwd()
+            # 本次调用运行标识（交互层 call_tool 生成）：机器人工具用它把实时
+            # 进度写到独立文件，避免并发运行互相覆盖/串台（见 robot_routes.py）。
+            if run_id:
+                _env["SOTABAND_RUN_ID"] = str(run_id)
             if permit:
                 _env["SOTABAND_AGENT_ID"] = permit[4]["caller_agent_id"]
                 _env["SOTABAND_TOOL_CONTEXT"] = json.dumps(permit[4])

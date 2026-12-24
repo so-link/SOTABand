@@ -25,7 +25,8 @@ def _agent(bus=None, direct_result=None, direct_exc=None):
     if bus is not None:
         agent._bus = bus
 
-    async def fake_call_tool(tool_id, params=None):
+    async def fake_call_tool(tool_id, params=None, run_id=None):
+        agent.last_direct_run_id = run_id
         if direct_exc:
             raise direct_exc
         return direct_result
@@ -102,3 +103,71 @@ async def test_no_bus_direct_exception_becomes_failed():
     agent = _agent(direct_exc=RuntimeError("boom"))
     out = await agent.run_tool("t", {}, CTX)
     assert out["status"] == "failed" and "boom" in out["message"]
+
+
+@pytest.mark.asyncio
+async def test_error_receipt_keeps_detail():
+    detail = {"text": "{\"steps\": []}"}
+    bus = _Bus(receipt={"status": "error", "error": "执行失败: x", "detail": detail})
+    agent = _agent(bus=bus)
+    out = await agent.run_tool("t", {}, CTX)
+    assert out == {"status": "failed", "message": "执行失败: x", "detail": detail}
+
+
+@pytest.mark.asyncio
+async def test_failure_with_detail_emits_result_card():
+    agent = _agent()
+
+    async def fake_run_tool(tool_id, params, ctx=None, run=None):
+        return {"status": "failed", "message": "执行失败: x",
+                "detail": {"text": "{\"steps\": []}"}}
+
+    agent.run_tool = fake_run_tool
+    tool = {"id": "ptz-closed-loop-control", "name": "云台控制"}
+    events = [e async for e in agent._execute_and_reply(CTX, tool, {}, {})]
+    cards = [e for e in events if e["event"] == "card"]
+    assert len(cards) == 1
+    card = cards[0]["data"]
+    assert card["type"] == "result-summary"
+    assert card["data"]["tool_id"] == "ptz-closed-loop-control"
+    assert card["data"]["result"]["status"] == "failed"
+    assert card["data"]["result"]["data"] == {"text": "{\"steps\": []}"}
+    errs = [e for e in events if e["event"] == "error"]
+    assert errs and errs[0]["data"]["message"] == "执行失败: x"
+
+
+@pytest.mark.asyncio
+async def test_run_id_passed_to_run_tool_and_direct_call():
+    bus = _Bus(receipt={"status": "ok", "result": {"status": "success"}})
+    agent = _agent(bus=bus)
+    await agent.run_tool("calc-square", {"n": 5}, CTX, run="r-abc")
+    assert bus.calls[0]["args"] == {"tool_id": "calc-square", "params": {"n": 5},
+                                    "confirmed": True, "run": "r-abc"}
+
+    agent2 = _agent(direct_result={"status": "success"})
+    await agent2.run_tool("t", {}, CTX, run="r-def")
+    assert agent2.last_direct_run_id == "r-def"
+
+
+@pytest.mark.asyncio
+async def test_execute_and_reply_emits_run_and_passes_to_run_tool():
+    agent = _agent()
+    seen = {}
+
+    async def fake_run_tool(tool_id, params, ctx=None, run=None):
+        seen["tool_id"] = tool_id
+        seen["run"] = run
+        return {"status": "success", "output_format": "file", "message": "ok", "data": {}}
+
+    agent.run_tool = fake_run_tool
+    tool = {"id": "ptz-closed-loop-control", "name": "云台控制"}
+    events = [e async for e in agent._execute_and_reply(CTX, tool, {}, {})]
+    steps = [e["data"] for e in events
+             if e["event"] == "step" and e["data"].get("id") == "call_tool"]
+    running = next(s for s in steps if s["status"] == "running")
+    run = running.get("run")
+    assert isinstance(run, str) and len(run) == 32
+    assert running.get("tool") == "ptz-closed-loop-control"
+    assert seen["tool_id"] == "ptz-closed-loop-control"
+    assert seen["run"] == run
+    assert all(s.get("run") == run for s in steps)

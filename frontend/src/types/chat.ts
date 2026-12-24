@@ -36,6 +36,10 @@ export interface ChatStep {
   id: string
   text: string
   status: 'running' | 'done' | 'error'
+  /** 工具调用步骤对应的工具 id（仅 call_tool 步骤有，用于前端只给机器人工具显示实时进度） */
+  tool?: string
+  /** 本次调用的运行标识（仅 call_tool 步骤有；机器人工具实时进度按它隔离/过滤） */
+  run?: string
   /** running 开始时间戳（ms），用于计算耗时 */
   startedAt?: number
   /** done/error 时的耗时（ms） */

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
 import type { ChatStep, Message } from '@/types/chat'
 import { InlineCard } from './InlineCard'
@@ -8,28 +9,56 @@ interface MessageBubbleProps {
   message: Message
 }
 
+/** 机器人分步工具运行中的实时进度（轮询后端只读接口，按本次运行标识隔离；步骤结束后自动停止）。 */
+function RobotLiveProgress({ run }: { run: string }) {
+  const [text, setText] = useState('')
+  useEffect(() => {
+    let stopped = false
+    setText('')
+    const load = async () => {
+      try {
+        const res = await fetch(`/api/robot/progress?limit=5&run=${encodeURIComponent(run)}`)
+        if (!res.ok) return
+        const data: unknown = await res.json()
+        const obj = (data && typeof data === 'object') ? (data as Record<string, unknown>) : {}
+        const items = Array.isArray(obj.progress) ? (obj.progress as Array<Record<string, unknown>>) : []
+        const last = items[items.length - 1]
+        if (!stopped && last && typeof last.text === 'string') setText(last.text)
+      } catch { /* ignore */ }
+    }
+    void load()
+    const timer = window.setInterval(() => { void load() }, 800)
+    return () => { stopped = true; window.clearInterval(timer) }
+  }, [run])
+  if (!text) return null
+  return <div className="text-[11px] text-maia-accent pl-6 break-all">实时：{text}</div>
+}
+
 function StepTimeline({ steps }: { steps: ChatStep[] }) {
   return (
     <div className="rounded-lg border border-maia-border bg-maia-bg/50 px-3 py-2 space-y-1.5">
       <div className="text-[11px] uppercase tracking-wide text-maia-text-muted">工作流程</div>
       {steps.map((s) => (
-        <div key={s.id} className="flex items-center gap-2 text-[12px]">
-          <span className={cn(
-            'inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px]',
-            s.status === 'done' && 'bg-maia-success/20 text-maia-success',
-            s.status === 'error' && 'bg-maia-danger/20 text-maia-danger',
-            s.status === 'running' && 'bg-maia-accent/20 text-maia-accent animate-pulse',
-          )}>
-            {s.status === 'done' ? '✓' : s.status === 'error' ? '✕' : '•'}
-          </span>
-          <span className={cn(s.status === 'done' ? 'text-maia-text-muted' : 'text-maia-text')}>
-            {s.text}
-          </span>
-          {s.durationMs !== undefined && (
-            <span className="text-[11px] text-maia-text-muted tabular-nums">
-              {s.durationMs < 1000 ? `${s.durationMs}ms` : `${(s.durationMs / 1000).toFixed(1)}s`}
+        <div key={s.id}>
+          <div className="flex items-center gap-2 text-[12px]">
+            <span className={cn(
+              'inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px]',
+              s.status === 'done' && 'bg-maia-success/20 text-maia-success',
+              s.status === 'error' && 'bg-maia-danger/20 text-maia-danger',
+              s.status === 'running' && 'bg-maia-accent/20 text-maia-accent animate-pulse',
+            )}>
+              {s.status === 'done' ? '✓' : s.status === 'error' ? '✕' : '•'}
             </span>
-          )}
+            <span className={cn(s.status === 'done' ? 'text-maia-text-muted' : 'text-maia-text')}>
+              {s.text}
+            </span>
+            {s.durationMs !== undefined && (
+              <span className="text-[11px] text-maia-text-muted tabular-nums">
+                {s.durationMs < 1000 ? `${s.durationMs}ms` : `${(s.durationMs / 1000).toFixed(1)}s`}
+              </span>
+            )}
+          </div>
+          {s.status === 'running' && s.tool === 'ptz-closed-loop-control' && s.run && <RobotLiveProgress run={s.run} />}
         </div>
       ))}
     </div>

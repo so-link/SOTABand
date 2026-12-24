@@ -191,7 +191,10 @@ async def execute_read(name: str, clean: dict, tool, *, owner: str,
                      result=result, error=str(result.get("error", "")) if failed else "",
                      duration_ms=ms)
         if failed:
-            return {"status": "error", "tool": name, "error": result["error"]}
+            out = {"status": "error", "tool": name, "error": result["error"]}
+            if result.get("detail") is not None:
+                out["detail"] = result.get("detail")
+            return out
         return {"status": "ok", "tool": name, "result": result}
     except Exception as e:
         ms = int((time.time() - started) * 1000)

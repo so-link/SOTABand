@@ -564,11 +564,16 @@ class InteractiveAgent(BaseAgent):
                                                owner=owner, tool=_tool_name,
                                                args=params, status="confirmed")
 
-            # 执行步骤提示：工具可能耗时较长，用 step 事件告知用户正在执行
-            yield {"event": "step", "data": {"id": "call_tool", "text": f"正在执行工具「{_tool_name}」", "status": "running"}}
+            # 执行步骤提示：工具可能耗时较长，用 step 事件告知用户正在执行。
+            # run 是本次调用的运行标识：随 step 事件下发前端，并经平台透传给
+            # 工具子进程环境变量 SOTABAND_RUN_ID，机器人工具据此把实时进度写到
+            # 独立文件（progress-<run>.jsonl），前端按 run 过滤，避免并发串台。
+            run = uuid.uuid4().hex
+            yield {"event": "step", "data": {"id": "call_tool", "text": f"正在执行工具「{_tool_name}」", "status": "running", "tool": matched_tool.get("id"), "run": run}}
             _exec_started = time.time()
             tool_result = await self._exec_via_gateway(
-                matched_tool["id"], params, ctx, session_key, confirmed=exec_confirmed)
+                matched_tool["id"], params, ctx, session_key, confirmed=exec_confirmed,
+                run=run)
             _exec_ms = int((time.time() - _exec_started) * 1000)
             await self._audit_workspace_op(
                 op_id=exec_op_id, session_key=session_key, owner=owner,
@@ -587,7 +592,7 @@ class InteractiveAgent(BaseAgent):
                 # 执行出现两张内容重复的结果卡。结果卡先于 LLM 解析下发。
                 _ok = tool_result.get("status") == "success"
                 _name = matched_tool.get("name", matched_tool.get("id", ""))
-                yield {"event": "step", "data": {"id": "call_tool", "text": f"工具「{_name}」执行{'完成' if _ok else '失败'}", "status": "done" if _ok else "error"}}
+                yield {"event": "step", "data": {"id": "call_tool", "text": f"工具「{_name}」执行{'完成' if _ok else '失败'}", "status": "done" if _ok else "error", "tool": matched_tool.get("id"), "run": run}}
                 # 检测工具执行过程中是否注册了新数据集
                 registered_dataset_id = None
                 try:
@@ -655,7 +660,7 @@ class InteractiveAgent(BaseAgent):
                     return
             else:
                 tool_failed = True
-                yield {"event": "step", "data": {"id": "call_tool", "text": f"工具「{_tool_name}」执行失败", "status": "error"}}
+                yield {"event": "step", "data": {"id": "call_tool", "text": f"工具「{_tool_name}」执行失败", "status": "error", "tool": matched_tool.get("id"), "run": run}}
                 yield {
                     "event": "card",
                     "data": {
@@ -1146,22 +1151,31 @@ class InteractiveAgent(BaseAgent):
 
     async def _exec_via_gateway(self, tool_id: str, params: dict,
                                 ctx: AgentContext, session_key: str,
-                                confirmed: bool = False) -> dict:
+                                confirmed: bool = False,
+                                run: str | None = None) -> dict:
         """经平台网关 run_tool 执行工具，返回 ToolExecutor 同构结果。
 
         所有工作空间工具执行（工具匹配直执行 / 候选确认 / 参数补全 /
         LLM tool_call）最终都收敛到这里：一张确认卡、一条审计流水、
         一个执行入口。
+
+        run 是本次调用的运行标识（可选）：随 run_tool 参数经平台透传到工具
+        子进程环境变量 SOTABAND_RUN_ID，机器人工具实时进度按运行隔离。
         """
         if self._bus is None:
             # 无总线（进程内调试/单测）时退回直接执行
             try:
                 from core.executor.tool_executor import ToolExecutor
-                return await ToolExecutor.execute(tool_id=tool_id, params=params, timeout=None)
+                return await ToolExecutor.execute(tool_id=tool_id, params=params,
+                                                  timeout=None, run_id=run)
             except Exception as e:  # noqa: BLE001
                 return {"status": "failed", "message": f"工具执行异常: {str(e)[:300]}"}
+        run_args = {"tool_id": tool_id, "params": params,
+                    "confirmed": bool(confirmed)}
+        if run:
+            run_args["run"] = run
         receipt = await self._bus.platform_call(
-            "run_tool", {"tool_id": tool_id, "params": params, "confirmed": bool(confirmed)},
+            "run_tool", run_args,
             session_id=ctx.session_id or session_key,
             user_id=ctx.user_id or "default",
         )
@@ -1170,8 +1184,13 @@ class InteractiveAgent(BaseAgent):
             return {"status": "error", "error": "等待用户确认后执行"}
         if receipt.get("status") == "ok":
             return receipt.get("result") or {}
-        return {"status": "failed", "message": str(receipt.get("error") or "工具执行失败"),
-                "data": {}}
+        failed = {"status": "failed",
+                  "message": str(receipt.get("error") or "工具执行失败"),
+                  "data": {}}
+        if isinstance(receipt.get("detail"), dict):
+            # 工具失败时带回其结果数据（结果卡上可展开安全门 / 执行详情）
+            failed["data"] = receipt.get("detail")
+        return failed
 
     async def _run_platform_tool(self, tc: dict, ctx: AgentContext, session_key: str) -> dict:
         """执行单个平台工具调用，返回结构化结果（不抛异常）。
@@ -2118,6 +2137,23 @@ class InteractiveAgent(BaseAgent):
         ptype = (param.get("type", "string") or "").lower()
         name = param.get("name", "")
 
+        if tool_id == "ptz-closed-loop-control":
+            if name == "action":
+                return {"action": self._normalize_ptz_action(val)}
+            if name == "direction":
+                return {"direction": self._normalize_ptz_direction(val, str(param.get("desc") or ""))}
+            if name == "position_axes":
+                return self._parse_position_axes(val)
+            if name == "type":
+                t = val.strip().lower()
+                t = {"点": "point", "点测温": "point", "1": "point",
+                     "区域": "region", "区域测温": "region", "2": "region"}.get(t, t)
+                if t not in ("point", "region"):
+                    raise ValueError("测温类型只能填 point（点测温）或 region（区域测温）")
+                return {"type": t}
+            if name == "points":
+                return {"points": self._parse_thermal_points(val)}
+
         if "int" in ptype or "float" in ptype:
             num = self._coerce_number(val, want_float="float" in ptype)
             if num is None:
@@ -2449,7 +2485,11 @@ class InteractiveAgent(BaseAgent):
             return None
 
     async def _check_missing_params(self, tool_id: str, current_params: dict, mode: str = None) -> list[str]:
-        """返回缺失的必填参数名列表（支持按 mode 过滤）"""
+        """返回缺失的必填参数名列表（支持按 mode 过滤）。
+
+        另对机器人云台工具的「按参数操作」做条件必填检查：动作未选、定位没给目标、
+        转动/变焦没给方向、测温没给类型或坐标时，先追问用户，不带着空参数去执行。
+        """
         try:
             from core.resource.registry.tool_registry import ToolRegistry
             reg = ToolRegistry()
@@ -2457,6 +2497,7 @@ class InteractiveAgent(BaseAgent):
             if not entry:
                 return []
             param_meta = entry.get("param_meta", [])
+            self._normalize_robot_params(tool_id, current_params, mode)
             missing = []
             for p in param_meta:
                 # 排除 "mode" 分发参数（由模式选择流程处理，不参与普通参数引导）
@@ -2468,9 +2509,181 @@ class InteractiveAgent(BaseAgent):
                     continue
                 if p.get("required") and p.get("name") not in current_params:
                     missing.append(p)
+            missing = self._robot_conditional_missing(tool_id, current_params, mode, param_meta) + missing
             return missing
         except Exception:
             return []
+
+    # ── 机器人云台工具（ptz-closed-loop-control）按参数操作的条件参数引导 ──
+    # 临时交互层规则（2026-12-22）：仅做中文/数字别名归一与条件追问，不是参数权威；
+    # 权威校验在 resources/tools/_robot/actions.py，动作适配规则稳定后合并/删除本段。
+
+    _PTZ_ACTIONS = ("position", "move", "zoom", "center", "stop", "photo", "thermal")
+    _PTZ_ACTION_ALIASES = {
+        "1": "position", "定位": "position", "绝对定位": "position", "position": "position",
+        "2": "move", "转动": "move", "短时转动": "move", "方向短时转动": "move", "move": "move",
+        "3": "zoom", "变焦": "zoom", "连续变焦": "zoom", "zoom": "zoom",
+        "4": "center", "回中": "center", "云台回中": "center", "center": "center",
+        "5": "stop", "停止": "stop", "停止云台": "stop", "stop": "stop",
+        "6": "photo", "拍照": "photo", "photo": "photo",
+        "7": "thermal", "测温": "thermal", "单次测温": "thermal", "thermal": "thermal",
+    }
+    _PTZ_DIRECTION_ALIASES = {
+        "up": "up", "上": "up", "向上": "up",
+        "down": "down", "下": "down", "向下": "down",
+        "left": "left", "左": "left", "向左": "left",
+        "right": "right", "右": "right", "向右": "right",
+        "in": "in", "拉近": "in", "放大": "in",
+        "out": "out", "拉远": "out", "缩小": "out",
+        "stop": "stop", "停": "stop", "停止": "stop",
+    }
+
+    def _normalize_ptz_action(self, raw) -> str:
+        key = str(raw).strip().lower()
+        action = self._PTZ_ACTION_ALIASES.get(key)
+        if not action:
+            raise ValueError(
+                "action 只能填：1.定位(position) / 2.短时转动(move) / 3.变焦(zoom) / "
+                "4.回中(center) / 5.停止云台(stop) / 6.拍照(photo) / 7.单次测温(thermal)"
+            )
+        return action
+
+    def _normalize_ptz_direction(self, raw, desc: str = "") -> str:
+        key = str(raw).strip().lower()
+        v = self._PTZ_DIRECTION_ALIASES.get(key)
+        if not v:
+            raise ValueError(
+                "方向只能填：up/down/left/right（或 上/下/左/右）或 in/out/stop（或 拉近/拉远/停止）"
+            )
+        text = (desc or "").lower()
+        if "变焦" in (desc or "") or "zoom" in text:
+            if v not in ("in", "out", "stop"):
+                raise ValueError("变焦方向只能填 in（拉近）/ out（拉远）/ stop（停止）")
+        elif "转动" in (desc or "") or "move" in text:
+            if v not in ("up", "down", "left", "right"):
+                raise ValueError("转动方向只能填 up（上）/ down（下）/ left（左）/ right（右）")
+        return v
+
+    def _normalize_robot_params(self, tool_id: str, params: dict, mode: str | None) -> None:
+        if tool_id != "ptz-closed-loop-control" or mode != "operate" or not isinstance(params, dict):
+            return
+        if isinstance(params.get("action"), str):
+            try:
+                params["action"] = self._normalize_ptz_action(params["action"])
+            except ValueError:
+                pass
+        if isinstance(params.get("direction"), str):
+            action = params.get("action")
+            try:
+                if action in ("move", "zoom"):
+                    params["direction"] = self._normalize_ptz_direction(
+                        params["direction"], "变焦" if action == "zoom" else "转动")
+            except ValueError:
+                pass
+        if isinstance(params.get("type"), str):
+            t = params["type"].strip().lower()
+            params["type"] = {"点": "point", "点测温": "point", "1": "point",
+                              "区域": "region", "区域测温": "region", "2": "region"}.get(t, t)
+
+    def _robot_conditional_missing(self, tool_id: str, params: dict, mode: str | None,
+                                   param_meta: list) -> list:
+        if tool_id != "ptz-closed-loop-control" or mode != "operate":
+            return []
+        by_name = {p.get("name"): p for p in param_meta
+                   if isinstance(p, dict) and p.get("name")}
+        action = params.get("action")
+        if action not in self._PTZ_ACTIONS:
+            p = dict(by_name.get("action") or {"name": "action", "type": "string"})
+            p["name"] = "action"
+            p["desc"] = ("操作类型：1.定位(position) / 2.短时转动(move) / 3.变焦(zoom) / "
+                         "4.回中(center) / 5.停止云台(stop) / 6.拍照(photo) / 7.单次测温(thermal)")
+            return [p]
+        missing = []
+        if action == "position":
+            if not any(params.get(k) not in (None, "")
+                       for k in ("pan_deg", "tilt_deg", "zoom")):
+                missing.append({
+                    "name": "position_axes", "type": "string",
+                    "desc": ("定位目标：pan_deg（水平 0–360）/ tilt_deg（俯仰 -90–90）/ "
+                             "zoom（倍率 1–32）至少填一个，可一次写多个，如：pan_deg=30 tilt_deg=-10"),
+                })
+        elif action == "move":
+            if params.get("direction") not in ("up", "down", "left", "right"):
+                p = dict(by_name.get("direction") or {"name": "direction", "type": "string"})
+                p["name"] = "direction"
+                p["desc"] = "转动方向：up（上）/ down（下）/ left（左）/ right（右）"
+                missing.append(p)
+        elif action == "zoom":
+            if params.get("direction") not in ("in", "out", "stop"):
+                p = dict(by_name.get("direction") or {"name": "direction", "type": "string"})
+                p["name"] = "direction"
+                p["desc"] = "变焦方向：in（拉近）/ out（拉远）/ stop（停止变焦）"
+                missing.append(p)
+        elif action == "thermal":
+            if params.get("type") not in ("point", "region"):
+                p = dict(by_name.get("type") or {"name": "type", "type": "string"})
+                p["name"] = "type"
+                p["desc"] = "测温类型：point（点测温）/ region（区域测温）"
+                missing.append(p)
+            if params.get("points") in (None, "", []):
+                p = dict(by_name.get("points") or {"name": "points", "type": "list"})
+                p["name"] = "points"
+                p["desc"] = "测温坐标（0–1000 整数）：point 填 [x, y]，region 填 [x1, y1, x2, y2]"
+                missing.append(p)
+        return missing
+
+    def _parse_position_axes(self, raw: str) -> dict:
+        text = str(raw).strip()
+        found: dict = {}
+        for key, pattern in (
+            ("pan_deg", r"(?:水平角?|pan_deg|pan|p)\s*[=:：]?\s*(-?\d+(?:\.\d+)?)"),
+            ("tilt_deg", r"(?:俯仰角?|tilt_deg|tilt|t)\s*[=:：]?\s*(-?\d+(?:\.\d+)?)"),
+            ("zoom", r"(?:倍率|变焦|zoom|z)\s*[=:：]?\s*(-?\d+(?:\.\d+)?)"),
+        ):
+            m = re.search(pattern, text, flags=re.IGNORECASE)
+            if m:
+                found[key] = float(m.group(1))
+        if not found:
+            try:
+                obj = json.loads(text)
+            except (ValueError, TypeError):
+                obj = None
+            if isinstance(obj, dict):
+                key_map = {"pan": "pan_deg", "p": "pan_deg", "pan_deg": "pan_deg",
+                           "tilt": "tilt_deg", "t": "tilt_deg", "tilt_deg": "tilt_deg",
+                           "zoom": "zoom", "z": "zoom"}
+                for k, v in obj.items():
+                    key = key_map.get(str(k).lower())
+                    if key and isinstance(v, (int, float)) and not isinstance(v, bool):
+                        found[key] = float(v)
+        if not found:
+            raise ValueError("定位目标请至少填一个，例如：pan_deg=30 tilt_deg=-10 或 zoom=2")
+        if "pan_deg" in found and not (0 <= found["pan_deg"] <= 360):
+            raise ValueError("pan_deg（水平角）必须在 0–360 度之间")
+        if "tilt_deg" in found and not (-90 <= found["tilt_deg"] <= 90):
+            raise ValueError("tilt_deg（俯仰角）必须在 -90–90 度之间")
+        if "zoom" in found and not (1 <= found["zoom"] <= 32):
+            raise ValueError("zoom（倍率）必须在 1–32 之间")
+        return found
+
+    def _parse_thermal_points(self, raw: str) -> list:
+        text = str(raw).strip()
+        try:
+            obj = json.loads(text)
+        except (ValueError, TypeError):
+            nums = re.findall(r"-?\d+(?:\.\d+)?", text)
+            obj = [float(x) for x in nums] if nums else None
+        if not isinstance(obj, list):
+            raise ValueError("测温坐标格式：点测温 [x, y]，区域测温 [x1, y1, x2, y2]（0–1000 整数）")
+        try:
+            nums = [int(float(x)) for x in obj]
+        except (TypeError, ValueError):
+            raise ValueError("测温坐标必须是整数")
+        if len(nums) not in (2, 4):
+            raise ValueError("测温坐标格式：点测温 [x, y]，区域测温 [x1, y1, x2, y2]")
+        if any(n < 0 or n > 1000 for n in nums):
+            raise ValueError("测温坐标必须在 0–1000 之间")
+        return nums
 
     def _get_tool_modes(self, tool_id: str) -> list[dict]:
         """从 registry 读取工具的 modes 列表（空表示单模式工具）。
