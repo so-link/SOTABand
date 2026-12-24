@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-18T04:20:58+00:00",
+  "generated_at": "2026-12-23T09:01:08+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 185,
+  "count": 188,
   "routes": [
     {
       "key": "GET /",
@@ -1235,6 +1235,36 @@
       ],
       "summary": "Get Model",
       "operation_id": "get_model_api_model__model_id__get"
+    },
+    {
+      "key": "GET /api/robot/progress",
+      "method": "GET",
+      "path": "/api/robot/progress",
+      "tags": [
+        "robot"
+      ],
+      "summary": "Robot Progress",
+      "operation_id": "robot_progress_api_robot_progress_get"
+    },
+    {
+      "key": "GET /api/robot/records",
+      "method": "GET",
+      "path": "/api/robot/records",
+      "tags": [
+        "robot"
+      ],
+      "summary": "Robot Records",
+      "operation_id": "robot_records_api_robot_records_get"
+    },
+    {
+      "key": "GET /api/robot/records/{request_id}",
+      "method": "GET",
+      "path": "/api/robot/records/{request_id}",
+      "tags": [
+        "robot"
+      ],
+      "summary": "Robot Record Detail",
+      "operation_id": "robot_record_detail_api_robot_records__request_id__get"
     },
     {
       "key": "GET /api/schemes",

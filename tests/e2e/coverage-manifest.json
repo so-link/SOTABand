@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-18T04:20:58+00:00",
+  "generated_at": "2026-12-23T09:01:08+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -720,6 +720,36 @@
       "tags": [
         "model",
         "model"
+      ]
+    },
+    "GET /api/robot/progress": {
+      "mode": "uncovered",
+      "spec": "",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/robot/progress",
+      "tags": [
+        "robot"
+      ]
+    },
+    "GET /api/robot/records": {
+      "mode": "uncovered",
+      "spec": "",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/robot/records",
+      "tags": [
+        "robot"
+      ]
+    },
+    "GET /api/robot/records/{request_id}": {
+      "mode": "uncovered",
+      "spec": "",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/robot/records/{request_id}",
+      "tags": [
+        "robot"
       ]
     },
     "GET /api/schemes": {
