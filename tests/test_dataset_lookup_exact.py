@@ -296,6 +296,13 @@ def test_path_param_detection_ignores_object_nouns_and_non_string_types():
                              "desc": "本地源码目录"}) is True
     assert A._is_path_param({"name": "dir", "type": "string",
                              "desc": "目标文件夹路径"}) is True
+    # file_/dir_ 强路径前缀不被 _list$ 后缀误杀
+    assert A._is_path_param({"name": "file_list", "type": "list",
+                             "desc": "输入文件路径列表"}) is True
+    assert A._is_path_param({"name": "dir_list", "type": "string",
+                             "desc": "目录路径列表"}) is True
+    assert A._is_path_param({"name": "item_list", "type": "list",
+                             "desc": "条目列表"}) is False
 
     # 显式 format 元数据优先于启发式
     assert A._is_path_param({"name": "x", "type": "string", "format": "path",

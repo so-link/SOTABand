@@ -60,6 +60,39 @@
       "response": "E2E慢窗口标题"
     },
     {
+      "all_match": ["你是工具匹配器", "E2EAM_AUTO0_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-auto0-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_AUTO0_{{nonce}}"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_AUTO1_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-auto1-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_AUTO1_{{nonce}}"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_WX_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-wx-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_WX_{{nonce}}"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_ADDWS_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-add1-{{nonce}}\", \"e2e-am-add2-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["你是会话标题生成器", "E2EAM_ADDWS_{{nonce}}"],
+      "delay_ms": 1800,
+      "response": "E2E仓库工具标题"
+    },
+    {
       "all_match": ["你是工具匹配器", "E2EAM_MQ_{{nonce}}"],
       "response": "{\"matched_tool_ids\": [\"e2e-am-q-{{nonce}}\"], \"need_new_tool\": false}"
     },

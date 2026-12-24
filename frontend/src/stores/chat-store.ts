@@ -59,6 +59,8 @@ interface ChatState {
   deleteSession: (sessionId: string) => Promise<void>
   /** 平台确认卡：确认/取消待执行操作，结果卡追加到同一消息 */
   resolvePlatformOp: (messageId: string, cardId: string, action: 'confirm' | 'cancel') => Promise<void>
+  /** 工作空间工具执行确认卡（workspace-exec）：幂等确认/取消（同步占位 + op_id 去重，auto/手点不重复） */
+  resolveWorkspaceExecOp: (messageId: string, cardId: string, action: 'confirm' | 'cancel') => Promise<void>
   /** 工具选择/执行确认卡：点选后回写 selected 标记，按钮即刻失效防止重复选择 */
   markCardSelected: (messageId: string, cardId: string, label: string) => void
   /** 长任务终态：写进 task-progress 卡 data，由 markExecCardStatus 统一回灌确认卡 */
@@ -251,10 +253,31 @@ async function replayPlatformCards(sessionId: string): Promise<void> {
   } catch { /* 回放失败保持快照展示 */ }
 }
 
-// 流式忙线尾段（如首轮 done 后标题总结期间 isSending 仍为 true）收到的卡片/程序直发消息暂存队列。
-// 忙线时既不丢弃点击也不并发发起新轮次，等本轮流 finally 复位 isSending 后按序补发。
-// 用户主动点「停止」时递增 stopEpoch 并清空队列：旧纪元条目即使残留也永远作废，停止后绝不补发。
+// 流式忙线尾段（如首轮 done 后标题总结期间 isSending 仍为 true）收到的选择卡/程序直发消息暂存队列。
+// 用户主动停止或切换/新建/删除会话时递增 stopEpoch 并清空队列，旧纪元项永久作废。
 let stopEpoch = 0
+type RollbackSet = (fn: (s: ChatState) => Partial<ChatState>) => void
+
+function rollbackUnsentSelected(set: RollbackSet | undefined, keys: Set<string>): void {
+  // 只回滚「尚未发出就被取消」的暂存卡片：已出队发出的项不在待清队列中，不会误回滚。
+  if (!set || keys.size === 0) return
+  set((s) => ({
+    messages: s.messages.map((m) => {
+      if (!m.cards?.some((c) => keys.has(`${m.id}::${c.id}`))) return m
+      let changed = false
+      const cards = m.cards.map((c) => {
+        if (!keys.has(`${m.id}::${c.id}`) || typeof c.data.selected !== 'string') return c
+        changed = true
+        const nextData = { ...c.data }
+        delete nextData.selected
+        delete nextData.confirmAction
+        return { ...c, data: nextData }
+      })
+      return changed ? { ...m, cards } : m
+    }),
+  }))
+}
+
 const deferredDirectSends: Array<{
   sessionId: string
   content: string
@@ -262,43 +285,63 @@ const deferredDirectSends: Array<{
   origin?: { messageId?: string; cardId: string }
 }> = []
 
-function clearDeferredDirectSends(
-  set?: (fn: (s: ChatState) => Partial<ChatState>) => void,
-): void {
-  const origins = deferredDirectSends
-    .map((item) => item.origin)
-    .filter((o): o is { messageId: string; cardId: string } => Boolean(o && o.messageId && o.cardId))
+function clearDeferredDirectSends(set?: RollbackSet): void {
+  const keys = new Set(
+    deferredDirectSends
+      .map((it) => it.origin)
+      .filter((o): o is { messageId: string; cardId: string } => Boolean(o && o.messageId && o.cardId))
+      .map((o) => `${o.messageId}::${o.cardId}`),
+  )
   deferredDirectSends.length = 0
-  // 只回滚「尚未发出就被取消」的暂存来源卡片：能入队的卡片入队前均未作答（按钮 disabled 含 answered），
-  // 去掉乐观写入的 selected 即恢复未作答可点；已经出队发出的条目不在此数组中，不会被误回滚。
-  if (!set || origins.length === 0) return
-  const keys = new Set(origins.map((o) => `${o.messageId}::${o.cardId}`))
-  set((s) => ({
-    messages: s.messages.map((m) => {
-      if (!m.cards?.some((c) => keys.has(`${m.id}::${c.id}`) && typeof c.data.selected === 'string')) return m
-      return {
-        ...m,
-        cards: m.cards.map((c) => {
-          if (!keys.has(`${m.id}::${c.id}`)) return c
-          const nextData = { ...c.data }
-          delete nextData.selected
-          return { ...c, data: nextData }
-        }),
-      }
-    }),
-  }))
+  rollbackUnsentSelected(set, keys)
+}
+
+// workspace-exec 确认/取消走独立幂等命令队列（不混入通用文本队列，绝不把确认话术当新需求补发）。
+const handledWorkspaceOps = new Set<string>()
+const pendingWorkspaceOps: Array<{
+  sessionId: string
+  epoch: number
+  opKey: string
+  text: string
+  messageId: string
+  cardId: string
+}> = []
+
+function clearPendingWorkspaceOps(set?: RollbackSet): void {
+  const items = pendingWorkspaceOps.splice(0, pendingWorkspaceOps.length)
+  for (const it of items) handledWorkspaceOps.delete(it.opKey)
+  rollbackUnsentSelected(set, new Set(items.map((it) => `${it.messageId}::${it.cardId}`)))
+}
+
+function cancelPendingTurnQueues(set?: RollbackSet): void {
+  clearDeferredDirectSends(set)
+  clearPendingWorkspaceOps(set)
 }
 
 function flushDeferredDirectSends(get: () => ChatState): void {
   if (get().isSending || deferredDirectSends.length === 0) return
   const batch = deferredDirectSends.splice(0, deferredDirectSends.length)
   for (const item of batch) {
-    // 只补发当前纪元且仍属于当前会话的消息，避免停止后补发或切会话后串到新会话；
-    // 首条 sendMessage 会同步把 isSending 置 true，其余条目携带来源回到队列下轮再发，保持串行且可回滚。
+    // 只补发当前纪元且仍属于当前会话的消息；首条发送同步把 isSending 置 true，其余项自动回队串行补发。
     if (item.epoch === stopEpoch && item.sessionId === get().sessionId) {
       void get().sendDirectMessage(item.content, item.origin)
     }
   }
+}
+
+function flushPendingWorkspaceOps(get: () => ChatState): void {
+  if (get().isSending || pendingWorkspaceOps.length === 0) return
+  const batch = pendingWorkspaceOps.splice(0, pendingWorkspaceOps.length)
+  const deferredBack: typeof batch = []
+  for (const item of batch) {
+    if (item.epoch !== stopEpoch || item.sessionId !== get().sessionId) continue
+    if (get().isSending) {
+      deferredBack.push(item)
+      continue
+    }
+    void get().sendMessage({ content: item.text, attachments: [] })
+  }
+  if (deferredBack.length > 0) pendingWorkspaceOps.unshift(...deferredBack)
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -371,9 +414,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   // 清空对话 = 开一个新会话（旧会话保留在「对话历史」里，可随时点回来继续）
   clearMessages: () => {
+    // 作废旧流收尾与队列（纪元递增），并同步复位忙态（不变量：递增 stopEpoch 处必须复位 isSending）
+    stopEpoch += 1
+    cancelPendingTurnQueues(set)
     set((s) => ({
       messages: [],
       sessionId: newSessionId(),
+      isSending: false,
       sessionsVersion: s.sessionsVersion + 1,
       // 新会话的 empty-state 指引不依赖历史加载：不置 true 会一直停在
       // 「加载中」占位（加载副作用只在首屏跑一次，不会再触发）。
@@ -383,7 +430,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   // 登出/换人：上一个账号的对话与输入草稿一律丢弃
   resetForUserSwitch: () => {
-    clearDeferredDirectSends()
+    stopEpoch += 1
+    cancelPendingTurnQueues(set)
+    handledWorkspaceOps.clear()
     set((s) => ({
       messages: [],
       attachedFiles: [],
@@ -418,6 +467,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   // 点击「对话历史」中的会话：加载消息并把当前会话切过去，后续消息接在该会话上
   switchSession: async (sessionId) => {
     if (!sessionId) return
+    // 在 await 拉取历史前作废旧流队列并回滚乐观 selected（趁旧 messages 还在内存里可定位），
+    // 防止切走再切回后 A→B→A 让旧排队点击满足 sessionId 相等而复活补发。
+    stopEpoch += 1
+    cancelPendingTurnQueues(set)
     try {
       const res = await fetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}`)
       if (!res.ok) return
@@ -456,22 +509,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   // 删除历史会话；若删的是当前会话，则回到新会话
   deleteSession: async (sessionId) => {
+    const isCurrent = get().sessionId === sessionId
+    if (isCurrent) {
+      stopEpoch += 1
+      cancelPendingTurnQueues(set)
+    }
     try {
       await fetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' })
     } catch { /* ignore */ }
     set((s) => ({
       sessionsVersion: s.sessionsVersion + 1,
       ...(s.sessionId === sessionId
-        ? { messages: [], sessionId: newSessionId() }
+        ? { messages: [], sessionId: newSessionId(), ...(isCurrent ? { isSending: false } : {}) }
         : {}),
     }))
   },
 
   stopMessage: () => {
-    // 先作废本轮暂存的直发消息（并回滚它们尚未发出的本地 selected 标记）并递增停止纪元，
-    // 再触发 abort / 后端 stop：保证停止后既不补发新请求，也不残留假「已选择」禁用卡片。
+    // 先作废本轮暂存队列（并回滚尚未发出的本地 selected 标记）并递增停止纪元，再 abort / 后端 stop。
     stopEpoch += 1
-    clearDeferredDirectSends(set)
+    cancelPendingTurnQueues(set)
     chatService.stopChat().catch(() => {})
     set({ isSending: false })
   },
@@ -578,6 +635,49 @@ export const useChatStore = create<ChatState>((set, get) => ({
     })
   },
 
+  resolveWorkspaceExecOp: async (messageId, cardId, action) => {
+    const s0 = get()
+    const msg = s0.messages.find((m) => m.id === messageId)
+    const card = msg?.cards?.find((c) => c.id === cardId)
+    if (!card || card.type !== 'tool-confirm' || card.data?.kind !== 'workspace-exec') return
+    const d = card.data
+    const sid = s0.sessionId
+    const opKey = `${sid}:${String(d.op_id || cardId)}`
+    if (handledWorkspaceOps.has(opKey)) return
+    // 幂等守卫与 resolvePlatformOp 同构：同步占位后，连点、auto+手点、重试重发同 op_id 卡都只会执行一次。
+    if (d.submitting || d.selected || d.exec_status) return
+
+    handledWorkspaceOps.add(opKey)
+    if (handledWorkspaceOps.size > 2000) {
+      const oldest = handledWorkspaceOps.values().next().value
+      if (oldest && oldest !== opKey) handledWorkspaceOps.delete(oldest)
+    }
+    const label = action === 'confirm' ? '已确认执行' : '已取消'
+    set((s) => ({
+      messages: s.messages.map((m) =>
+        m.id !== messageId
+          ? m
+          : {
+              ...m,
+              cards: m.cards?.map((c) =>
+                c.id === cardId
+                  ? { ...c, data: { ...c.data, selected: label, confirmAction: action } }
+                  : c
+              ),
+            }
+      ),
+    }))
+
+    const text = action === 'confirm' ? '确认' : '取消'
+    if (!get().isSending) {
+      if (get().sessionId === sid) {
+        await get().sendMessage({ content: text, attachments: [] })
+      }
+      return
+    }
+    pendingWorkspaceOps.push({ sessionId: sid, epoch: stopEpoch, opKey, text, messageId, cardId })
+  },
+
   explainPlatformReceipt: async (receipt) => {
     // 平台确认卡执行成功后的隐藏轮次：不落 user 消息，仅生成助手解读气泡
     if (get().isSending) return
@@ -606,18 +706,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     } catch { /* 解读失败不影响结果卡本身 */ }
     finally {
-      set((s) => ({ isSending: false, sessionsVersion: s.sessionsVersion + 1 }))
-      if (stopEpoch === streamEpoch) flushDeferredDirectSends(get)
+      if (stopEpoch === streamEpoch) {
+        set((s) => ({ isSending: false, sessionsVersion: s.sessionsVersion + 1 }))
+        flushDeferredDirectSends(get)
+        flushPendingWorkspaceOps(get)
+      } else {
+        set((s) => ({ sessionsVersion: s.sessionsVersion + 1 }))
+      }
     }
   },
 
   sendDirectMessage: async (content, origin) => {
     // 直接发送一条消息（不走输入框，也不携带/清空输入框里未发出的草稿文本与附件）。
-    // 忙线期间暂存而非丢弃，待本轮流结束复位 isSending 后由 flushDeferredDirectSends 补发。
+    // 忙线期间暂存并按 (sessionId, content) 去重，避免同需求（如加入工具空间 request）重复补发。
     const text = content.trim()
     if (!text) return
     if (get().isSending) {
-      deferredDirectSends.push({ sessionId: get().sessionId, content: text, epoch: stopEpoch, origin })
+      const sid = get().sessionId
+      if (!deferredDirectSends.some((it) => it.sessionId === sid && it.content === text && it.epoch === stopEpoch)) {
+        deferredDirectSends.push({ sessionId: sid, content: text, epoch: stopEpoch, origin })
+      }
       return
     }
     await get().sendMessage({ content: text, attachments: [] })
@@ -662,6 +770,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   sendMessage: async (opts?: { content: string; attachments: FileAttachment[] }) => {
     const streamEpoch = stopEpoch
+    const streamSessionId = get().sessionId
     let textWithDatasets: string
     let allAttachments: FileAttachment[]
     if (opts) {
@@ -720,6 +829,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 停在原地。统一收集到队列，流结束（isSending 归位）后按序执行。
     // 声明在 try 之外：finally 也要访问它（try 内声明会触发 ReferenceError）。
     const autoConfirmQueue: Array<() => void> = []
+    // chunk.cards 是累积数组（card 帧与 done 帧都会带上），按 card.id 去重防止同一张卡重复入队。
+    const autoQueuedCardIds = new Set<string>()
 
     try {
       // 获取当前工具空间的工具 ID 列表
@@ -729,7 +840,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         workspaceToolIds = useWorkspaceToolStore.getState().tools.map(t => t.id)
       } catch { /* ignore */ }
       const stream = chatService.sendMessage(
-        { content: textWithDatasets, attachments: allAttachments, workspaceToolIds, sessionId: get().sessionId },
+        { content: textWithDatasets, attachments: allAttachments, workspaceToolIds, sessionId: streamSessionId },
         {
           // 后端标题总结完成后立即推送：刷新「对话历史」即时显示新标题
           onTitle: () => set((s) => ({ sessionsVersion: s.sessionsVersion + 1 })),
@@ -747,22 +858,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
               continue
             }
             refreshSpacesForAction(cardData._action)
-            // 自动确认策略：工作空间工具执行确认卡（workspace-exec）自动确认。
-            // 与 platform-confirm 不同，这里走「选择工具」消息触发后端执行。
+            // 自动确认策略：工作空间工具执行确认卡走幂等 resolveWorkspaceExecOp（按 op_id 去重，确认词发送），
+            // 不再发「我选择第1个工具」文本（确认门消费后再收到该文本会被后端当成新工具需求重匹配）。
             if (card.type === 'tool-confirm' &&
                 cardData.kind === 'workspace-exec' &&
                 get().confirmPolicy === 'auto') {
-              const candidate = (cardData.candidates as Array<{ name: string }>)[0]
-              if (candidate) {
-                autoConfirmQueue.push(
-                  () => void get().sendDirectMessage(`我选择第1个工具：${candidate.name}`))
+              if (!autoQueuedCardIds.has(card.id)) {
+                autoQueuedCardIds.add(card.id)
+                autoConfirmQueue.push(() => {
+                  if (get().sessionId === streamSessionId) {
+                    void get().resolveWorkspaceExecOp(agentMsgId, card.id, 'confirm')
+                  }
+                })
               }
               continue
             }
-            // 自动确认策略：收到 platform-confirm 卡即直接执行，不再等用户点按钮
+            // 自动确认策略：收到 platform-confirm 卡即直接执行，不再等用户点按钮（按 card.id 去重 + 会话绑定）
             if (card.type === 'platform-confirm' &&
                 get().confirmPolicy === 'auto' &&
-                cardData.status === 'pending') {
+                cardData.status === 'pending' &&
+                !autoQueuedCardIds.has(card.id)) {
+              autoQueuedCardIds.add(card.id)
               const msgWithThisCard = get().messages.find(m =>
                 m.id === agentMsgId && m.cards?.some(c => c.id === card.id))
               // 若当前 chunk 还没把 card 挂到 agentMsg 上（同一次 set 里），
@@ -777,8 +893,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
                   ),
                 }))
               }
-              autoConfirmQueue.push(
-                () => void get().resolvePlatformOp(agentMsgId, card.id, 'confirm'))
+              autoConfirmQueue.push(() => {
+                if (get().sessionId === streamSessionId) {
+                  void get().resolvePlatformOp(agentMsgId, card.id, 'confirm')
+                }
+              })
             }
           }
         }
@@ -821,12 +940,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }))
       }
     } finally {
-      set((s) => ({ isSending: false, sessionsVersion: s.sessionsVersion + 1 }))
-      // 仅本轮未被用户停止时才冲刷自动确认与暂存直发（队列保序，逐条串行发起）。
-      // 用户点停止后若照常冲刷，会在 /api/chat/stop 之后重发 /api/chat/send 或自动执行工具，反转停止意图。
+      // 仅本轮未被停止/切会话作废时才复位 isSending 并冲刷队列；否则只刷会话计数，
+      // 防止旧流迟到 finally 把停止后新起一轮的 isSending 误清或把旧队列冲进新会话。
       if (stopEpoch === streamEpoch) {
+        set((s) => ({ isSending: false, sessionsVersion: s.sessionsVersion + 1 }))
         for (const run of autoConfirmQueue) run()
         flushDeferredDirectSends(get)
+        flushPendingWorkspaceOps(get)
+      } else {
+        set((s) => ({ sessionsVersion: s.sessionsVersion + 1 }))
       }
       // 标题由后端 LLM 异步总结，稍后再刷一次会话列表让标题显示出来
       setTimeout(() => set((s) => ({ sessionsVersion: s.sessionsVersion + 1 })), 3000)

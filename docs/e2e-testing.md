@@ -2,13 +2,13 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前基线：**2026-12-24，HEAD `a58c589`（含本地两提交 `df531e9`/`8e7a217` 与作者 UX 修复提交 `a58c589`）+ 测试侧未提交回归用例（`test_23` 等）**。作者四轮 UX 修复及停止/回滚边界问题全部收敛，全量通过（第 19 节）。
+> 当前工作树状态：**2026-12-24，HEAD `29a32f9`（已把 `df531e9`/`8e7a217`/`a58c589` 与第 19 节所述测试侧 5 个文件压平合入为单一提交，随后工作区干净）+ 工作区未提交的 PR 审查修复改动（含 `am12`–`am17` 新增 E2E，见第 20 节）**。第 19 节全量 74/74 记录属于压平前 `a58c589` 时点；第 20 节记录 `29a32f9` 之上 PR 审查修复的实测结果。
 
 ## 0. 当前基线
 
 | 项 | 结果 |
 |---|---|
-| 浏览器/API 用例 | **74 通过 / 0 失败 / 0 跳过**（共 74 条非 live 全过；另有 2 条 `e2e_live` 参数化用例按 `-m` 排除，非运行时 skip） |
+| 浏览器/API 用例 | 第 19 节历史全量（压平前 `a58c589`）：**74 通过 / 0 失败 / 0 跳过**；当前工作树（第 20 节修复后）：**文件级全量 `test_23` 17/17 通过、`test_04_chat` 2/2 通过**（本轮未重跑全量 `run_e2e.py` 套件门禁） |
 | 路由覆盖 | **185 操作：137 / 137 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
 | 工具静态冒烟 | **58 / 58 通过** |
 | 工具执行回归（fast） | **4 通过 / 0 失败**（按需，不阻断） |
@@ -575,5 +575,29 @@ Q1 完整根因链：
 
 - 本轮测试未改任何产品代码，也未改作者提交的 `tests/test_workspace_confirm_gate.py`：`git diff --name-only HEAD -- frontend/src resources app core tests/test_workspace_confirm_gate.py` 为空，HEAD 保持 `a58c589` 不变。
 - 收尾 `git status --porcelain` 与本轮开始时**逐字一致**（仅 5 个我们既有的测试/文档文件：`docs/e2e-testing.md`、`scripts/e2e/fake_llm_server.py`、`tests/e2e/fixtures/llm-script.json`、`tests/e2e/full/test_21_workbench_ui.py`、未跟踪的 `tests/e2e/full/test_23_agent_attachment_flow.py`）。台账 JSON 的 `generated_at` 时间戳噪音已还原且 `--check` 通过。测试侧改动仍未 commit，是否纳入版本库由用户决定。
+  - *（后注，2026-12-24 压平后更新：以上两条仅为第 19 节复检时点状态；随后这 5 个文件与当时全部产品/单测改动已被压平合入单一提交 `29a32f9`，`test_23` 与上述脚本/文档现均已受版本管理，`df531e9`/`8e7a217`/`a58c589` 不在当前 `main` 祖先链中。当前未提交改动仅为第 20 节的 PR 审查修复。）*
 - `dist/e2e-report/summary.md` 对应最后一次全量（运行 ID `20261224-143352-274`，74/74 全绿，`pytest=0 coverage=0 tools=0`）。该次成功运行按 `run_e2e.py` 既有默认行为自动清理了自己的运行目录（脚本退出码 0 的既定逻辑，非手动删除现场）。
 - 小范围通过现场已用 `--keep` 保留：`.runtime/e2e/20261224-142218-311`（11/11 全绿）、`.runtime/e2e/20261224-142931-694`（15/15 全绿）；历次失败/调试现场均未删除。
+
+## 20. 2026-12-24 PR 审查问题核实与修复（`29a32f9` 之上的工作区改动）
+
+审查文档（`PR审查.md`，针对压平后的 `29a32f9`）提出 1 个阻塞、1 个功能回归、5 个非阻塞问题。经逐行只读核查，全部在事实层面成立，其中若干项有背景或连带补充：
+
+| 审查项 | 核实结论与补充 | 本轮处理 |
+|---|---|---|
+| 阻塞 #1：`auto` 下 `workspace-exec` 重复自动确认 → 循环执行 / 幽灵补参 | **属实**。`chat.ts` 在 `card` 与 `done` 帧重复携带累积 `pendingCards`，`chat-store` 无 `card.id` 去重导致推入 2 个回调；第 2 个回调由旧版忙线丢弃变为压入 `deferredDirectSends` 而延迟补发，第 2 次 `"我选择第1个工具：…"` 在后端确认门已消费后被当新工具需求重匹配 | 前端按 `platform-confirm` 同构模式新增幂等 `resolveWorkspaceExecOp`（同步 `selected` 占位 + `handledWorkspaceOps` 按 `op_id` 去重），发送明确确认词 `确认`/`取消` 而非 `我选择第1个工具…`；流内 auto 按 `autoQueuedCardIds` 去重 |
+| 功能回归 #1：忙时无去重暂存导致原需求重复重发 / auto+手点叠加 | **属实**（另有 `start_agent` 续跑 `original` 同由丢弃变延迟补发的连带变化） | `workspace-exec` 走独立 `pendingWorkspaceOps` 幂等队列不再进文本队列；`deferredDirectSends` 入队按 `(sessionId, content)` 去重，`AddWorkspaceToolCard` 连点多个候选相同 `request` 最多补发 1 次 |
+| 非阻塞 #1：切/新建/删会话未作废队列，A→B→A 复活；`db-*` id 不匹配回滚 | **属实**（连带核出 `autoConfirmQueue` 闭包未绑定会话、`switchSession` 强置 `isSending=false`、旧流迟到 `finally` 会误清新轮 `isSending`） | 新增 `stopEpoch` 纪元统一作废：`switchSession`（在 `await fetch` 前）/`clearMessages`（补 `isSending:false`）/`deleteSession`（删当前会话时）/`resetForUserSwitch` 统一递增 `stopEpoch` 并清队列回滚乐观 `selected`；auto 回调校验 `sessionId === streamSessionId`；`finally` 仅在 `stopEpoch === streamEpoch` 时复位 `isSending` 和冲刷队列 |
+| 非阻塞 #2：`_is_path_param` `format` 无生产者 + `_list$` 误杀 `file_list`/`dir_list` | 事实属实；`format` 分支源自早期 `df531e9` 的「`format`=路径类别枚举」契约并被单测显式锁定，生产 0 个 `format` 键、当前零触发 | 保留 `format` 行为并注释澄清非文件扩展名；从 `_NON_PATH_PARAM_NAME_RE` 去掉 `_list$` 后缀误杀（保留 `_name$`/`_ids` 等逻辑标识排除），补 `file_list`/`dir_list` 单测 |
+| 非阻塞 #3：⓪ `_pending_agents` 不支持取消词 | **属实**（连带核出待启动分支把「取消」拼成 `原请求，取消` 重投且不清理 `_pending_agent_request`，以及 `>60` 字回复先 pop 后跳过导致待办静默丢失） | ⓪ 入口优先识别 `_EXEC_CANCEL_WORDS`，清 `_pending_agents` 并联动清 `_pending_agent_request`，按有无 `candidates` 给取消文案；pop 移到真正消费分支，`>60` 字长输入保留 pending 不静默丢弃；补 3 组单测 |
+| 非阻塞 #4：`workspace-exec` 重试后旧卡失效禁用且无确认/取消按钮 | 事实属实（原为重发卡防 auto 循环的保守取舍，现已有 `op_id` 幂等根治） | 后端 `workspace-exec` 未识别回复重发**同 `op_id`** 的原确认卡（`auto` 因 `handledWorkspaceOps` 已有该 `op_id` 不重复确认）；前端 `ToolConfirmCard` 对 `workspace-exec` 渲染明确「确认执行」「取消」按钮；同步更新先前「模糊回复不发卡」旧单测断言 |
+| 非阻塞 #5：`match` nonce 注释与文档过时 | 属实（`fake_llm_server.py` 已提交在 `29a32f9`） | `match` 补上 `.replace("{{nonce}}", _NONCE)` 与 docstring 一致；更新本节与顶部基线说明 |
+
+### 本轮实测门禁（隔离临时环境实测，非全量 `run_e2e.py` 重跑）
+
+- **先红后绿复现**（隔离临时 `SOTABAND_HOME` + fake LLM + 后端 8211 + Vite 5183，运行后不跑 `classify_manifest.py`、不污染 `coverage-manifest.json`）：
+  - 修改前跑 `am12` + `am15`：`am12` 在首次执行后的 4s 窗口内额外发出 **19 条** `我选择第1个工具：AutoNoArgBench`（预期仅 1 条确认）；`am15` 同一原需求发出 **3 次** `/api/chat/send`（预期首轮 1 次 + 最多补发 1 次 = 2 次）。两项均红灯复现。
+  - 修改后复跑全量 `test_23_agent_attachment_flow.py`（am1–am17 共 17 条，含新增 auto 无参只执行 1 次 `am12`、auto 文件参数无幽灵补参 `am13`、manual 重试双按钮取消闭环 `am14`、加入工具空间忙窗去重 `am15`、切会话 A→B→A 不复活 `am16`、auto+手点重复调用幂等 `am17`）：**17 passed（90.12s）**。另跑全文件 `test_04_chat.py`：**2 passed**。
+- **后端单测**：相关 4 个单测文件（`test_workspace_confirm_gate.py`、`test_dataset_lookup_exact.py`、`test_user_files.py`、`test_agent_dispatch_after_start.py`）全过；全量 `pytest -q -m unit` 实测 **614 通过 / 3 失败 / 8 跳过**，3 个失败与第 9 节既有基线完全一致（Windows 符号链接特权 WinError 1314、宿主 `.env` API key 串扰、内置工具 `os.replace` block），零新增失败。
+- **前端门禁**：`npm run build`（`tsc -b` + `vite build`）通过，`npm run lint`（`oxlint`）**0 errors**（17 个 warnings 均为存量文件既有告警，未新增）。
+- **环境清理**：本轮隔离测试结束后已 `taskkill /F /T` 清理全部子进程并确认 8211/5183/8111 端口关闭、删除临时运行目录；未改动路由与 `coverage-manifest.json`。上述改动保留在工作区未 commit。

@@ -790,7 +790,9 @@ function ToolConfirmCard({ cardId, title, summary, data, messageId }: {
 }) {
   const sendDirectMessage = useChatStore((s) => s.sendDirectMessage)
   const markCardSelected = useChatStore((s) => s.markCardSelected)
+  const resolveWorkspaceExecOp = useChatStore((s) => s.resolveWorkspaceExecOp)
   const candidates = (data.candidates as Array<{ id: string; name: string; index: number }>) || []
+  const isWorkspaceExec = data.kind === 'workspace-exec'
   // 点选即消费：selected 标记落进卡片 data，按钮永久失效——历史会话里重新
   // 打开也禁止再点（重复点击会以旧参数/旧选择重新触发执行，属越权执行）。
   // 快照未带 selected 的旧历史卡按同样规则处理：只要该消息后面还有
@@ -829,12 +831,42 @@ function ToolConfirmCard({ cardId, title, summary, data, messageId }: {
                 {execStatus === 'failed' ? '执行失败' : '已执行'}
               </Badge>
             : disabled
-              ? <Badge>{answered && typeof data.selected === 'string' ? `已选择 ${data.selected}` : '已失效'}</Badge>
-              : <Badge variant="default">{candidates.length} 个候选</Badge>}
+              ? <Badge>{answered && typeof data.selected === 'string'
+                  ? (isWorkspaceExec ? String(data.selected) : `已选择 ${data.selected}`)
+                  : '已失效'}</Badge>
+              : <Badge variant="default">{isWorkspaceExec ? '待确认执行' : `${candidates.length} 个候选`}</Badge>}
         </div>
       </CardHeader>
       <CardBody>
         <p className="text-[13px] text-maia-text-secondary mb-2">{summary}</p>
+        {isWorkspaceExec ? (
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => messageId && void resolveWorkspaceExecOp(messageId, cardId, 'confirm')}
+              disabled={disabled}
+              className={cn(
+                'px-3 py-1.5 rounded border text-[13px] font-medium',
+                disabled
+                  ? 'border-maia-border bg-maia-bg text-maia-text-muted cursor-not-allowed opacity-60'
+                  : 'border-blue-500/50 bg-blue-500/10 text-blue-600 hover:bg-blue-500/20 transition-colors',
+              )}
+            >
+              确认执行
+            </button>
+            <button
+              onClick={() => messageId && void resolveWorkspaceExecOp(messageId, cardId, 'cancel')}
+              disabled={disabled}
+              className={cn(
+                'px-3 py-1.5 rounded border text-[13px]',
+                disabled
+                  ? 'border-maia-border bg-maia-bg text-maia-text-muted cursor-not-allowed opacity-60'
+                  : 'border-maia-border bg-maia-surface text-maia-text hover:bg-maia-accent/10 transition-colors',
+              )}
+            >
+              取消
+            </button>
+          </div>
+        ) : (
         <div className="space-y-1.5">
           {candidates.map((c) => (
             <button
@@ -856,6 +888,7 @@ function ToolConfirmCard({ cardId, title, summary, data, messageId }: {
             </button>
           ))}
         </div>
+        )}
       </CardBody>
     </Card>
   )

@@ -27,7 +27,7 @@ _PATH_PARAM_NAME_RE = re.compile(
 )
 # 逻辑标识 / 计数 / 枚举形态的参数名：即使 desc 里顺带提到路径或目录也不当路径参数
 _NON_PATH_PARAM_NAME_RE = re.compile(
-    r"_(?:id|ids|name|names|count|num|number|size|mode|type|format|seed|list)$"
+    r"_(?:id|ids|name|names|count|num|number|size|mode|type|format|seed)$"
     r"|^(?:id|ids|name|names|mode|type|format|seed|n|count|req|request"
     r"|query|keyword|keywords|provider|model)$"
 )
@@ -204,12 +204,24 @@ class InteractiveAgent(BaseAgent):
         #    或锁定了未运行的 Agent。本轮短回复视为对该请求的回应/补充。
         pending_agent = self._pending_agents.get(session_key)
         if pending_agent:
-            self._pending_agents.pop(session_key, None)
+            if content.strip().lower() in self._EXEC_CANCEL_WORDS:
+                self._pending_agents.pop(session_key, None)
+                # 启动待确认分支与 _pending_agent_request 成对登记：取消时一并清掉，
+                # 防止之后 start_agent 成功回执又把已取消的原请求续跑出去。
+                if pending_agent.get("agent"):
+                    self._pending_agent_request.pop(session_key, None)
+                _cancel_text = (
+                    "已取消本次 Agent 选择。还需要我做什么？"
+                    if pending_agent.get("candidates")
+                    else "已取消对该 Agent 的任务派发。还需要我做什么？"
+                )
+                yield {"event": "content", "data": {"text": _cancel_text}}
+                return
             candidates = pending_agent.get("candidates")
             if candidates:
                 selected = self._resolve_agent_selection(content, candidates)
                 if selected is None:
-                    self._pending_agents[session_key] = pending_agent
+                    # 未识别重选不 pop：保留原 pending 与首轮 request 供继续选择
                     yield {"event": "content", "data": {"text": "请回复编号或 Agent 名称来选择要使用的 Agent。"}}
                     # 重选补发新卡：前端旧卡按 hasLaterMessage 保持禁用，新卡在当前最后一条消息上可点
                     yield {
@@ -219,6 +231,7 @@ class InteractiveAgent(BaseAgent):
                             f"找到 {len(candidates)} 个可能匹配的 Agent，请选择其中一个"),
                     }
                     return
+                self._pending_agents.pop(session_key, None)
                 # 用户回复仅用于选 Agent，原请求文本才是给目标 Agent 的输入
                 async for ev in self._dispatch_to_agent(selected, pending_agent["request"], session_key,
                                                         ctx.user_id or ""):
@@ -228,6 +241,7 @@ class InteractiveAgent(BaseAgent):
                 # 短回复（「继续」/用户补充说明）合并到原请求上重投；
                 # 但若这条回复本身就是原请求（例如前端在启动确认成功后
                 # 自动重发原话），不能拼成「问题，问题」重复一遍。
+                self._pending_agents.pop(session_key, None)
                 if content.strip() == str(pending_agent["request"]).strip():
                     merged = content
                 else:
@@ -239,6 +253,7 @@ class InteractiveAgent(BaseAgent):
                                                         ctx.user_id or ""):
                     yield ev
                 return
+            # 非短回复且非取消：不 pop、不静默丢待办，保留 _pending_agents 并把本条新长输入按普通新请求处理
 
         # ① 正在等待用户选择模式
         pending_mode = self._pending_modes.get(session_key)
@@ -334,8 +349,10 @@ class InteractiveAgent(BaseAgent):
                     yield {"event": "content", "data": {"text": "已取消本次工具执行。还需要我做什么？"}}
                     return
                 else:
-                    # 保持 pending（TTL 继续倒计时），等待明确的确认/取消
+                    # 保持 pending（TTL 继续倒计时），等待明确的确认/取消。
+                    # 重发同 op_id 的确认卡：manual 下用户有新可点卡可用；auto 下前端按 op_id 幂等不重复确认。
                     yield {"event": "content", "data": {"text": "请在确认卡上回复「确认」执行，或「取消」放弃。"}}
+                    yield self._workspace_exec_card(pending_confirm)
                     return
             else:
                 # 多候选工具选择（无缓存参数，选完仍会走统一确认门后才执行）
@@ -2410,8 +2427,8 @@ class InteractiveAgent(BaseAgent):
         # 服务商名是枚举值（deepseek / doubao / openai …），不是文件路径。
         if name == "provider":
             return False
-        # param_meta 若显式声明了 format，直接以声明为准（根治方向：
-        # 让参数元数据带显式语义，而不是靠说明文字猜）。
+        # param_meta 若显式声明了 format，直接以声明为准（此处 format 指路径类别枚举
+        # path/file/dir/directory/folder，而非 csv/text 等文件扩展名）。
         fmt = (param.get("format", "") or "").lower()
         if fmt:
             return fmt in _EXPLICIT_PATH_FORMATS

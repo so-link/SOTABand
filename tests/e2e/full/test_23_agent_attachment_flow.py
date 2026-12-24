@@ -1062,3 +1062,324 @@ def test_am11_stop_cancelled_card_not_stuck_selected(page, api):
         for sid in list(session_ids):
             api.post("/api/chat/stop", json_body={"session_id": sid})
         _cleanup(api, created or [t["id"] for t in tools], session_ids)
+
+
+# ── PR 审查回归：auto 策略确认幂等、忙窗去重、会话切换作废、确认门重试卡 ──
+
+def _register_amx(api, specs: list[dict], into_workspace: bool) -> list[str]:
+    """注册 tags=['AMX'] 的隔离临时工具（避免默认 E2EAM tag 被关键词匹配误命中）。"""
+    created: list[str] = []
+    for item in specs:
+        tid, name = item["id"], item["name"]
+        resp = api.post(
+            "/api/tool/register",
+            json_body={
+                "specMd": _tool_spec(name, item["rows"], item["multi"]),
+                "code": _TOOL_CODE,
+                "toolId": tid,
+                "toolName": name,
+                "version": "0.1.0",
+                "tags": ["AMX"],
+            },
+        )
+        assert resp.status == 200, f"注册 {tid} 失败：HTTP {resp.status} {resp.text[:300]}"
+        if into_workspace:
+            ws = api.post(
+                "/api/tool/workspace",
+                json_body={"id": tid, "name": name, "tags": ["AMX"]},
+            )
+            assert ws.status == 200, f"加入工具空间失败 {tid}：{ws.text[:300]}"
+        created.append(tid)
+    return created
+
+
+def _set_policy(page, policy: str) -> None:
+    page.get_by_test_id("chat-confirm-policy").select_option(policy)
+    assert page.get_by_test_id("chat-confirm-policy").input_value() == policy
+
+
+def _restore_manual(page, api, session_ids, created) -> None:
+    try:
+        _set_policy(page, "manual")
+    except Exception:
+        pass
+    for sid in list(session_ids):
+        try:
+            api.post("/api/chat/stop", json_body={"session_id": sid})
+        except Exception:
+            pass
+    _cleanup(api, created, session_ids)
+
+
+def test_am12_auto_workspace_exec_no_required_runs_once(page, api):
+    """审查阻塞 #1：auto 策略下无必填参数 workspace-exec 只自动确认 1 次、只执行 1 次、不循环。"""
+    run = _run_id()
+    row = [("note", "string", False, "-", "可选备注")]
+    tools = [{"id": f"e2e-am-auto0-{run}", "name": "AutoNoArgBench", "multi": False, "rows": row}]
+    session_ids: set[str] = set()
+    created: list[str] = []
+    sent: list[dict] = []
+    listener = _track_send_bodies(page, sent)
+    try:
+        created = _register_amx(api, tools, True)
+        _open_fresh_chat(page)
+        _set_policy(page, "auto")
+
+        query = f"E2EAM_AUTO0_{run}"
+        _send_text(page, query, session_ids, expected_file_ids=[])
+        wait_until(
+            lambda: "E2E_AM_RECEIPT" in page.get_by_test_id(S.chat_messages).inner_text(),
+            timeout=30,
+            description="auto 下首次工具执行结果出现",
+        )
+        # 固定观察窗：若存在重复确认/自循环，这里会累积大量额外 /send 与重复执行。
+        page.wait_for_timeout(4000)
+
+        extra = [b for b in sent if b.get("content") != query]
+        assert len(extra) == 1, (
+            f"auto 策略下无必填参数工具应恰好 1 条自动确认（共 2 次 /send），实际额外发出 {len(extra)} 条："
+            f"{[b.get('content') for b in extra[:12]]}"
+        )
+        assert str(extra[0].get("content")) in ("确认", f"我选择第1个工具：{tools[0]['name']}")
+        assert len(sent) == 2, f"auto 下 /send 总数应为 2，实际 {len(sent)}"
+    finally:
+        page.remove_listener("request", listener)
+        _restore_manual(page, api, session_ids, created)
+
+
+def test_am13_auto_workspace_exec_csv_no_ghost_params(page, api):
+    """审查阻塞 #1 衍生：auto 下带必填 csv_file 工具执行 1 次后不得进入幽灵参数收集吞用户下一句。"""
+    run = _run_id()
+    row = [("csv_file", "string", True, "-", "CSV 数据文件的路径")]
+    tools = [{"id": f"e2e-am-auto1-{run}", "name": "AutoCsvBench", "multi": False, "rows": row}]
+    session_ids: set[str] = set()
+    created: list[str] = []
+    sent: list[dict] = []
+    listener = _track_send_bodies(page, sent)
+    try:
+        created = _register_amx(api, tools, True)
+        _open_fresh_chat(page)
+        fids = _drop_files(page, [(f"am13-{run}.csv", "x,y\n1,2\n")])
+        _set_policy(page, "auto")
+
+        query = f"E2EAM_AUTO1_{run}"
+        _send_text(page, query, session_ids, expected_file_ids=fids)
+        wait_until(
+            lambda: "E2E_AM_RECEIPT" in page.get_by_test_id(S.chat_messages).inner_text(),
+            timeout=30,
+            description="auto 下文件工具首次执行结果出现",
+        )
+        page.wait_for_timeout(3500)
+
+        extra = [b for b in sent if b.get("content") != query]
+        assert len(extra) == 1, f"auto 下必填工具不应收到重复确认，额外 {len(extra)} 条：{extra[:8]}"
+        msgs_text = page.get_by_test_id(S.chat_messages).inner_text()
+        assert "请提供" not in msgs_text, f"执行成功后出现幽灵参数追问：\n{msgs_text[-600:]}"
+
+        _set_policy(page, "manual")
+        probe = f"FREECHAT_{run}"
+        _send_text(page, probe, session_ids, expected_file_ids=[])
+        _wait_agent_text(page, [f"E2E_REPLY_{run}"], not_contains=["请提供"], timeout=30)
+    finally:
+        page.remove_listener("request", listener)
+        _restore_manual(page, api, session_ids, created)
+
+
+def test_am14_workspace_exec_manual_retry_new_card_and_buttons(page, api):
+    """审查非阻塞 #4：manual 下确认门未识别回复后重发同 op_id 确认卡，带确认/取消按钮可闭环。"""
+    run = _run_id()
+    row = [("csv_file", "string", True, "-", "CSV 数据文件的路径")]
+    tools = [{"id": f"e2e-am-wx-{run}", "name": "ManualExecBench", "multi": False, "rows": row}]
+    session_ids: set[str] = set()
+    created: list[str] = []
+    try:
+        created = _register_amx(api, tools, True)
+        _open_fresh_chat(page)
+        fids = _drop_files(page, [(f"am14-{run}.csv", "k\n1\n")])
+        query = f"E2EAM_WX_{run}"
+        _send_text(page, query, session_ids, expected_file_ids=fids)
+        _wait_agent_text(page, ["请确认执行工具"])
+
+        cancel_btns = page.get_by_role("button", name="取消", exact=True)
+        confirm_btns = page.get_by_role("button", name="确认执行", exact=True)
+        assert cancel_btns.count() == 1 and confirm_btns.count() == 1, "执行确认卡应有确认执行与取消按钮"
+        assert cancel_btns.first.is_enabled()
+
+        _send_text(page, "再想想", session_ids, expected_file_ids=[])
+        _wait_agent_text(page, ["请在确认卡上回复「确认」执行，或「取消」放弃。"])
+        assert cancel_btns.count() == 2, f"未识别重试应补发一张确认卡：取消按钮数 {cancel_btns.count()}"
+        assert cancel_btns.first.is_disabled(), "旧确认卡应保持禁用"
+        assert cancel_btns.last.is_enabled() and confirm_btns.last.is_enabled(), "新补发确认卡按钮应可点"
+
+        _click_chat_action(page, cancel_btns.last, session_ids, "取消")
+        _wait_agent_text(page, ["已取消本次工具执行"])
+        assert "E2E_AM_RECEIPT" not in page.get_by_test_id(S.chat_messages).inner_text(), "取消后不应执行工具"
+    finally:
+        _cleanup(api, created or [t["id"] for t in tools], session_ids)
+
+
+def test_am15_add_workspace_tool_busy_multi_click_deduped(page, api):
+    """审查功能回归 #1：忙窗内连点两个不同加入工具空间按钮，相同原需求最多补发 1 次。"""
+    run = _run_id()
+    row = [("note", "string", False, "-", "可选备注")]
+    anchor = [{"id": f"e2e-am-anchor-{run}", "name": "AnchorBenchZero", "multi": False, "rows": row}]
+    repo_tools = [
+        {"id": f"e2e-am-add1-{run}", "name": "外部仓库工具甲", "multi": False, "rows": row},
+        {"id": f"e2e-am-add2-{run}", "name": "外部仓库工具乙", "multi": False, "rows": row},
+    ]
+    session_ids: set[str] = set()
+    created: list[str] = []
+    sent: list[dict] = []
+    listener = _track_send_bodies(page, sent)
+    try:
+        anchor_ids = _register_amx(api, anchor, True)
+        outside_ids = _register_amx(api, repo_tools, False)
+        created = anchor_ids + outside_ids
+        _open_fresh_chat(page)
+
+        query = f"E2EAM_ADDWS_{run}"
+        _send_text(page, query, session_ids, expected_file_ids=[])
+
+        b1 = page.get_by_role("button").filter(has_text=repo_tools[0]["name"]).last
+        b2 = page.get_by_role("button").filter(has_text=repo_tools[1]["name"]).last
+        b1.wait_for(state="visible", timeout=20_000)
+        wait_until(
+            lambda: page.get_by_test_id(S.chat_input).is_disabled() and b1.is_enabled() and b2.is_enabled(),
+            timeout=10,
+            description="加入工具空间卡在忙窗内两个按钮均可点",
+        )
+        b1.click()
+        b2.click()
+
+        # 等旧流忙窗结束，再留足窗口让旧版可能的第 2 次补发落地。
+        wait_until(
+            lambda: page.get_by_test_id(S.chat_input).is_enabled(),
+            timeout=20,
+            description="首轮忙窗结束输入框恢复",
+        )
+        page.wait_for_timeout(3000)
+
+        same_req = [b for b in sent if b.get("content") == query]
+        assert len(same_req) == 2, (
+            f"原需求应仅首轮 1 次 + 忙窗去重后最多补发 1 次（共 2 次 /send），实际发出 {len(same_req)} 次："
+            f"{len(same_req)}"
+        )
+    finally:
+        page.remove_listener("request", listener)
+        for sid in list(session_ids):
+            try:
+                api.post("/api/chat/stop", json_body={"session_id": sid})
+            except Exception:
+                pass
+        _cleanup(api, created or [t["id"] for t in (anchor + repo_tools)], session_ids)
+
+
+def test_am16_switch_away_and_back_does_not_replay_deferred(page, api):
+    """审查非阻塞 #1：忙窗入队后切走会话 B 再切回原会话 A，旧流结束不得复活补发旧选择。"""
+    run = _run_id()
+    tools = _slow_pair_tools(run)
+    name_j = tools[0]["name"]
+    session_ids: set[str] = set()
+    created: list[str] = []
+    sent_after: list[dict] = []
+    listener = None
+    try:
+        created = _register_tools(api, tools)
+        _open_fresh_chat(page)
+
+        # 先造一个已落库的历史会话 B，供 switchSession 切过去再切回。
+        body_b = _send_text(page, f"SESSB_{run}", session_ids, expected_file_ids=[])
+        sid_b = body_b["sessionId"]
+        _wait_agent_text(page, [f"E2E_REPLY_{run}"])
+        wait_until(lambda: page.get_by_test_id(S.chat_input).is_enabled(), timeout=15)
+
+        new_btn = page.get_by_test_id("chat-new-session")
+        new_btn.click()
+        wait_until(lambda: page.locator('[data-role="user"]').count() == 0, timeout=10)
+        policy = page.get_by_test_id("chat-confirm-policy")
+        policy.select_option("manual")
+
+        body_a = _send_text(page, f"E2EAM_UX_SLOW_{run}", session_ids, expected_file_ids=[])
+        sid_a = body_a["sessionId"]
+        btn_j = page.locator('[data-testid="chat-message-list"] button').filter(has_text=name_j).last
+        btn_j.wait_for(state="visible", timeout=20_000)
+        wait_until(
+            lambda: page.get_by_test_id(S.chat_input).is_disabled() and btn_j.is_enabled(),
+            timeout=10,
+            description="A 会话忙窗内候选卡可点",
+        )
+        btn_j.click()
+        wait_until(lambda: "已选择" in page.locator('[data-role="agent"]').last.inner_text(), timeout=5)
+        assert page.get_by_test_id(S.chat_input).is_disabled(), "点切换前请求仍在忙窗队列里"
+
+        listener = _track_send_bodies(page, sent_after)
+        # A -> B -> A：在旧慢标题流尚未结束时切回原会话 A。
+        page.evaluate(
+            """async ({ sidB, sidA }) => {
+                const mod = await import('/src/stores/chat-store.ts');
+                await mod.useChatStore.getState().switchSession(sidB);
+                await mod.useChatStore.getState().switchSession(sidA);
+            }""",
+            {"sidB": sid_b, "sidA": sid_a},
+        )
+        # 等超过慢标题 2s 窗口，让旧流 finally 完全跑完（若有复活补发会在此时出现）。
+        page.wait_for_timeout(3500)
+
+        replayed = [b for b in sent_after if str(b.get("content", "")).startswith("我选择")]
+        assert replayed == [], f"切回原会话后旧排队选择复活补发：{replayed}"
+        assert page.locator('[data-role="user"]').count() == 1, "切回 A 后不应多出重发的用户消息"
+    finally:
+        if listener is not None:
+            page.remove_listener("request", listener)
+        for sid in list(session_ids):
+            try:
+                api.post("/api/chat/stop", json_body={"session_id": sid})
+            except Exception:
+                pass
+        _cleanup(api, created or [t["id"] for t in tools], session_ids)
+
+
+def test_am17_auto_policy_manual_double_trigger_runs_once(page, api):
+    """审查功能回归 #1 衍生：auto 流中手动重复触发确认（同 tick 调两次）与自动确认并存也只发 1 次确认。"""
+    run = _run_id()
+    row = [("note", "string", False, "-", "可选备注")]
+    tools = [{"id": f"e2e-am-auto0-{run}", "name": "AutoManualBench", "multi": False, "rows": row}]
+    session_ids: set[str] = set()
+    created: list[str] = []
+    sent: list[dict] = []
+    listener = _track_send_bodies(page, sent)
+    try:
+        created = _register_amx(api, tools, True)
+        _open_fresh_chat(page)
+        _set_policy(page, "auto")
+
+        query = f"E2EAM_AUTO0_{run}"
+        _send_text(page, query, session_ids, expected_file_ids=[])
+        # 卡片出现后立刻手动连调两次 resolveWorkspaceExecOp（与流结束 autoConfirmQueue 并存）。
+        btn = page.get_by_role("button", name="确认执行", exact=True).last
+        btn.wait_for(state="visible", timeout=20_000)
+        page.evaluate(
+            """async () => {
+                const mod = await import('/src/stores/chat-store.ts');
+                const st = mod.useChatStore.getState();
+                const m = st.messages.find(m => m.cards?.some(c => c.data?.kind === 'workspace-exec'));
+                if (!m) throw new Error('workspace-exec card not found');
+                const c = m.cards.find(c => c.data?.kind === 'workspace-exec');
+                void st.resolveWorkspaceExecOp(m.id, c.id, 'confirm');
+                void st.resolveWorkspaceExecOp(m.id, c.id, 'confirm');
+            }"""
+        )
+
+        wait_until(
+            lambda: "E2E_AM_RECEIPT" in page.get_by_test_id(S.chat_messages).inner_text(),
+            timeout=30,
+            description="工具执行结果出现",
+        )
+        page.wait_for_timeout(3500)
+
+        extra = [b for b in sent if b.get("content") != query]
+        assert len(extra) == 1, f"手动重复+auto 并存应只发 1 次确认，实际 {len(extra)} 次：{extra}"
+        assert extra[0].get("content") == "确认", f"确认请求应发送明确确认词「确认」，实际 {extra[0].get('content')!r}"
+    finally:
+        page.remove_listener("request", listener)
+        _restore_manual(page, api, session_ids, created)

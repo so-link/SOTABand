@@ -387,8 +387,14 @@ def test_direct_match_requires_confirmation(monkeypatch):
     ev_vague = run_coro(run_vague())
     assert executed == []
     assert "s1" in agent._pending_confirm  # 保持等待
-    # workspace-exec 确认门重试绝不重发确认卡（避免 auto 策略自动确认执行缓存参数）
-    assert [e for e in ev_vague if e.get("event") == "card"] == []
+    # 未识别回复重发同 op_id 确认卡供 manual 点选；auto 由前端按 op_id 幂等拦截不重复确认
+    vague_cards = [
+        e["data"] for e in ev_vague
+        if e.get("event") == "card" and e["data"].get("type") == "tool-confirm"
+    ]
+    assert len(vague_cards) == 1
+    assert vague_cards[0].get("card_id") == agent._pending_confirm["s1"]["op_id"]
+    assert vague_cards[0]["data"]["kind"] == "workspace-exec"
 
     # —— 第三轮：显式「确认」→ 真正执行 ——
     async def run2():
@@ -1040,3 +1046,92 @@ def test_cancel_words_clear_pending_selection_states(monkeypatch, tmp_path, stag
     env.run_turn(ctx, probe)
     assert len(env.state["pre_match_calls"]) == pre_match_count + 1
     assert env.state["pre_match_calls"][-1] == probe
+
+
+@pytest.mark.parametrize("word", ["取消", "Cancel", "算了"])
+def test_pending_agents_candidate_cancel_clears_without_card(monkeypatch, word):
+    """审查非阻塞 #3：⓪ 多候选 Agent 选择收到取消词 → 清 pending、不补发卡、不派发 Agent。"""
+    agent = _bare_agent()
+    agent._pending_agents["s1"] = {
+        "candidates": [
+            {"id": "ag_one", "name": "候选助手一"},
+            {"id": "ag_two", "name": "候选助手二"},
+        ],
+        "request": "帮我做分析",
+    }
+    dispatched = []
+
+    async def fake_dispatch(*a, **kw):
+        dispatched.append(a)
+        return
+        yield
+    monkeypatch.setattr(agent, "_dispatch_to_agent", fake_dispatch)
+
+    async def run():
+        return [ev async for ev in agent._execute_impl(
+            types.SimpleNamespace(session_id="s1", user_id="0"), word, [], [])]
+
+    events = run_coro(run())
+    assert "已取消" in "".join(e["data"].get("text", "") for e in events if e.get("event") == "content")
+    assert "s1" not in agent._pending_agents
+    assert not [e for e in events if e.get("event") == "card"]
+    assert dispatched == []
+
+
+def test_pending_agents_start_pending_cancel_clears_both_dicts(monkeypatch):
+    """⓪ 待启动/重投分支收到「取消」：不把「取消」拼进原请求重投，并清理配对的 _pending_agent_request。"""
+    agent = _bare_agent()
+    agent._pending_agent_request = {}
+    agent._pending_agents["s1"] = {
+        "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": "广州明天天气",
+    }
+    agent._pending_agent_request["s1"] = {
+        "agent_id": "weather-agent", "agent_name": "天气Agent", "request": "广州明天天气",
+    }
+    dispatched = []
+
+    async def fake_dispatch(*a, **kw):
+        dispatched.append(a)
+        return
+        yield
+    monkeypatch.setattr(agent, "_dispatch_to_agent", fake_dispatch)
+
+    async def run():
+        return [ev async for ev in agent._execute_impl(
+            types.SimpleNamespace(session_id="s1", user_id="0"), "取消", [], [])]
+
+    events = run_coro(run())
+    assert "已取消" in "".join(e["data"].get("text", "") for e in events if e.get("event") == "content")
+    assert "s1" not in agent._pending_agents
+    assert "s1" not in agent._pending_agent_request
+    assert dispatched == []
+
+
+def test_pending_agents_long_reply_does_not_silently_drop(monkeypatch):
+    """⓪ 待启动分支收到 >60 字非取消新输入：不静默 pop 掉 _pending_agents 待办。"""
+    agent = _bare_agent()
+    agent._pending_agent_request = {}
+    original_req = "原始天气请求"
+    agent._pending_agents["s1"] = {
+        "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": original_req,
+    }
+    long_text = "这是一条全新的长问题描述，用来确认旧待办不会被提前弹出后静默丢失" * 3
+    assert len(long_text) > 60
+
+    async def fake_match_agent(q):
+        assert q == long_text
+        return {"id": "other-agent", "name": "另一助手"}
+    monkeypatch.setattr(agent, "_match_agent", fake_match_agent)
+
+    async def fake_dispatch(target, req, session_key, user_id=""):
+        yield {"event": "content", "data": {"text": f"DISPATCHED:{target['id']}:{req}"}}
+    monkeypatch.setattr(agent, "_dispatch_to_agent", fake_dispatch)
+
+    async def run():
+        return [ev async for ev in agent._execute_impl(
+            types.SimpleNamespace(session_id="s1", user_id="0"), long_text, [], [])]
+
+    events = run_coro(run())
+    assert "s1" in agent._pending_agents, "长消息不应把旧 _pending_agents 静默弹掉"
+    assert agent._pending_agents["s1"]["request"] == original_req
+    assert any("DISPATCHED:other-agent:" in e["data"].get("text", "") for e in events if e.get("event") == "content")

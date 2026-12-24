@@ -99,7 +99,7 @@ def _select_response(messages: list) -> tuple[str, str | None, str]:
     """
     text = _message_text(messages)
     for rule in _RULES:
-        match = str(rule.get("match") or "")
+        match = str(rule.get("match") or "").replace("{{nonce}}", _NONCE)
         all_match = [
             str(item).replace("{{nonce}}", _NONCE)
             for item in (rule.get("all_match") or [])
