@@ -5526,5 +5526,393 @@
     ],
     "usage_count": 0,
     "created_at": "2026-07-03T09:10:28Z"
+  },
+  {
+    "id": "robot-observe",
+    "name": "机器狗只读观测",
+    "version": "0.1.0",
+    "type": "function",
+    "language": "python",
+    "status": "active",
+    "spec_path": "definitions/robot-observe.md",
+    "impl_path": "implementations/robot-observe/",
+    "input_schema": {},
+    "output_schema": {},
+    "param_meta": [
+      {
+        "name": "result_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "算法结果编号；给定时返回单条结果并把图片解码落盘",
+        "hints": [
+          "result-task-...-000001"
+        ],
+        "mode": "ai_results"
+      },
+      {
+        "name": "model_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "按模型编号过滤算法结果（ToolSchema T-08）",
+        "hints": [],
+        "mode": "ai_results"
+      },
+      {
+        "name": "task_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "按算法实例编号过滤算法结果（ToolSchema T-08）",
+        "hints": [],
+        "mode": "ai_results"
+      },
+      {
+        "name": "route_task_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "按业务路线任务编号过滤算法结果（ToolSchema T-08）",
+        "hints": [],
+        "mode": "ai_results"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "required": false,
+        "default": 10,
+        "desc": "算法结果列表最多返回条数，范围 1–200",
+        "hints": [
+          10,
+          20
+        ],
+        "mode": "ai_results"
+      },
+      {
+        "name": "page",
+        "type": "int",
+        "required": false,
+        "default": 1,
+        "desc": "媒体列表页码，从 1 开始",
+        "hints": [
+          1,
+          2
+        ],
+        "mode": "media_files"
+      },
+      {
+      "name": "page_size",
+      "type": "int",
+      "required": false,
+      "default": 20,
+      "desc": "媒体列表每页数量，范围 1–200",
+        "hints": [
+          20,
+          50
+        ],
+        "mode": "media_files"
+      },
+      {
+        "name": "task_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "按任务编号过滤媒体列表（ToolSchema T-10）",
+        "hints": [],
+        "mode": "media_files"
+      },
+      {
+        "name": "request_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "按媒体采集请求编号过滤，留空不过滤",
+        "hints": [],
+        "mode": "media_files"
+      }
+    ],
+    "modes": [
+      {
+        "id": "capabilities",
+        "name": "能力查询",
+        "desc": "读取设备实时能力、云台通道与在线状态"
+      },
+      {
+        "id": "streams",
+        "name": "视频流状态",
+        "desc": "读取本地视频流状态（本机当前为通道 0 本体、2 HM 可见光、3 HM 红外；无 K40T 通道 1）"
+      },
+      {
+        "id": "ai_results",
+        "name": "算法结果",
+        "desc": "读取单条算法结果（含图片落盘）或结果列表元数据"
+      },
+      {
+        "id": "media_files",
+        "name": "媒体列表",
+        "desc": "分页查询媒体库文件与上传状态"
+      }
+    ],
+    "tags": [
+      "机器狗",
+      "只读查询",
+      "能力查询",
+      "视频流",
+      "算法结果",
+      "媒体库"
+    ],
+    "usage_count": 0,
+    "created_at": "2026-12-16"
+  },
+  {
+    "id": "ptz-closed-loop-control",
+    "name": "云台控制（验收 / 操作）",
+    "version": "0.6.0",
+    "type": "function",
+    "language": "python",
+    "status": "active",
+    "spec_path": "definitions/ptz-closed-loop-control.md",
+    "impl_path": "implementations/ptz-closed-loop-control/",
+    "input_schema": {},
+    "output_schema": {},
+    "param_meta": [
+      {
+        "name": "channels",
+        "type": "string",
+        "required": false,
+        "default": "2,3",
+        "desc": "要测的云台通道，逗号分隔：2=HM 可见光，3=HM 红外",
+        "hints": [
+          "2,3",
+          "2",
+          "3"
+        ],
+        "mode": "test"
+      },
+      {
+        "name": "include_photo",
+        "type": "bool",
+        "required": false,
+        "default": true,
+        "desc": "是否测拍照：通道 2 拍可见光与红外，通道 3 拍红外",
+        "hints": [
+          true,
+          false
+        ],
+        "mode": "test"
+      },
+      {
+        "name": "dry_run",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "desc": "只生成计划、不读配置、不下发任何指令",
+        "hints": [
+          true,
+          false
+        ],
+        "mode": "test"
+      },
+      {
+        "name": "channel",
+        "type": "int",
+        "required": false,
+        "default": 2,
+        "desc": "云台通道：2=HM 可见光，3=HM 红外",
+        "hints": [
+          2,
+          3
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "action",
+        "type": "string",
+        "required": false,
+        "default": "position",
+        "desc": "操作类型：position=定位 / move=方向短租约 / zoom=连续变焦 / center=回中 / stop=停止 / photo=拍照 / thermal=单次测温",
+        "hints": [
+          "position",
+          "move",
+          "zoom",
+          "center",
+          "stop",
+          "photo",
+          "thermal"
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "pan_deg",
+        "type": "float",
+        "required": false,
+        "default": null,
+        "desc": "水平角（度），范围 0–360",
+        "hints": [
+          30,
+          90
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "tilt_deg",
+        "type": "float",
+        "required": false,
+        "default": null,
+        "desc": "俯仰角（度），范围 -90–90",
+        "hints": [
+          -10,
+          30
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "zoom",
+        "type": "float",
+        "required": false,
+        "default": null,
+        "desc": "变焦倍率，仅通道 2，范围 1–32",
+        "hints": [
+          1,
+          2,
+          4
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "camera_channel",
+        "type": "int",
+        "required": false,
+        "default": 1,
+        "desc": "拍照镜头：1=HM 可见光，2=HM 红外；0 本期禁用（本机无 K40T）",
+        "hints": [
+          1,
+          2
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "photo_after",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "desc": "action=position 时定位后是否拍照",
+        "hints": [
+          false,
+          true
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "dry_run",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "desc": "只生成计划、不读配置、不下发任何指令",
+        "hints": [
+          true,
+          false
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "direction",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "方向：move 用 up/down/left/right（默认 right）；zoom 用 in/out/stop（默认 in）",
+        "hints": [
+          "right",
+          "left",
+          "up",
+          "down",
+          "in",
+          "out",
+          "stop"
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "duration_ms",
+        "type": "int",
+        "required": false,
+        "default": 300,
+        "desc": "move/zoom 短租约时长（毫秒），范围 100–500",
+        "hints": [
+          100,
+          300,
+          500
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "speed",
+        "type": "int",
+        "required": false,
+        "default": 20,
+        "desc": "move 速度，范围 1–100",
+        "hints": [
+          20,
+          50,
+          100
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "type",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "action=thermal 时必填：point=点测温，region=区域测温",
+        "hints": [
+          "point",
+          "region"
+        ],
+        "mode": "operate"
+      },
+      {
+        "name": "points",
+        "type": "list",
+        "required": false,
+        "default": null,
+        "desc": "action=thermal 时必填：归一化坐标 0–1000 整数，点传 [x,y]，区域传 [x1,y1,x2,y2]",
+        "hints": [
+          [
+            500,
+            500
+          ],
+          [
+            420,
+            610,
+            600,
+            700
+          ]
+        ],
+        "mode": "operate"
+      }
+    ],
+    "modes": [
+      {
+        "id": "test",
+        "name": "全功能测试",
+        "desc": "遍历 HM 通道 2/3，覆盖复位、定位、停止、方向短租约、可见光变焦、回中、拍照、结尾复位"
+      },
+      {
+        "id": "operate",
+        "name": "按参数操作",
+        "desc": "按参数执行单个定位/转动/变焦/回中/停止/拍照/测温动作"
+      }
+    ],
+    "tags": [
+      "机器狗",
+      "云台",
+      "测试",
+      "验收",
+      "双光谱"
+    ],
+    "usage_count": 0,
+    "created_at": "2026-12-08",
+    "updated_at": "2026-12-16"
   }
 ]
