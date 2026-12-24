@@ -49,6 +49,10 @@ def _load_dotenv() -> None:
     _file_values.clear()
     child = os.getenv("SOTABAND_CHILD_PROCESS") == "1"
     private = {"SOTABAND_OPS_TOKEN", "SOTABAND_ONBOARD_CONFIG"}
+    # 机器人网关配置（地址/令牌）由 resources/tools/_robot/config.py 每次调用时
+    # 直接读项目根 .env；这里不注入 os.environ，避免令牌经进程环境传播给工具/
+    # Agent 子进程或写进日志。
+    robot_keys = {"ROBOT_GATEWAY_URL", "ROBOT_TOKEN"}
     if child:
         for key in private:
             if os.getenv(key):
@@ -70,6 +74,8 @@ def _load_dotenv() -> None:
             key, _, val = line.partition("=")
             key = key.strip()
             if child and key.upper() in private:
+                continue
+            if key and key.upper() in robot_keys:
                 continue
             if key and key not in {"SOTABAND_MODE", "SOTABAND_CHILD_PROCESS"} and key not in os.environ:
                 value = _strip_inline_comment(val).strip('"').strip("'")

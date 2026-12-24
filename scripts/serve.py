@@ -19,10 +19,15 @@ SOTABand 一键安装 / 启动脚本（Windows / macOS / Linux）
 端口与监听地址在仓库根目录 .env 中配置:
     SOTABAND_API_HOST / SOTABAND_API_PORT   后端（默认 127.0.0.1:8201）
     SOTABAND_WEB_PORT                       前端（开发/预览共用，默认 8200）
+
+机器人网关（04 动作适配）同样在仓库根目录 .env 中配置，工具每次调用自行读取，
+本脚本只做启动前完整性检查，不向子进程/前端传递令牌:
+    ROBOT_GATEWAY_URL / ROBOT_TOKEN         网关地址与令牌（两项都填才生效）
 """
 
 import argparse
 import os
+import re
 import shutil
 import signal
 import socket
@@ -35,6 +40,8 @@ ROOT = Path(__file__).resolve().parent.parent
 VENV = ROOT / "venv"
 RUN_DIR = ROOT / ".run"
 IS_WIN = os.name == "nt"
+# 机器人网关配置只由工具直接读 .env；宿主环境里可能残留的同名变量一律不传给子进程。
+_ROBOT_ENV_KEYS = ("ROBOT_GATEWAY_URL", "ROBOT_TOKEN")
 
 # Windows 控制台默认 GBK，编不了 ⚠ 这类字符；输出被重定向到文件时同样如此。
 # print 抛 UnicodeEncodeError 会直接打断安装流程（曾把「工具依赖检查失败」的
@@ -70,6 +77,14 @@ def run(cmd, cwd=None, check=True, quiet=False, env=None) -> int:
 
 # ── .env 与环境 ──────────────────────────────────────────────
 
+def _strip_inline_comment(value: str) -> str:
+    """剥离 .env 行内注释（与 config/settings.py 同一规则：引号值不剥、非引号只剥「空白+#」）。"""
+    raw = value.strip()
+    if raw.startswith(('"', "'")):
+        return raw
+    return re.sub(r"\s+#.*$", "", raw).strip()
+
+
 def load_dotenv() -> dict:
     out = {}
     env_file = ROOT / ".env"
@@ -79,8 +94,24 @@ def load_dotenv() -> dict:
             if not t or t.startswith("#") or "=" not in t:
                 continue
             k, _, v = t.partition("=")
-            out[k.strip()] = v.strip().strip('"').strip("'")
+            out[k.strip()] = _strip_inline_comment(v).strip('"').strip("'")
     return out
+
+
+def _check_robot_env(env_cfg: dict) -> None:
+    """启动前检查 .env 里的机器人网关配置；只提示/中止，不向子进程传递任何值。
+
+    工具在调用时自行读取项目根 .env（resources/tools/_robot/config.py），
+    这里只避免“配了一半/地址写错”到真机调用时才发现。
+    """
+    gateway_url = (env_cfg.get("ROBOT_GATEWAY_URL") or "").strip()
+    token = (env_cfg.get("ROBOT_TOKEN") or "").strip()
+    if bool(gateway_url) != bool(token):
+        fail("机器人网关配置不完整：请在 .env 中同时设置 ROBOT_GATEWAY_URL 与 ROBOT_TOKEN")
+    if gateway_url and not gateway_url.startswith(("http://", "https://")):
+        fail(f"机器人网关地址必须是 http(s)://host[:port]：.env 中的 ROBOT_GATEWAY_URL={gateway_url}")
+    if not gateway_url:
+        info("⚠ 未在 .env 配置机器人网关（ROBOT_GATEWAY_URL / ROBOT_TOKEN）：机器人工具调用将报未配置错误（不影响其它功能）")
 
 
 def venv_python() -> Path:
@@ -396,6 +427,7 @@ def serve(mode: str, skip_tools: bool, rebuild_frontend: bool, mirror: str | Non
             shutil.copy(ROOT / ".env.example", ROOT / ".env")
             sys.exit(1)
         fail("未找到 .env 和 .env.example，无法确定 LLM 配置")
+    _check_robot_env(env_cfg)
 
     host = env_cfg.get("SOTABAND_API_HOST", "127.0.0.1")
     api_port = int(env_cfg.get("SOTABAND_API_PORT", "8201"))
@@ -421,12 +453,15 @@ def serve(mode: str, skip_tools: bool, rebuild_frontend: bool, mirror: str | Non
     RUN_DIR.mkdir(exist_ok=True)
     stop_managed()
 
+    inherited = {k: v for k, v in os.environ.items() if k not in _ROBOT_ENV_KEYS}
     child_env = {
-        **os.environ,
+        **inherited,
         "SOTABAND_API_HOST": host,
         "SOTABAND_API_PORT": str(api_port),
         "SOTABAND_WEB_PORT": str(web_port),
     }
+    # 前端进程同样拿不到机器人配置（.env 在项目根，工具每次调用自行读取）。
+    frontend_env = dict(child_env)
 
     # --no-proxy-headers：保持 request.client 为真实直连方（本机 Vite 代理），
     # 否则 uvicorn 会把 X-Forwarded-For 里的外部 IP 当成客户端，导致
@@ -441,7 +476,7 @@ def serve(mode: str, skip_tools: bool, rebuild_frontend: bool, mirror: str | Non
     ok(f"后端已启动: http://{host}:{api_port}  (日志: .run/backend.log)")
 
     web_cmd = ([npm_exe(), "run", "dev"] if mode == "dev" else [npm_exe(), "run", "preview"])
-    frontend_proc = spawn(web_cmd, ROOT / "frontend", RUN_DIR / "frontend.log", child_env)
+    frontend_proc = spawn(web_cmd, ROOT / "frontend", RUN_DIR / "frontend.log", frontend_env)
     if not wait_http(f"http://127.0.0.1:{web_port}/", timeout=30):
         backend.terminate()
         frontend_proc.terminate()
