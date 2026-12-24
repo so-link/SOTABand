@@ -13,11 +13,11 @@ stdin/stdout JSON-line 通道。为区分「旧执行协议」与「通信帧」
 
 帧类型（type）：
     agent_ready            o  on_start 成功，订阅已提交
-    cancel_scope           i  按 mission_id / req_id 或 scope=all 取消
+    cancel_scope           i  按 run_id / req_id 或 scope=all 取消
     cancel_ack             o  同一 req 先 accepted，任务清理完毕再 stopped
-    mission_reset          i  撤销任务工作，清理订阅，调用复位钩子
-    mission_reset_ack      o  复位结果 {ok, error?}
-    tool_gateway_call      o  工具请求 {tool_id, params, mission}
+    run_reset          i  撤销任务工作，清理订阅，调用复位钩子
+    run_reset_ack      o  复位结果 {ok, error?}
+    tool_gateway_call      o  工具请求 {tool_id, params, run}
     tool_gateway_response  i  工具回执 {ok, result|error}
     bus_subscribe          o  子→主：登记订阅
     bus_publish            o  子→主：发布消息 {channel, message}
@@ -27,6 +27,8 @@ stdin/stdout JSON-line 通道。为区分「旧执行协议」与「通信帧」
       （user_id = 服务端注入的调用者 uid，被调侧据此覆写执行身份；旧帧缺字段时回退默认）
     agent_reply            o  子→主：RPC 应答 {ok, result|error}
     agent_call_response    i  主→子：（发起方收到的 RPC 结果回执）
+    runtime_call           o  服务控制请求 {operation, params}
+    runtime_call_response  i  服务控制回执 {ok, result|error}
     platform_call          o  子→主：平台工具调用 {tool, args, session_id, user_id}
     platform_call_response i  主→子：平台调用回执（网关返回的结构化结果）
     api_denied             o  板端系统 API 拒绝记录，主进程绑定来源
@@ -39,31 +41,35 @@ stdin/stdout JSON-line 通道。为区分「旧执行协议」与「通信帧」
 - 订阅随进程生命周期：进程退出后主进程自动清理其订阅与悬挂请求。
 """
 
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 
-class MissionEnvelope(TypedDict, total=False):
-    mission_id: str
-    alert_id: str
-    step_id: str
-    request_id: str
-    correlation_id: str
-    req_id: str
-    parent_call_id: str | None
+class RunContext(TypedDict, total=False):
+    scope: Literal["service", "run"]
+    run_id: str
+    release_id: str
+    scheme_version: str
     scheme_id: str
+    service_id: str
     role_id: str
     caller_agent_id: str
     caller_instance_id: str
-    authority_epoch: int
+    instance_generation: int
+    request_id: str
+    parent_call_id: str
     deadline_ms: int
+
+
+    req_id: str
+    operation_id: str
 
 
 PROTOCOL_VERSION = 1
 FRAME_AGENT_READY = "agent_ready"
 FRAME_CANCEL_SCOPE = "cancel_scope"
 FRAME_CANCEL_ACK = "cancel_ack"
-FRAME_MISSION_RESET = "mission_reset"
-FRAME_MISSION_RESET_ACK = "mission_reset_ack"
+FRAME_RUN_RESET = "run_reset"
+FRAME_RUN_RESET_ACK = "run_reset_ack"
 FRAME_TOOL_GATEWAY_CALL = "tool_gateway_call"
 FRAME_TOOL_GATEWAY_RESPONSE = "tool_gateway_response"
 
@@ -75,6 +81,8 @@ FRAME_BUS_MESSAGE = "bus_message"
 FRAME_AGENT_CALL = "agent_call"
 FRAME_AGENT_REPLY = "agent_reply"
 FRAME_AGENT_CALL_RESPONSE = "agent_call_response"
+FRAME_RUNTIME_CALL = "runtime_call"
+FRAME_RUNTIME_CALL_RESPONSE = "runtime_call_response"
 FRAME_PLATFORM_CALL = "platform_call"
 FRAME_PLATFORM_CALL_RESPONSE = "platform_call_response"
 FRAME_API_DENIED = "api_denied"
@@ -84,9 +92,10 @@ BUS_FRAME_TYPES = frozenset({
     FRAME_BUS_SUBSCRIBE, FRAME_BUS_UNSUBSCRIBE, FRAME_BUS_PUBLISH,
     FRAME_BUS_MESSAGE, FRAME_AGENT_CALL, FRAME_AGENT_REPLY,
     FRAME_AGENT_CALL_RESPONSE,
+    FRAME_RUNTIME_CALL, FRAME_RUNTIME_CALL_RESPONSE,
     FRAME_PLATFORM_CALL, FRAME_PLATFORM_CALL_RESPONSE,
     FRAME_API_DENIED, FRAME_WORKSPACE_AUDIT, FRAME_AGENT_READY, FRAME_CANCEL_SCOPE, FRAME_CANCEL_ACK,
-    FRAME_MISSION_RESET, FRAME_MISSION_RESET_ACK, FRAME_TOOL_GATEWAY_CALL,
+    FRAME_RUN_RESET, FRAME_RUN_RESET_ACK, FRAME_TOOL_GATEWAY_CALL,
     FRAME_TOOL_GATEWAY_RESPONSE,
 })
 
@@ -108,3 +117,26 @@ def is_frame(obj) -> bool:
 def is_bus_frame(obj) -> bool:
     """是否为通信类帧（区别于执行事件流）。"""
     return is_frame(obj) and obj.get("type") in BUS_FRAME_TYPES
+
+_RUNTIME_FIELDS = {
+    "run.start": {"event_id", "event_type", "payload"},
+    "run.cancel": {"run_id", "reason"},
+    "run.status": {"run_id"},
+}
+
+
+def validate_runtime_request(req, operation, params):
+    """Accept only the operation arguments. The host binds all identity fields."""
+    if not isinstance(req, str) or not req or not isinstance(operation, str):
+        raise ValueError("invalid request")
+    fields = _RUNTIME_FIELDS.get(operation)
+    if not fields or not isinstance(params, dict):
+        raise ValueError("invalid operation")
+    if params.keys() - fields or (fields - {"reason"}) - params.keys():
+        raise ValueError("unexpected or missing fields")
+    for key, value in params.items():
+        if key == "payload":
+            if not isinstance(value, dict):
+                raise ValueError("invalid payload")
+        elif not isinstance(value, str) or not value.strip():
+            raise ValueError("invalid argument")

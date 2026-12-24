@@ -1,184 +1,173 @@
-"""主进程工具门面和 ToolSchema 结果归一化。"""
+"""One admission path for Run and service calls. A lost reply is never a retry permit."""
 
+import asyncio
 import logging
-from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ValidationError
-
+from core.executor.invocation import InvocationResult
 from core.executor.tool_executor import ToolExecutor
-from core.mission.models import now_ms
+from core.run.models import ArtifactRef
+from core.user_db import sqlite3
 
-
-class ToolResult(BaseModel):
-    request_id: str
-    mission_id: str
-    step_id: str
-    tool: str
-    phase: Literal["ACCEPTED", "RUNNING", "SUCCEEDED", "FAILED", "REJECTED", "DUPLICATE"]
-    final: bool
-    code: str
-    message: str | None = None
-    evidence: Literal["gateway", "sdk", "telemetry", "server"] | None = None
-    observed_at: int
-    data: Any = {}
-    quality: dict = {"status": "WAITING"}
-    retryable: bool = False
-    warnings: list[str] = []
-
-    @classmethod
-    def normalize(cls, tool, env, raw, *, controlled=False):
-        raw = raw if isinstance(raw, dict) else {}
-        success = raw.get("status") == "success" or raw.get("code") == "OK"
-        phase = raw.get("phase") or (
-            ("ACCEPTED" if controlled else "SUCCEEDED") if success else "FAILED"
-        )
-        final = (
-            phase not in {"ACCEPTED", "RUNNING"}
-            and raw.get("final", not controlled or phase != "SUCCEEDED") is True
-        )
-        code = raw.get("code") or ("INTERNAL_ERROR" if phase in {"FAILED", "REJECTED"} else "OK")
-        if phase in {"SUCCEEDED", "ACCEPTED", "RUNNING"} and code != "OK":
-            phase, final = "FAILED", True
-        if code == "TIMEOUT":
-            final = False
-        if (
-            controlled
-            and phase == "SUCCEEDED"
-            and (not final or raw.get("evidence") not in {"server", "telemetry"})
-        ):
-            phase, final = "RUNNING", False
-        if (
-            tool == "photo_capture"
-            and phase == "SUCCEEDED"
-            and (not isinstance(raw.get("data"), dict) or not raw["data"].get("file_id"))
-        ):
-            phase, final = "RUNNING", False
-        if tool == "thermal_measure_once" and (
-            not isinstance(raw.get("quality"), dict) or raw["quality"].get("status") != "LIVE"
-        ):
-            raw = {**raw, "data": None}
-            if phase == "SUCCEEDED":
-                phase, final = "RUNNING", False
-        ids = {
-            "tool": tool,
-            "request_id": env.get("request_id") or uuid4().hex,
-            "mission_id": env.get("mission_id", ""),
-            "step_id": env.get("step_id") or env.get("req_id", ""),
-        }
-        try:
-            return cls(
-                **ids,
-                phase=phase,
-                final=final,
-                code=code,
-                message=raw.get("message"),
-                observed_at=raw.get("observed_at", now_ms()),
-                data=raw.get("data", {}),
-                evidence=raw.get("evidence"),
-                quality=raw.get("quality") or {"status": "WAITING"},
-                retryable=not controlled and raw.get("retryable", False),
-                warnings=raw.get("warnings", []),
-            )
-        except ValidationError:
-            return cls(
-                **ids, phase="FAILED", final=True, code="INTERNAL_ERROR", observed_at=now_ms()
-            )
+logger = logging.getLogger(__name__)
 
 
 class ToolGateway:
-    def __init__(self, policy, *, release=None, audit=None, coordinator=None, executor=None):
-        self.policy = policy
+    def __init__(self, release, access, manager, audit):
         self.release = release
+        self.access = access
+        self.manager = manager
         self.audit = audit
-        self.coordinator = coordinator
-        self.executor = executor
+        self.slots = {
+            tid: asyncio.Semaphore(meta.concurrency_limit) for tid, meta in release.tools.items()
+        }
 
-    async def call(
-        self, caller_agent_id, caller_role, tool_id, params, envelope, device_capabilities
-    ):
-        env = dict(envelope)
-        env.setdefault("request_id", uuid4().hex)
-        decision = self.policy.authorize_tool_call(
-            caller_agent_id, caller_role, tool_id, params, env, device_capabilities
+    def reject(self, context, actor, tool_id, code):
+        self.audit.record(
+            "tool_rejected", context.get("run_id"), actor=actor, tool_id=tool_id, code=code
         )
-        if not decision.allowed:
-            return ToolResult.normalize(
-                tool_id,
-                env,
-                {"phase": "REJECTED", "code": decision.code, "message": decision.reason},
-            )
-        meta = self.policy.tools[tool_id]
-        params = decision.sanitized_params
+        return InvocationResult(
+            operation_id=context.get("operation_id") or uuid4().hex,
+            request_id=context.get("request_id") or uuid4().hex,
+            status="rejected",
+            dispatch_state="not_dispatched",
+            code=code,
+        )
 
-        async def execute():
-            if meta.risk_level != "SAFE" and set(meta.requires_capabilities) - set(
-                device_capabilities
-            ):
-                return {"code": "ACTION_UNSUPPORTED", "phase": "REJECTED"}
-            if self.executor:
-                return await self.executor(tool_id, params, env)
-            raw = await ToolExecutor._execute_approved(
-                self.release,
-                tool_id,
-                params,
-                env,
-                caller_agent_id=caller_agent_id,
-                caller_role=caller_role,
-            )
-            # 子进程只报告被拒的 API，审计归属始终取自本次宿主授权。
-            denied = raw.pop("_sb_api_denials", []) if isinstance(raw, dict) else []
-            if self.audit and isinstance(denied, list):
-                for api_id in denied[:16]:
-                    self.audit.record(
-                        "policy_denied",
-                        env.get("mission_id"),
-                        env.get("alert_id"),
-                        caller=caller_agent_id,
-                        caller_role=caller_role,
-                        tool_id=tool_id,
-                        api_id=str(api_id)[:128],
-                        request_id=env["request_id"],
-                        code="POLICY_FORBIDDEN",
-                    )
-            return raw
+    async def call(self, principal, tool_id, params, context, binding=None):
+        run_id = context.get("run_id")
+        actor = principal.agent_id
+        operation_id = context.get("operation_id") or uuid4().hex
 
-        try:
-            if meta.risk_level != "SAFE" and (
-                meta.requires_authority or meta.tool_class == "hardware_exclusive"
-            ):
-                if not self.coordinator:
-                    raise PermissionError("missing dog coordinator")
-                result = await self.coordinator.dispatch(
-                    tool_id, params, env, execute, policy=self.policy
+        def reject(code):
+            return self.reject(context, actor, tool_id, code)
+
+        def allowed():
+            return self.access.authorize_tool_call(
+                principal, tool_id, run_id=run_id, binding=binding
+            ).allowed
+
+        if not isinstance(tool_id, str) or not isinstance(params, dict) or not allowed():
+            return reject("ACCESS_DENIED")
+        async with self.slots[tool_id]:
+            if not allowed():
+                return reject("ACCESS_DENIED")
+            # Reserve the durable intent and transfer ownership to this task synchronously.
+            # No task scheduling or suspension between the final check and executor entry.
+            accepted = None
+
+            def submit(record):
+                nonlocal accepted
+                accepted = record
+
+            try:
+                self.release.read_code("tool", tool_id)
+                op = self.manager.dispatch(
+                    run_id, operation_id, tool_id, actor, params, submit, service_valid=allowed
                 )
-            else:
-                result = ToolResult.normalize(
-                    tool_id, env, await execute(), controlled=meta.controlled
+            except (ValueError, PermissionError) as exc:
+                return reject(
+                    "IDEMPOTENCY_CONFLICT"
+                    if str(exc) == "IDEMPOTENCY_CONFLICT"
+                    else "ACCESS_DENIED"
                 )
-        except TimeoutError:
-            result = ToolResult.normalize(tool_id, env, {"code": "TIMEOUT"})
-        except Exception as exc:
-            logging.getLogger(__name__).exception("工具执行失败")
-            result = ToolResult.normalize(
-                tool_id, env, {"code": "INTERNAL_ERROR", "message": str(exc)}
+            except (sqlite3.Error, OSError):
+                return reject("STORAGE_FAILURE")
+            ids = {"operation_id": op.operation_id, "request_id": op.request_id}
+            if accepted is None:
+                # Operation records contain facts, not replayable payloads.
+                return InvocationResult(
+                    **ids, dispatch_state="unknown", status="unknown", code="DUPLICATE_OPERATION"
+                )
+            result = InvocationResult(
+                **ids, dispatch_state="unknown", status="unknown", code="UNKNOWN"
             )
-        if self.coordinator and not (
-            meta.requires_authority or meta.tool_class == "hardware_exclusive"
+            try:
+                if not allowed():
+                    return result
+                raw = await ToolExecutor._execute_approved(
+                    self.release,
+                    tool_id,
+                    params,
+                    {**context, **ids},
+                    caller_agent_id=actor,
+                    caller_role=binding.role_id if binding else principal.service_id,
+                )
+                result = self.normalize(ids, raw)
+            except Exception:
+                logger.exception("Tool outcome not confirmed: %s", operation_id)
+            finally:
+                # Cancellation after dispatch also records an uncertain outcome.
+                persisted = True
+                try:
+                    self.manager.record_result(result)
+                except (sqlite3.Error, OSError):
+                    persisted = False
+                    self.manager.mark_unhealthy()
+                    logger.exception("Operation result persistence failed: %s", operation_id)
+                self.audit.record(
+                    "tool_result",
+                    run_id,
+                    actor=actor,
+                    tool_id=tool_id,
+                    status=result.status,
+                    code=result.code,
+                    persisted=persisted,
+                    **ids,
+                )
+            if run_id:
+                self._register_artifacts(run_id, result)
+            return result
+
+    def _register_artifacts(self, run_id, result):
+        for item in result.artifacts:
+            try:
+                ref = ArtifactRef.model_validate({**item, "run_id": run_id})
+            except ValueError:
+                logger.warning("Invalid artifact for operation %s", result.operation_id)
+                continue
+            try:
+                self.manager.artifacts.register(ref)
+            except (sqlite3.Error, OSError):
+                self.manager.mark_unhealthy()
+                logger.exception("Artifact registration failed: %s", result.operation_id)
+                break
+
+    @staticmethod
+    def normalize(ids, raw):
+        status = raw.get("status")
+        known = {
+            "success": "succeeded",
+            "succeeded": "succeeded",
+            "failed": "failed",
+            "rejected": "rejected",
+        }
+        if (
+            status not in known
+            or raw.get("dispatch_state") in ("dispatched", "unknown")
+            or raw.get("code") in ("TIMEOUT", "UNKNOWN")
         ):
-            await self.coordinator.report_signal(result.code)
-        if not meta.retryable:
-            result.retryable = False
-        if self.audit:
-            self.audit.record(
-                "tool_executed",
-                result.mission_id,
-                env.get("alert_id"),
-                tool=tool_id,
-                request_id=result.request_id,
-                step_id=result.step_id,
-                code=result.code,
-                phase=result.phase,
-                final=result.final,
+            return InvocationResult(
+                **ids,
+                status="unknown",
+                dispatch_state="unknown",
+                code="UNKNOWN",
+                message=str(raw.get("message", "")),
             )
-        return result
+        artifacts = raw.get("artifacts", [])
+        if not isinstance(artifacts, list) or not all(isinstance(item, dict) for item in artifacts):
+            logger.warning("Invalid artifact list for operation %s", ids["operation_id"])
+            artifacts = (
+                [item for item in artifacts if isinstance(item, dict)]
+                if isinstance(artifacts, list)
+                else []
+            )
+        return InvocationResult(
+            **ids,
+            status=known[status],
+            dispatch_state="completed",
+            code=str(raw.get("code") or ("OK" if known[status] == "succeeded" else status.upper())),
+            message=str(raw.get("message", "")),
+            data=raw.get("data"),
+            artifacts=artifacts,
+        )

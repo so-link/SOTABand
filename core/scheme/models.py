@@ -1,10 +1,8 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
+from pydantic import BaseModel, ConfigDict, Field
 
 from core.resource.governance import Isolation
-
-Level = Literal["R0", "R1", "R2", "R3"]
 
 
 class Model(BaseModel):
@@ -13,11 +11,10 @@ class Model(BaseModel):
 
 class RoleBinding(Model):
     agent_id: str = Field(pattern=r"^[\w-]+$")
-    state_isolation: Isolation = "per_mission"
+    state_isolation: Isolation = "per_run"
     required: bool = True
     max_concurrency: int = Field(default=1, ge=1)
     allowed_tools: list[str] = []
-    max_risk_level: Level = "R0"
 
 
 class CollaborationEdge(Model):
@@ -28,12 +25,8 @@ class CollaborationEdge(Model):
     channels: list[str] = []
 
 
-class SchemePolicyCeiling(Model):
-    max_risk_level: Level = "R1"
-    forbidden_actions: list[str] = ["move_body", "leave_route"]
-    mission_timeout_ms: int = Field(default=60000, gt=0)
-    max_review_iterations: int = Field(default=2, ge=0)
-    action_cooldowns: dict[str, NonNegativeInt] = {}
+class ExecutionLimits(Model):
+    timeout_ms: int = Field(default=60000, gt=0, strict=True)
 
 
 class TaskScheme(Model):
@@ -46,4 +39,4 @@ class TaskScheme(Model):
     roles: dict[str, RoleBinding]
     edges: list[CollaborationEdge] = []
     infra_deps: list[str] = []
-    policy_ceiling: SchemePolicyCeiling = SchemePolicyCeiling()
+    execution_limits: ExecutionLimits = ExecutionLimits()

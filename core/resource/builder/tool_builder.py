@@ -29,7 +29,7 @@ def debug_round_limit(entry: dict | None, requested: int) -> int:
     from core.resource.governance import ToolGovernanceMeta
 
     meta = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
-    return min(requested, 1) if meta.controlled or not meta.retryable else requested
+    return min(requested, meta.max_debug_rounds or requested, 1 if meta.side_effect != "none" else requested)
 
 
 def _debug_max_rounds() -> int:
@@ -200,7 +200,11 @@ def _call_tool(tool_name: str, **params) -> dict:
             break
     if tool_dir is None:
         return {"status": "failed", "message": f"Tool '{tool_name}' (id={tool_id}) not found"}
+    from core.executor.tool_executor import ToolExecutor
     tool_file = tool_dir / "tool.py"
+    blocked = ToolExecutor._registry_gate(tool_id, tool_file.read_bytes().decode("utf-8"))
+    if blocked is not None:
+        return blocked
     py_exe = sys.executable
     for _rel in (("bin", "python"), ("Scripts", "python.exe")):
         _cand = tool_dir.joinpath(".venv", *_rel)
@@ -897,7 +901,7 @@ FINAL CHECKLIST (verify before output):
         from core.resource.registry.tool_registry import find_tool_entry
         from core.security.trusted_boundary import scan_registered
 
-        scan = scan_registered(code, tid, (find_tool_entry(tid) or {}).get("governance"))
+        scan = scan_registered(code, tid, (find_tool_entry(tid) or {}).get("governance"), resource_kind="tool")
         if not scan.ok:
             msg = "静态安全审查未通过：\n" + "\n".join(f"- {e}" for e in scan.errors)
             return {
@@ -921,7 +925,7 @@ FINAL CHECKLIST (verify before output):
             else:
                 result = await asyncio.wait_for(exec_coro, timeout=exec_timeout + 10)
         except TimeoutError:
-            result = {"status": "failed", "message": f"工具执行超时 ({exec_timeout}秒)", "error": "TimeoutError"}
+            result = {"status": "failed", "message": f"工具执行超时 ({exec_timeout}秒)", "error": "TimeoutError", "dispatch_state": "unknown"}
         except Exception as e:
             # 执行器本身抛异常时，把堆栈保留下来供自动调试定位
             logger.debug("sandbox_execute 捕获异常", exc_info=True)
@@ -931,7 +935,12 @@ FINAL CHECKLIST (verify before output):
                 "message": f"工具执行失败: {e!s}\n\nTraceback:\n{_tb.format_exc()}",
                 "error": f"{type(e).__name__}: {e!s}",
                 "stderr": _tb.format_exc(),
+                "dispatch_state":"unknown",
             }
+
+        if (result.get("code") in ("TIMEOUT","UNKNOWN") or result.get("status")=="unknown"
+                or result.get("dispatch_state") in ("unknown","dispatched")):
+            result.update(status="unknown",dispatch_state="unknown")
 
         # 失败时若 stderr 为空（工具自身 try/except 吞掉了异常），
         # 把完整结果补进 stderr —— 自动调试依赖 stderr 定位问题，
@@ -956,6 +965,7 @@ FINAL CHECKLIST (verify before output):
             stderr = "\n".join(parts)
 
         return {
+            "dispatch_state": result.get("dispatch_state"),
             "exit_code": 0 if result.get("status") == "success" else 1,
             "stdout": json.dumps(result, ensure_ascii=False),
             "stderr": stderr,
@@ -1459,6 +1469,10 @@ FINAL CHECKLIST (verify before output):
                     success = True
 
             yield {"event": "exec_result", "round": round_num, "stdout": exec_result["stdout"], "stderr": exec_result["stderr"], "success": success}
+
+            if exec_result.get("dispatch_state") == "unknown":
+                yield {"event":"stopped","round":round_num,"message":"执行结果未知，已停止自动调试"}
+                return
 
             # ── ②b 运行时安全事件上报 ──
             if isinstance(output_data, dict) and output_data.get("_security_violations"):

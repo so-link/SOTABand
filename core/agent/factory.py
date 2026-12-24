@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from config.settings import settings
-from core.agent.protocol import make_frame
+from core.agent.protocol import FRAME_RUNTIME_CALL, FRAME_RUNTIME_CALL_RESPONSE, make_frame
 from core.user_paths import current_uid, is_onboard_mode
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -141,6 +141,7 @@ class AgentInstanceRecord:
     delivering: dict | None = None
     queued: dict[str, dict] = field(default_factory=dict)
     routes: dict[asyncio.Task, dict] = field(default_factory=dict)
+    service_routes: set[asyncio.Task] = field(default_factory=set)
     caller_uids: dict[str, str] = field(default_factory=dict)
     subscriptions: set[str] = field(default_factory=set)
     # 每个控制请求有独立的应答通道，绝不与普通事件争抢或共用丢弃策略。
@@ -179,21 +180,30 @@ class AgentFactory:
         self._pong_events = {}
         self._interrupt_tasks = {}
         self._req_seq = 0
+        self._delivery_guard = None
         self._rpc_interceptor = None
         self._publish_interceptor = None
         self._tool_handler = None
+        self._runtime_handler = None
         self._api_denial_handler = None
 
     def set_api_denial_handler(self, callback):
         self._api_denial_handler = callback
 
     def set_rpc_interceptor(self, callback):
-        """callback(frame) 可异步，返回 False 或抛出异常拒绝，允许时可补全 mission。"""
+        """callback(frame) 可异步，返回 False 或抛出异常拒绝，允许时可补全 run。"""
         self._rpc_interceptor = callback
 
     def set_publish_interceptor(self, callback):
-        """逐目标校验，frame 含可信 from、mission 与实际 to。"""
+        """逐目标校验，frame 含可信 from、run 与实际 to。"""
         self._publish_interceptor = callback
+
+    def set_runtime_call_handler(self, callback, *, access=None, resolve_target=None):
+        """resolve_target(record, op, params) returns host-bound (service_id, scheme_id).
+
+        All three components are required for execution. Installation is host-only.
+        """
+        self._runtime_handler = (callback, access, resolve_target) if callback else None
 
     def set_tool_gateway_handler(self, callback):
         """callback(frame) 返回工具结果字典。未挂接时默认拒绝。"""
@@ -215,13 +225,17 @@ class AgentFactory:
     def _current(self, rec):
         return self._instances.get(rec.instance_id) is rec and rec.state in ("starting", "ready")
 
-    def _launch_route(self, rec, coro, frame):
+    def _launch_route(self, rec, coro, frame, *, service=False):
         task = asyncio.create_task(coro)
-        if rec:
+        if service:
+            rec.service_routes.add(task)
+        elif rec:
             rec.routes[task] = frame
 
         def finished(done):
-            if rec:
+            if service:
+                rec.service_routes.discard(done)
+            elif rec:
                 rec.routes.pop(done, None)
             if not done.cancelled() and (exc := done.exception()):
                 logger.error("Agent route failed", exc_info=exc)
@@ -284,7 +298,7 @@ class AgentFactory:
         rec.emit(None)
         for queue in rec.controls.values():
             queue.put_nowait({"ok": False, "error": "通信通道已关闭"})
-        for task in list(rec.routes):
+        for task in [*rec.routes, *rec.service_routes]:
             task.cancel()
         for task in (rec.delivery_task, rec.reader_task):
             if task and task is not asyncio.current_task():
@@ -319,7 +333,7 @@ class AgentFactory:
         if kind == "agent_ready" and rec and rec.state == "starting" and not rec.error:
             rec.state = "ready"
             rec.ready_event.set()
-        elif kind in ("cancel_ack", "mission_reset_ack") and rec:
+        elif kind in ("cancel_ack", "run_reset_ack") and rec:
             if queue := rec.controls.get(req):
                 queue.put_nowait(frame)
         elif kind == "agent_reply":
@@ -341,19 +355,68 @@ class AgentFactory:
             if len(rec.routes) < 512:
                 self._launch_route(rec, self.bus_publish(
                     str(frame.get("channel", "")), frame.get("message"), src,
-                    mission=frame.get("mission"), source=rec), frame)
+                    run=frame.get("run"), source=rec), frame)
             else:
                 rec.dropped += 1
         elif kind == "agent_call":
             self._launch_route(rec, self._proxy_call(src, frame, rec), frame)
         elif kind == "tool_gateway_call" and rec:
             self._launch_route(rec, self._gateway_call(rec, frame), frame)
+        elif kind == FRAME_RUNTIME_CALL and rec:
+            # Keep process teardown ownership, without inheriting any Run route.
+            if len(rec.service_routes) >= 64:
+                await self._deliver(src, make_frame(
+                    "i", FRAME_RUNTIME_CALL_RESPONSE, req=req, ok=False, error="BUSY"
+                ))
+            else:
+                self._launch_route(rec, self._runtime_call(rec, frame), frame, service=True)
         elif kind == "platform_call":
             self._launch_route(rec, self._handle_platform_call(src, frame), frame)
         elif kind == "api_denied" and rec and self._api_denial_handler:
             self._api_denial_handler(rec.agent_id, frame)
         elif kind == "workspace_audit" and not is_onboard_mode():
             self._handle_workspace_audit(frame, src)
+
+    async def _runtime_call(self, rec, frame):
+        from core.agent.protocol import validate_runtime_request
+        from core.runtime.access_control import Principal
+
+        req = frame.get("req")
+        operation = frame.get("operation")
+        params = frame.get("params")
+        response = make_frame("i", FRAME_RUNTIME_CALL_RESPONSE, req=req, ok=False)
+        try:
+            if (not self._current(rec) or rec.state != "ready" or rec.proc.returncode is not None
+                    or not self._runtime_handler):
+                raise PermissionError
+            handler, access, resolve = self._runtime_handler
+            if access is None or resolve is None:
+                raise PermissionError
+            validate_runtime_request(req, operation, params)
+            service_id, scheme_id = resolve(rec, operation, params)
+            principal = Principal(rec.agent_id, rec.instance_id, rec.generation, service_id)
+            if not access.authorize_runtime_call(principal, operation, scheme_id).allowed:
+                raise PermissionError
+            request = {
+                "operation": operation, "params": params, "scope": "service",
+                "caller_agent_id": rec.agent_id, "caller_instance_id": rec.instance_id,
+                "instance_generation": rec.generation, "service_id": service_id,
+                "scheme_id": scheme_id, "request_id": self._next_req(),
+            }
+            async with asyncio.timeout(10):
+                result = await self._invoke(handler, request)
+            response.update(ok=True, result=result)
+        except PermissionError:
+            response["error"] = "ACCESS_DENIED"
+        except (TypeError, ValueError, KeyError):
+            response["error"] = "INVALID_REQUEST"
+        except TimeoutError:
+            response["error"] = "TIMEOUT"
+        except Exception:
+            logger.exception("runtime call failed")
+            response["error"] = "INTERNAL_ERROR"
+        if self._current(rec):
+            await self._deliver(rec.instance_id, response)
 
     def _handle_workspace_audit(self, frame: dict, src: str = ""):
         """把子进程的工作空间工具生命周期事件写入审计表（chat_ops）。
@@ -449,27 +512,32 @@ class AgentFactory:
         except (OSError, ValueError, RuntimeError):
             return False
 
+    def set_delivery_guard(self, guard):
+        self._delivery_guard = guard
+
     async def _deliver_messages(self, rec):
         """每个消费者最多一笔写入在途，背压只影响其自身的有界通知队列。"""
         while self._current(rec):
             frame = await rec.deliveries.get()
             rec.delivering = frame
             try:
+                if self._delivery_guard and not self._delivery_guard(rec, frame):
+                    continue
                 if not await self._deliver(rec.instance_id, frame):
                     return
             finally:
                 rec.delivering = None
                 rec.deliveries.task_done()
 
-    def _envelope(self, src, mission, source, req):
-        env = dict(mission or {})
+    def _envelope(self, src, run, source, req):
+        env = dict(run or {})
         if source:
-            # 上游子进程仅提供关联提示。授权代次只能由宿主钩子注入。
-            env.pop("authority_epoch", None)
+            env = {k:env[k] for k in ("run_id","req_id") if k in env}
+            env["instance_generation"] = source.generation
             env["parent_call_id"] = env.get("req_id")
         env.update(caller_agent_id=source.agent_id if source else src,
                    caller_instance_id=src, role_id=source.role_id if source else "",
-                   req_id=req)
+                   req_id=req, request_id=req)
         return env
 
     async def _gateway_call(self, rec, frame):
@@ -477,16 +545,16 @@ class AgentFactory:
         try:
             if not self._tool_handler:
                 raise PermissionError("ToolGateway 未挂载")
-            env = self._envelope(rec.instance_id, frame.get("mission"), rec, self._next_req())
-            step = frame.get("step_id")
+            env = self._envelope(rec.instance_id, frame.get("run"), rec, self._next_req())
+            step = frame.get("operation_id")
             if step is not None and (not isinstance(step, str) or not 1 <= len(step) <= 128):
-                raise ValueError("invalid step_id")
-            env["step_id"] = step or env["req_id"]
+                raise ValueError("invalid operation_id")
+            env["operation_id"] = step
             request = make_frame(
                 "o",
                 "tool_gateway_call",
                 req=env["req_id"],
-                mission=env,
+                run=env,
                 tool_id=frame.get("tool_id"),
                 params=frame.get("params") or {},
             )
@@ -508,37 +576,47 @@ class AgentFactory:
         else:
             uid = self._exec_uid.get(src) or frame.get("user_id")
             if source:
-                parent = (frame.get("mission") or {}).get("req_id")
+                parent = (frame.get("run") or {}).get("req_id")
                 uid = source.caller_uids.get(parent) or self._exec_uid.get(src) or source.owner_uid
             result = await self.call_agent(src, to, frame.get("method"), frame.get("params"),
                                            frame.get("timeout") or 60, uid,
-                                           mission=frame.get("mission"), source=source)
+                                           run=frame.get("run"), source=source)
         if not source or self._current(source):
             await self._deliver(src, make_frame("i", "agent_call_response", frame.get("req"), **result))
 
     async def call_agent(self, from_agent: str, to: str, method: str,
-                         params: dict | None = None, timeout: float = 60,
-                         caller_uid: str | None = None, *, mission=None, source=None) -> dict:
+                         params: dict | None = None, timeout: float | None = 60,
+                         caller_uid: str | None = None, *, run=None, source=None) -> dict:
+        # Only the host's Run entry is cancelled by the Run deadline monitor.
+        if timeout is None and not (
+            self._rpc_interceptor is not None
+            and source is None
+            and from_agent == "host"
+            and method == "run"
+            and run and run.get("run_id")
+        ):
+            return {"ok": False, "error": "RPC 调用必须设置超时"}
         if not self.is_running(to):
             return {"ok": False, "error": f"目标 Agent '{to}' 未运行"}
         target = self._instances.get(to) or self._processes[to]
         # 宿主分配线上的唯一请求号，两个实例可同时使用相同的子进程本地序号。
         req = self._next_req()
-        env = self._envelope(from_agent, mission, source, req)
-        if not source and mission and mission.get("req_id"):
-            env["req_id"] = mission["req_id"]
+        env = self._envelope(from_agent, run, source, req)
+        if not source and run and run.get("req_id"):
+            env["req_id"] = run["req_id"]
         fwd = make_frame("i", "agent_call", req=req, method=method, params=dict(params or {}),
                          user_id=current_uid() if is_onboard_mode() else caller_uid,
-                         mission=env, to=to)
+                         run=env, to=to)
         fwd["from"] = env["caller_agent_id"]
         fut = asyncio.get_running_loop().create_future()
         self._bus_pending[req] = target, fut
-        waiting = {"mission": env}
+        waiting = {"run": env}
         if isinstance(target, AgentInstanceRecord):
             target.queued[req] = waiting
         dispatched = False
         try:
-            async with asyncio.timeout(min(max(float(timeout), 0.01), 300.0)):
+            limit = None if timeout is None else min(max(float(timeout), 0.01), 300.0)
+            async with asyncio.timeout(limit):
                 if self._rpc_interceptor:
                     await self._invoke(self._rpc_interceptor, fwd)
                 if fut.done():
@@ -578,7 +656,7 @@ class AgentFactory:
             self._bus_pending.pop(req, None)
 
     async def bus_publish(self, channel: str, message: dict | None = None,
-                          src: str = "main", can_deliver=None, *, mission=None, source=None) -> dict:
+                          src: str = "main", can_deliver=None, *, run=None, source=None) -> dict:
         """delivered 指进入目标队列。通知为尽力而为，满队列直接报告 failed。"""
         delivered, failed = [], []
         targets = [(aid, self._instances.get(aid)) for aid in self._subscribers.get(channel, ())]
@@ -588,13 +666,13 @@ class AgentFactory:
             if can_deliver and not await can_deliver(aid):
                 continue
             req = self._next_req()
-            env = self._envelope(src, mission, source, req)
-            if not source and mission and mission.get("req_id"):
-                env["req_id"] = mission["req_id"]
+            env = self._envelope(src, run, source, req)
+            if not source and run and run.get("req_id"):
+                env["req_id"] = run["req_id"]
             frame = make_frame("i", "bus_message", req=req, channel=channel, to=aid,
-                               message=message or {}, mission=env)
+                               message=message or {}, run=env)
             frame["from"] = env["caller_agent_id"]
-            waiting = {"mission": env}
+            waiting = {"run": env}
             if rec:
                 rec.queued[req] = waiting
             try:
@@ -639,7 +717,7 @@ class AgentFactory:
         finally:
             rec.controls.pop(req, None)
 
-    async def cancel_scope(self, agent_id, *, mission_id=None, req_id=None, timeout=10,
+    async def cancel_scope(self, agent_id, *, run_id=None, req_id=None, timeout=10,
                            on_ack=None, expected=None):
         """缺省范围为本实例全部工作。超时抛 TimeoutError，绝不合成 stopped。"""
         rec = self._instances.get(agent_id)
@@ -647,8 +725,8 @@ class AgentFactory:
             return {"ok": False, "error": "目标已退出"}
 
         def matches(frame):
-            env = frame.get("mission") or {}
-            return ((not mission_id or env.get("mission_id") == mission_id)
+            env = frame.get("run") or {}
+            return ((not run_id or env.get("run_id") == run_id)
                     and (not req_id or env.get("req_id") == req_id))
 
         # 先撤掉尚未交给子进程的普通通知以及该实例发起的在途路由。
@@ -669,8 +747,8 @@ class AgentFactory:
         for task in routes:
             if not task.cancelling():
                 task.cancel()
-        fields = {"scope": "mission" if mission_id else "request" if req_id else "all",
-                  "mission_id": mission_id, "req_id": req_id}
+        fields = {"scope": "run" if run_id else "request" if req_id else "all",
+                  "run_id": run_id, "req_id": req_id}
         async with asyncio.timeout(timeout):
             reply = await self._control(rec, "cancel_scope", timeout, fields, on_ack)
             if routes:
@@ -682,23 +760,26 @@ class AgentFactory:
                 on_ack(reply)
             return reply
 
-    async def mission_reset(self, agent_id, mission_id, timeout=10, *, on_ack=None):
+    async def run_reset(self, agent_id, run_id, timeout=10, *, on_ack=None):
         rec = self._instances[agent_id]
-        if not mission_id:
-            raise ValueError("mission_id 不能为空")
+        if not run_id:
+            raise ValueError("run_id 不能为空")
         try:
             cancelled = await self.cancel_scope(
-                agent_id, mission_id=mission_id, timeout=timeout, on_ack=on_ack
+                agent_id, run_id=run_id, timeout=timeout, on_ack=on_ack
             )
             if cancelled.get("stage") != "stopped" or not self._current(rec):
                 return {"ok": False, "error": "任务未停止或实例已更换"}
-            result = await self._control(rec, "mission_reset", timeout, {"mission_id": mission_id})
-            if result.get("ok"):
+            result = await self._control(rec, "run_reset", timeout, {"run_id": run_id})
+            if result.get("ok") is True:
                 return result
         except TimeoutError:
-            result = {"ok": False, "error": "mission_reset 超时"}
+            result = {"ok": False, "error": "run_reset 超时"}
         if self._current(rec):
-            await self.restart(agent_id, graceful_timeout=1, expected=rec)
+            if is_onboard_mode():
+                await self.stop(agent_id, graceful_timeout=1, expected=rec)
+            else:
+                await self.restart(agent_id, graceful_timeout=1, expected=rec)
         return result
 
     def bus_status(self) -> dict:
@@ -781,7 +862,7 @@ class AgentFactory:
                 or not impl_path
                 or agent_id in ("interactive_agent", "interactive-agent")
             ):
-                return {**result, "error": "板端未提供该 Agent 实现"}
+                return {**result, "error": "无头模式未提供该 Agent 实现"}
             path = (PROJECT_ROOT / impl_path / "agent.py").resolve()
             if not path.is_relative_to(runtime.release_root) or not path.is_file():
                 return {**result, "error": "Agent 代码不在发布根目录内或不存在"}
@@ -803,7 +884,7 @@ class AgentFactory:
 
                 from core.security.trusted_boundary import scan_registered
 
-                scan = scan_registered(code, agent_id, governance)
+                scan = scan_registered(code, agent_id, governance, resource_kind="agent")
                 if not scan.ok:
                     return {**result, "error": "; ".join(scan.errors)}
                 approved_hash = hashlib.sha256(code.encode("utf8")).hexdigest()
@@ -843,6 +924,10 @@ class AgentFactory:
                 if agent_id not in release.agents or path != release.code_path("agent", agent_id):
                     return {**result, "error": "Agent 不在发布白名单"}
                 env["SOTABAND_RESOURCE_SCOPE"] = json.dumps(release.scope)
+                env["SOTABAND_API_PERMISSIONS"] = json.dumps(release.api_ids(agent_id))
+                service = next((s for s in release.services if s.agent_id == agent_id), None)
+                allowed_http = bool(service and service.allowed_http and allowed_http
+                                    and release.agents[agent_id].allowed_http)
                 env["SOTABAND_AGENT_HASH"] = release.hashes["agent", agent_id]
                 env["SOTABAND_AGENT_META"] = release.agents[agent_id].model_dump_json()
             env.pop("SOTABAND_OPS_TOKEN", None)
@@ -1138,8 +1223,10 @@ class AgentFactory:
             logger.exception("Agent rebuild failed")
             return False
 
-    async def stop(self, agent_id: str, graceful_timeout: float = 20) -> dict:
+    async def stop(self, agent_id: str, graceful_timeout: float = 20, *, expected=None) -> dict:
         async with self._lifecycle.setdefault(agent_id, asyncio.Lock()):
+            if expected is not None and expected is not self._instances.get(agent_id):
+                return {"agent_id":agent_id,"status":"superseded"}
             return await self._stop(agent_id, graceful_timeout)
 
     async def _stop(self, agent_id, graceful_timeout):
@@ -1170,7 +1257,10 @@ class AgentFactory:
                 with suppress(ProcessLookupError):
                     proc.kill()
                 await proc.wait()
+            routes = [t for t in (*rec.routes, *rec.service_routes) if t is not asyncio.current_task()]
             self._cleanup_agent_routes(rec)
+            if routes:
+                await asyncio.gather(*routes, return_exceptions=True)
             rec.stderr_task.cancel()
             await asyncio.gather(rec.reader_task, rec.stderr_task, rec.delivery_task,
                                  return_exceptions=True)
@@ -1361,7 +1451,7 @@ class AgentFactory:
         rec = self._instances[agent_id]
         lock = rec.exec_lock
         ticket = self._next_req()
-        waiting = rec.queued[ticket] = {"mission": dict((context or {}).get("mission") or {})}
+        waiting = rec.queued[ticket] = {"run": dict((context or {}).get("run") or {})}
         try:
             if lock.locked():
                 yield {"event": "notice", "data": {"message": "该 Agent 正在执行其他任务，已排队等待"}}
@@ -1384,8 +1474,8 @@ class AgentFactory:
                 ctx.update(context)
             if is_onboard_mode():
                 ctx["user_id"] = current_uid()
-            ctx["mission"] = dict(ctx.get("mission") or {})
-            rec.execute_req = ctx["mission"].setdefault("req_id", self._next_req())
+            ctx["run"] = dict(ctx.get("run") or {})
+            rec.execute_req = ctx["run"].setdefault("req_id", self._next_req())
             # 投递前登记本轮执行身份：后续 platform_call / workspace_audit /
             # agent_call 帧的身份一律以此为准（帧内自报字段不可信）。
             self._exec_uid[agent_id] = str(ctx.get("user_id") or "default")

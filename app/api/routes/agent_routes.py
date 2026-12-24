@@ -22,7 +22,7 @@ from app.api.schemas.agent_schemas import (
 from core.agent.factory import agent_factory
 from core.llm.client import create_gen_llm_client
 from core.resource.builder.agent_builder import AgentCodeBuilder
-from core.resource.governance import AgentGovernanceMeta, registration
+from core.resource.governance import AgentGovernanceMeta, registration, spec_updates
 from core.resource.registry.agent_registry import AgentRegistry
 from core.user_context import get_current_user_id
 
@@ -681,7 +681,7 @@ async def register_agent(req: RegisterAgentRequest):
     if req.code.strip():
         from core.security.trusted_boundary import scan_registered
 
-        scan = scan_registered(req.code,agent_id,data.get("governance"))
+        scan = scan_registered(req.code,agent_id,data.get("governance"), resource_kind="agent")
         if not scan.ok:
             raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
         # core API 约束线（review）：按 review_mode 灰度；Agent 此前只接了
@@ -876,11 +876,12 @@ async def save_agent_spec(agent_id: str, req: SaveSpecRequest):
     if not req.spec_md.strip():
         # 旧资源可能只有注册表条目。仅更新治理元数据，保留磁盘上的文档。
         if req.governance is not None:
-            await registry.update(agent_id, {"governance": req.governance.model_dump()})
+            updates = spec_updates(entry.get("raw_md"), req.governance, AgentGovernanceMeta)
+            await registry.update(agent_id, updates)
             return {"saved": agent_id}
         raise HTTPException(400, "文档内容不能为空")
 
-    updates = registration(req.spec_md, req.governance or entry.get("governance"), AgentGovernanceMeta, entry)
+    updates = spec_updates(req.spec_md, req.governance or entry.get("governance"), AgentGovernanceMeta)
     await registry.update(agent_id, updates)
     # 优先写回原位置（内置资源就地更新）；不存在则写私有目录
     spec_path = _locate_agent_spec_path(agent_id) or (registry._get_spec_dir() / f"{agent_id}.md")
@@ -912,7 +913,7 @@ async def save_agent_code(agent_id: str, req: SaveCodeRequest):
 
     from core.security.trusted_boundary import scan_registered
 
-    scan = scan_registered(req.code, agent_id, entry.get("governance"))
+    scan = scan_registered(req.code, agent_id, entry.get("governance"), resource_kind="agent")
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
     from core.security.review import gate as _review_gate
@@ -1043,7 +1044,7 @@ async def rollback_agent_version(agent_id: str, seq: int):
     # 历史代码可能早于当前安全规则：回滚同样过两道闸门（enforce 下拒绝）
     from core.security.trusted_boundary import scan_registered
 
-    scan = scan_registered(code, agent_id, entry.get("governance"))
+    scan = scan_registered(code, agent_id, entry.get("governance"), resource_kind="agent")
     if not scan.ok:
         raise HTTPException(400, "历史版本未通过静态安全审查：\n" + "\n".join(scan.errors))
     from core.security.review import gate as _review_gate
@@ -1346,7 +1347,7 @@ async def sync_spec_from_code(agent_id: str, req: SyncSpecRequest):
     # 落盘：更新 registry 的 raw_md 与 spec 目录下的两份文档。
     # 必须就地写回原位置：读按「内置 + 私有」顺序检索，写若固定落私有目录，
     # 内置 Agent 同步出来的新文档就会被内置那份遮蔽（表现为同步没生效）。
-    updates = registration(cleaned, entry.get("governance"), AgentGovernanceMeta, entry)
+    updates = spec_updates(cleaned, entry.get("governance"), AgentGovernanceMeta)
     cleaned = updates["raw_md"]
     await registry.update(agent_id, updates)
     spec_path = _locate_agent_spec_path(agent_id) or (registry._get_spec_dir() / f"{agent_id}.md")

@@ -33,7 +33,7 @@ from core.llm import providers as provider_catalog
 from core.llm.client import create_gen_llm_client
 from core.resource.builder.tool_builder import ToolCodeBuilder, stop_debug
 from core.resource.discoverer.tool_discoverer import ToolDiscoverer
-from core.resource.governance import ToolGovernanceMeta, registration
+from core.resource.governance import ToolGovernanceMeta, registration, spec_updates
 from core.resource.registry.tool_registry import ToolRegistry
 from core.resource.spec_outline import (
     outline_context_for_prompt,
@@ -711,6 +711,7 @@ def _file_ref_fingerprint(token: str) -> tuple:
         except OSError:
             return (str(path), None, None)
     except Exception:
+        logger.debug("引用文件指纹不可用", exc_info=True)
         return (str(token), None)
 
 
@@ -719,6 +720,7 @@ def _file_ref_cache_key(tokens: list[str], budget_chars: int, vision: dict) -> t
         from core.user_paths import current_uid
         uid = current_uid()
     except Exception:
+        logger.debug("引用缓存用户身份不可用", exc_info=True)
         uid = ""
     cred = hashlib.sha256(str(vision.get("api_key") or "").encode("utf-8")).hexdigest()[:16]
     vision_sig = (
@@ -773,6 +775,7 @@ def _resolve_vision_route() -> dict:
         api_key = (getattr(cfg, "api_key", "") or "").strip()
         base_url = (getattr(cfg, "base_url", "") or "").strip()
     except Exception:
+        logger.debug("视觉模型配置不可用", exc_info=True)
         provider = model = api_key = base_url = ""
     if provider_catalog.model_supports_vision(provider, model):
         return {"provider": provider, "model": model, "direct": True, "vision_model": model}
@@ -830,9 +833,10 @@ async def _transcribe_image(
             err = result.get("error") or "视觉模型返回为空"
             return f"（图片 {name} 内容转写失败：{err}）", False
         return f"（图片 {name} 内容转写失败：返回格式异常）", False
-    except _asyncio.TimeoutError:
+    except TimeoutError:
         return f"（图片 {name} 内容转写超时，未获取到图片内容）", False
     except Exception as e:
+        logger.debug("图片转写失败", exc_info=True)
         return f"（图片 {name} 内容转写失败：{type(e).__name__}）", False
 
 
@@ -886,13 +890,14 @@ async def build_file_ref_context(
                     ),
                     timeout=left,
                 )
-            except _asyncio.TimeoutError:
+            except TimeoutError:
                 info = {
                     "token": token, "name": token, "size": 0, "suffix": "",
                     "kind": "timeout", "text": None, "images": [],
                     "note": "引用文件提取超时，未展开",
                 }
             except Exception as e:
+                logger.debug("引用内容提取失败", exc_info=True)
                 info = {
                     "token": token, "name": token, "size": 0, "suffix": "",
                     "kind": "unavailable", "text": None, "images": [],
@@ -930,8 +935,7 @@ async def build_file_ref_context(
         if not images:
             continue
         if direct_vision:
-            for data_url in images:
-                image_urls.append(data_url)
+            image_urls.extend(images)
         elif vision_model and remaining > 0:
             for i_idx, data_url in enumerate(images):
                 image_jobs.append((r_idx, i_idx, data_url))
@@ -1938,7 +1942,7 @@ async def register_tool(req: RegisterToolRequest):
     from core.security.trusted_boundary import scan_registered
 
     data = registration(req.spec_md, req.governance, ToolGovernanceMeta, _prev)
-    scan = scan_registered(code, req.tool_id, data.get("governance"))
+    scan = scan_registered(code, req.tool_id, data.get("governance"), resource_kind="tool")
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
 
@@ -2514,7 +2518,13 @@ class UpdateTableCellRequest(BaseModel):
     save: bool = False
 
 
-async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> None:
+def _write_spec_files(tool_id: str, md: str) -> None:
+    _write_def_text(tool_id, ".md", md)
+    if impl := registry.find_impl_dir(tool_id):
+        (impl / "spec.md").write_text(md, encoding="utf8")
+
+
+async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> str:
     """落盘规范文档，并确定性重算 param_meta/modes（不调 LLM）。
 
     update-table-cell / refine-spec-node / refine-spec-node-stream /
@@ -2528,7 +2538,7 @@ async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> None:
     # 统一 choke point：raw_md 落盘走「命中层就地写」，内置文档仅超级管理员可改
     from app.api.deps import ensure_can_touch_builtin
     ensure_can_touch_builtin((entry or {}).get("source"), action="修改")
-    updates = registration(md, entry.get("governance"), ToolGovernanceMeta, entry)
+    updates = spec_updates(md, entry.get("governance"), ToolGovernanceMeta)
     md = updates["raw_md"]
     param_meta, modes = _parse_params_from_spec(md, entry.get("param_meta") or [])
     if param_meta:
@@ -2536,9 +2546,10 @@ async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> None:
         updates["modes"] = modes
     await registry.update(tool_id, updates)
     try:
-        _write_def_text(tool_id, ".md", md)
+        _write_spec_files(tool_id, md)
     except Exception:
         logger.debug("_save_spec_deterministic 捕获异常", exc_info=True)
+    return md
 
 
 @router.post("/{tool_id}/update-table-cell")
@@ -3104,6 +3115,10 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
                     "stdout": stdout[:1000], "stderr": stderr[:1000], "success": success
                 })}
 
+                if result.get("dispatch_state") == "unknown":
+                    yield {"event":"error","data":_json.dumps({"message":"执行结果未知，已停止自动调试"})}
+                    return
+
                 if success:
                     await _asyncio.to_thread(append_log, f"✅ 调试成功！总轮次: {round_num}\n")
                     yield {"event": "done", "data": _json.dumps({"code": code, "rounds": round_num, "success": True})}
@@ -3573,7 +3588,7 @@ async def save_code(tool_id: str, req: dict):
         raise HTTPException(400, "代码不能为空")
     from core.security.trusted_boundary import scan_registered
 
-    scan = scan_registered(code, tool_id, entry.get("governance"))
+    scan = scan_registered(code, tool_id, entry.get("governance"), resource_kind="tool")
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
     # core API 约束线（review）：按 review_mode 灰度——audit 只记录，enforce 拒绝落盘。
@@ -3684,7 +3699,7 @@ async def rollback_tool_version(tool_id: str, seq: int):
     # 历史代码可能早于当前安全规则：回滚同样过两道闸门（enforce 下拒绝）
     from core.security.trusted_boundary import scan_registered
 
-    scan = scan_registered(code, tool_id, entry.get("governance"))
+    scan = scan_registered(code, tool_id, entry.get("governance"), resource_kind="tool")
     if not scan.ok:
         raise HTTPException(400, "历史版本未通过静态安全审查：\n" + "\n".join(scan.errors))
     from core.security.review import gate as _review_gate
@@ -3738,7 +3753,8 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
     if not req.spec_md.strip():
         # 旧资源可能只有注册表条目。仅更新治理元数据，保留磁盘上的文档。
         if req.governance is not None:
-            await registry.update(tool_id, {"governance": req.governance.model_dump()})
+            updates = spec_updates(entry.get("raw_md"), req.governance, ToolGovernanceMeta)
+            await registry.update(tool_id, updates)
             return {"saved": tool_id}
         raise HTTPException(400, "文档内容不能为空")
 
@@ -3750,20 +3766,18 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
     # 解析策略：确定性解析优先（界面手工编辑是高频操作，LLM 提取既慢
     # 又可能改写参数语义），仅当确定性解析拿不到参数时才走 LLM 兜底；
     # 同名参数继承旧条目的 hints，避免编辑一次默认值就把候选值弄丢。
-    updates = registration(req.spec_md, req.governance or entry.get("governance"), ToolGovernanceMeta, entry)
+    updates = spec_updates(req.spec_md, req.governance or entry.get("governance"), ToolGovernanceMeta)
     param_meta: list = []
     if req.resync_params:
         param_meta, modes = await _parse_params_from_spec_async(
-            req.spec_md, entry.get("param_meta") or [])
+            updates["raw_md"], entry.get("param_meta") or [])
         if param_meta:
             updates["param_meta"] = param_meta
         updates["modes"] = modes
 
     await registry.update(tool_id, updates)
     try:
-        _write_def_text(tool_id, ".md", updates["raw_md"])
-        if impl := registry.find_impl_dir(tool_id):
-            (impl / "spec.md").write_text(updates["raw_md"], encoding="utf8")
+        _write_spec_files(tool_id, updates["raw_md"])
     except Exception:
         logger.debug("save_spec 捕获异常", exc_info=True)
     return {
@@ -4060,7 +4074,7 @@ async def sync_spec_from_code(tool_id: str, req: SyncSpecRequest):
         raise HTTPException(500, "同步失败：模型未返回有效文档")
 
     # 落盘：更新 registry 中的 raw_md / param_meta 与 definitions 下的 spec 文件
-    await _save_spec_deterministic(tool_id, cleaned, entry)
+    cleaned = await _save_spec_deterministic(tool_id, cleaned, entry)
 
     return {"spec_md": cleaned}
 

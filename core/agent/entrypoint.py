@@ -19,7 +19,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from core.agent.activity import Activity
 from core.agent.base import AgentContext, AgentRole, current_context
-from core.agent.protocol import is_frame, make_frame
+from core.agent.protocol import FRAME_RUNTIME_CALL_RESPONSE, is_frame, make_frame
 from core.user_paths import current_uid, is_onboard_mode, set_exec_uid
 
 
@@ -167,7 +167,7 @@ async def main():
             if args.agent_id in ("interactive_agent", "interactive-agent") or not (
                 impl_path / "agent.py"
             ).resolve().is_relative_to(settings.runtime.release_root):
-                raise PermissionError("板端禁止加载该 Agent")
+                raise PermissionError("无头模式禁止加载该 Agent")
         agent = load_agent(impl_path, args.agent_id)
         agent.spec.allowed_http = args.allowed_http
         agent_loaded = True
@@ -242,8 +242,8 @@ async def main():
 
         def report_denied(api_id):
             ctx = current_context.get()
-            mid = ctx.mission.get("mission_id") if ctx else None
-            frame = make_frame("o", "api_denied", api_id=api_id, mission_id=mid)
+            mid = ctx.run.get("run_id") if ctx else None
+            frame = make_frame("o", "api_denied", api_id=api_id, run_id=mid)
             # 同步 API 可运行于工作线程。调度到 IPC 所属循环，先于 RPC 返回写出。
             def enqueue():
                 writer.write((json.dumps(frame) + "\n").encode())
@@ -339,15 +339,15 @@ async def main():
 
     def context(msg):
         data = msg.get("context") or {}
-        mission = dict(msg.get("mission") or data.get("mission") or {})
-        mission.setdefault("req_id", msg.get("req") or uuid.uuid4().hex)
+        run = dict(msg.get("run") or data.get("run") or {})
+        run.setdefault("req_id", msg.get("req") or uuid.uuid4().hex)
         caller = msg.get("from", "")
         uid = current_uid() if is_onboard_mode() else (
             str(msg.get("user_id") or data.get("user_id") or "0").strip() or "0")
         return AgentContext(
             agent_id=args.agent_id, session_id=data.get("session_id", f"rpc:{caller}"),
             user_id=uid, metadata={**(data.get("metadata") or {}), "from": caller},
-            mission=mission, caller_agent_id=caller,
+            run=run, caller_agent_id=caller,
         )
 
     async def run_work(msg, ctx):
@@ -398,16 +398,18 @@ async def main():
         await send_event({"event": "round_cancelled", "data": {"cleared": not pending}})
 
     async def reset(msg, matched):
-        mid = msg["mission_id"]
+        mid = msg["run_id"]
         await asyncio.gather(*matched, return_exceptions=True)
         try:
-            await bus.reset_mission(mid)
-            await agent.on_mission_reset(mid)
+            await bus.reset_run(mid)
+            reset_result = await agent.on_run_reset(mid)
+            if reset_result is False or (isinstance(reset_result,dict) and reset_result.get("ok") is not True):
+                raise RuntimeError("run_reset failed")
             result = {"ok": True}
         except Exception as exc:
             logging.getLogger(__name__).debug("任务复位失败", exc_info=True)
             result = {"ok": False, "error": str(exc)}
-        await send_event(make_frame("o", "mission_reset_ack", req=msg.get("req"), **result))
+        await send_event(make_frame("o", "run_reset_ack", req=msg.get("req"), **result))
 
     async def read_stdin():
         nonlocal current_execute
@@ -420,7 +422,7 @@ async def main():
                 continue
             if is_frame(msg):
                 kind = msg.get("type")
-                if kind in ("agent_call_response", "tool_gateway_response"):
+                if kind in ("agent_call_response", "tool_gateway_response", FRAME_RUNTIME_CALL_RESPONSE):
                     bus.resolve(msg)
                 elif kind == "platform_call_response":
                     bus.resolve_platform(msg)
@@ -428,12 +430,12 @@ async def main():
                     if kind != "bus_message" or len(activity.tasks) < 512:
                         submit(msg)
                 elif kind == "cancel_scope":
-                    mid, rid = msg.get("mission_id"), msg.get("req_id")
+                    mid, rid = msg.get("run_id"), msg.get("req_id")
                     if mid or rid or msg.get("scope") == "all" or msg.get("all") is True:
-                        matched = activity.cancel(mission_id=mid, req_id=rid)
+                        matched = activity.cancel(run_id=mid, req_id=rid)
                         control(finish_cancel(msg, matched))
-                elif kind == "mission_reset" and msg.get("mission_id"):
-                    control(reset(msg, activity.cancel(mission_id=msg["mission_id"])))
+                elif kind == "run_reset" and msg.get("run_id"):
+                    control(reset(msg, activity.cancel(run_id=msg["run_id"])))
                 continue
 
             action = msg.get("action")

@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-18T04:20:58+00:00",
+  "generated_at": "2026-12-19T05:38:50+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 185,
+  "count": 184,
   "routes": [
     {
       "key": "GET /",
@@ -1122,66 +1122,6 @@
       "operation_id": "import_tool_upload_api_migrate_tool_import_upload_post"
     },
     {
-      "key": "GET /api/missions",
-      "method": "GET",
-      "path": "/api/missions",
-      "tags": [
-        "missions"
-      ],
-      "summary": "List Missions",
-      "operation_id": "list_missions_api_missions_get"
-    },
-    {
-      "key": "GET /api/missions/outbox",
-      "method": "GET",
-      "path": "/api/missions/outbox",
-      "tags": [
-        "missions"
-      ],
-      "summary": "List Outbox",
-      "operation_id": "list_outbox_api_missions_outbox_get"
-    },
-    {
-      "key": "GET /api/missions/runtime-overview",
-      "method": "GET",
-      "path": "/api/missions/runtime-overview",
-      "tags": [
-        "missions"
-      ],
-      "summary": "Runtime Overview",
-      "operation_id": "runtime_overview_api_missions_runtime_overview_get"
-    },
-    {
-      "key": "GET /api/missions/{mission_id}",
-      "method": "GET",
-      "path": "/api/missions/{mission_id}",
-      "tags": [
-        "missions"
-      ],
-      "summary": "Mission Detail",
-      "operation_id": "mission_detail_api_missions__mission_id__get"
-    },
-    {
-      "key": "POST /api/missions/{mission_id}/abort",
-      "method": "POST",
-      "path": "/api/missions/{mission_id}/abort",
-      "tags": [
-        "missions"
-      ],
-      "summary": "Abort Mission",
-      "operation_id": "abort_mission_api_missions__mission_id__abort_post"
-    },
-    {
-      "key": "GET /api/missions/{mission_id}/audit",
-      "method": "GET",
-      "path": "/api/missions/{mission_id}/audit",
-      "tags": [
-        "missions"
-      ],
-      "summary": "Mission Audit",
-      "operation_id": "mission_audit_api_missions__mission_id__audit_get"
-    },
-    {
       "key": "GET /api/model/list",
       "method": "GET",
       "path": "/api/model/list",
@@ -1235,6 +1175,56 @@
       ],
       "summary": "Get Model",
       "operation_id": "get_model_api_model__model_id__get"
+    },
+    {
+      "key": "GET /api/runs",
+      "method": "GET",
+      "path": "/api/runs",
+      "tags": [
+        "runs"
+      ],
+      "summary": "List Runs",
+      "operation_id": "list_runs_api_runs_get"
+    },
+    {
+      "key": "GET /api/runs/runtime-overview",
+      "method": "GET",
+      "path": "/api/runs/runtime-overview",
+      "tags": [
+        "runs"
+      ],
+      "summary": "Runtime Overview",
+      "operation_id": "runtime_overview_api_runs_runtime_overview_get"
+    },
+    {
+      "key": "GET /api/runs/{run_id}",
+      "method": "GET",
+      "path": "/api/runs/{run_id}",
+      "tags": [
+        "runs"
+      ],
+      "summary": "Run Detail",
+      "operation_id": "run_detail_api_runs__run_id__get"
+    },
+    {
+      "key": "GET /api/runs/{run_id}/audit",
+      "method": "GET",
+      "path": "/api/runs/{run_id}/audit",
+      "tags": [
+        "runs"
+      ],
+      "summary": "Run Audit",
+      "operation_id": "run_audit_api_runs__run_id__audit_get"
+    },
+    {
+      "key": "POST /api/runs/{run_id}/cancel",
+      "method": "POST",
+      "path": "/api/runs/{run_id}/cancel",
+      "tags": [
+        "runs"
+      ],
+      "summary": "Cancel Run",
+      "operation_id": "cancel_run_api_runs__run_id__cancel_post"
     },
     {
       "key": "GET /api/schemes",

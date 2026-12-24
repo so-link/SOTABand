@@ -36,14 +36,13 @@ def test_scheme_management(api):
         assert api.delete(path).ok
 
 
-def test_mission_monitor(admin_api):
-    base = "/api/missions"
+def test_run_monitor(admin_api):
+    base = "/api/runs"
     missing = base + "/e2e_" + uuid4().hex
     info = admin_api.get(base + "/runtime-overview").json()
-    assert "authority" in info and "ready" in info["host"]
-    assert "missions" in admin_api.get(base, params={"phase": "RUNNING"}).json()
-    assert "outbox" in admin_api.get(base + "/outbox", params={"status": "PENDING"}).json()
+    assert "services" in info and "ready" in info["host"]
+    assert "runs" in admin_api.get(base, params={"phase": "RUNNING"}).json()
     assert admin_api.get(missing).status == 404
     assert admin_api.get(missing + "/audit").json()["events"] == []
-    result = admin_api.post(missing + "/abort", json_body={"authority_epoch": 0}).json()
-    assert not result["ok"] and result["code"] in {"HOST_OFFLINE", "SUPERSEDED"}
+    result = admin_api.post(missing + "/cancel", json_body={}).json()
+    assert not result["accepted"] and result["code"] in {"HOST_OFFLINE", "NOT_ACTIVE"}

@@ -86,7 +86,7 @@ def _flag(name: str, default: bool) -> bool:
 @dataclass
 class RuntimeConfig:
     mode: Literal["workbench", "onboard"] = field(default_factory=_mode)
-    device_id: str = field(default_factory=lambda: os.getenv("SOTABAND_DEVICE_ID", "robotdog-local"))
+    device_id: str = field(default_factory=lambda: os.getenv("SOTABAND_DEVICE_ID", "local-node"))
     device_uid: str = field(default_factory=lambda: os.getenv("SOTABAND_DEVICE_UID", "device").strip())
     release_root: Path = field(default_factory=lambda: Path(
         os.getenv("SOTABAND_RELEASE_ROOT") or _ROOT / "resources"))

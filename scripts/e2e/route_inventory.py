@@ -20,7 +20,7 @@ import os
 import shutil
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -50,7 +50,7 @@ def build_inventory() -> list[dict]:
     tmp = _prepare_isolated_env()
     sys.path.insert(0, str(PROJECT_ROOT))
     try:
-        from app.main import app  # noqa: PLC0415 - 必须在环境变量之后导入
+        from app.main import app
 
         spec = app.openapi()
     finally:
@@ -84,13 +84,15 @@ def _load_json(path: Path, default):
 
 
 def update_manifest(manifest_path: Path, routes: list[dict]) -> tuple[dict, list[str], list[str]]:
-    """保留已登记项；新路由以 ``uncovered`` 加入；已消失的路由保留并标记。"""
+    """保留已登记项；新路由以 ``uncovered`` 加入；移除已消失的路由。"""
     manifest = _load_json(manifest_path, {})
     entries: dict = manifest.get("routes") or {}
 
     inventory_keys = {r["key"] for r in routes}
     added = sorted(inventory_keys - set(entries))
     removed = sorted(set(entries) - inventory_keys)
+    for key in removed:
+        del entries[key]
 
     for route in routes:
         key = route["key"]
@@ -100,12 +102,10 @@ def update_manifest(manifest_path: Path, routes: list[dict]) -> tuple[dict, list
                 "spec": "",
                 "reason": "",
             }
-        entries[key].setdefault("method", route["method"])
-        entries[key].setdefault("path", route["path"])
-        entries[key].setdefault("tags", route["tags"])
+        entries[key].update({k:route[k] for k in ("method","path","tags")})
 
     manifest = {
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "source": "FastAPI app.openapi()",
         "routes": dict(sorted(entries.items())),
     }
@@ -133,7 +133,12 @@ def main() -> int:
             print(f"  - {key}")
 
     if args.check:
-        return 1 if added else 0
+        inventory = _load_json(args.output, {})
+        stale = inventory.get("count") != len(routes) or inventory.get("routes") != routes
+        stale |= _load_json(args.manifest, {}).get("routes") != manifest["routes"]
+        if stale:
+            print("[route-inventory] OpenAPI 与台账不一致")
+        return int(bool(added or removed or stale))
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

@@ -86,6 +86,8 @@ class S:
     cron_root = "cron-jobs-view"
     orchestration_root = "orchestration-view"
     task_monitor_root = "task-monitor-view"
+    run_operation = "run-operation"
+    run_artifact = "run-artifact"
 
     @staticmethod
     def resource_section(resource_type: str) -> str:

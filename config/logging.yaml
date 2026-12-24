@@ -31,7 +31,7 @@ loggers:
   sotaband.core.scheme:
     level: INFO
 
-  sotaband.core.mission:
+  sotaband.core.run:
     level: DEBUG
 
   sotaband.core.agent:
@@ -40,7 +40,7 @@ loggers:
   sotaband.core.runtime:
     level: INFO
 
-  sotaband.core.policy:
+  sotaband.core.api.policy:
     level: INFO
 
 root:

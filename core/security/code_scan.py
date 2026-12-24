@@ -193,13 +193,13 @@ def _local_names(tree: ast.AST) -> set[str]:
     return names
 
 
-def scan_code(code: str, *, resource_id=None, trust_level="standard", manifest=None) -> ScanResult:
+def scan_code(code: str, *, resource_kind=None, resource_id=None, trust_level="standard", manifest=None) -> ScanResult:
     """静态扫描代码，返回 ScanResult。语法错误本身作为 error 返回。"""
     from core.security.trusted_boundary import approved_imports
 
     res = ScanResult()
     try:
-        approved = approved_imports(resource_id, code, trust_level, manifest)
+        approved = approved_imports(resource_id, code, trust_level, manifest, resource_kind=resource_kind)
     except PermissionError as exc:
         res.errors.append(str(exc))
         return res

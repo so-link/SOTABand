@@ -1,6 +1,5 @@
 """研发台的方案目录按身份隔离。草稿可不完整，所有启用途径共用校验。"""
 
-import json
 from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -9,9 +8,9 @@ from filelock import FileLock, Timeout
 from app.api.deps import require_login
 from config.settings import settings
 from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta
-from core.resource.paths import resource_roots
 from core.resource.registry.agent_registry import AgentRegistry
 from core.resource.registry.tool_registry import ToolRegistry
+from core.runtime.deployment import load_deployment
 from core.scheme.models import TaskScheme
 from core.scheme.store import SchemeStore
 from core.scheme.validator import SchemeValidator
@@ -43,17 +42,10 @@ def lookup(items, sid):
 
 
 async def validator():
-    caps = []
-    for root in [*resource_roots(), settings.runtime.release_root]:
-        device = root / "device.json"
-        if device.is_file() and not device.is_symlink():
-            try:
-                caps = json.loads(device.read_bytes()).get("capabilities", [])
-                if not isinstance(caps, list) or not all(isinstance(v, str) for v in caps):
-                    raise ValueError
-            except (ValueError, AttributeError, OSError) as exc:
-                raise HTTPException(422, "device.json 能力清单无效") from exc
-            break
+    try:
+        deployment = load_deployment(settings.runtime.release_root)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, "部署配置无效") from exc
     agents = await AgentRegistry().list_all(current_uid())
     tools = await ToolRegistry().list_all()
     return SchemeValidator(
@@ -67,7 +59,8 @@ async def validator():
             for r in tools
             if r.get("status", "active") == "active"
         },
-        caps,
+        deployment.capabilities,
+        deployment.services,
     )
 
 
@@ -76,14 +69,6 @@ def check(item, items, guard):
     others = [s for _, s in items.values() if s.enabled and s.scheme_id != item.scheme_id]
     errors = list(guard.issues([*others, candidate]))
     warnings = []
-    if not any(
-        guard.agents[b.agent_id].boundary_role == "dog_coordinator"
-        for b in item.roles.values()
-        if b.agent_id in guard.agents
-    ):
-        warnings.append("未绑定狗端协调边界，单独部署此方案时宿主无法就绪")
-    if item.policy_ceiling.max_risk_level > "R1":
-        warnings.append("当前板端全局上限 R1，更高风险调用不会放行")
     return {"valid": not errors, "errors": errors, "warnings": warnings}
 
 

@@ -1,24 +1,24 @@
 import { create } from 'zustand'
-import { missionApi } from '@/services/api/mission'
-import type { AuditEvent, MissionDetail, MissionRow, Overview } from '@/types/mission'
+import { runApi } from '@/services/api/run'
+import type { AuditEvent, RunDetail, RunRow, Overview } from '@/types/run'
 
 interface Monitor {
   overview: Overview | null
-  rows: MissionRow[]
+  rows: RunRow[]
   total: number
   page: number
   pageSize: number
   phase: string
   scheme: string
   selected: string
-  detail: MissionDetail | null
+  detail: RunDetail | null
   events: AuditEvent[]
   eventType: string
   auditPage: number
   more: boolean
   auto: boolean
   busy: boolean
-  aborting: boolean
+  cancelling: boolean
   error: string
   message: string
   updated: number
@@ -26,7 +26,7 @@ interface Monitor {
   filter: (
     params: Partial<Pick<Monitor, 'phase' | 'scheme' | 'page' | 'selected' | 'eventType' | 'auditPage'>>,
   ) => void
-  abort: (mission: MissionRow) => Promise<void>
+  cancel: (run: RunRow) => Promise<void>
   reset: () => void
 }
 const initial = {
@@ -45,12 +45,12 @@ const initial = {
   more: false,
   auto: true,
   busy: false,
-  aborting: false,
+  cancelling: false,
   error: '',
   message: '',
   updated: 0,
 }
-export const useMissionMonitor = create<Monitor>((set, get) => {
+export const useRunMonitor = create<Monitor>((set, get) => {
   let request = 0
   let identity = 0
   return {
@@ -66,15 +66,15 @@ export const useMissionMonitor = create<Monitor>((set, get) => {
       set({ busy: true })
       try {
         const [overview, list] = await Promise.all([
-          missionApi.overview(),
-          missionApi.list(phase, scheme, page),
+          runApi.overview(),
+          runApi.list(phase, scheme, page),
         ])
         if (ticket !== request) return
-        const rows = list.missions
-        const id = rows.find((r) => r.mission_id === selected)?.mission_id || rows[0]?.mission_id || ''
+        const rows = list.runs
+        const id = rows.find((r) => r.run_id === selected)?.run_id || rows[0]?.run_id || ''
         const current = id === selected ? auditPage : 1
         const [detail, audit] = id
-          ? await Promise.all([missionApi.detail(id), missionApi.audit(id, eventType, current)])
+          ? await Promise.all([runApi.detail(id), runApi.audit(id, eventType, current)])
           : [null, null]
         if (ticket !== request) return
         set({
@@ -108,18 +108,18 @@ export const useMissionMonitor = create<Monitor>((set, get) => {
       })
       void get().refresh()
     },
-    abort: async (m) => {
-      if (get().aborting) return
+    cancel: async (m) => {
+      if (get().cancelling) return
       const owner = identity
-      set({ aborting: true, message: '' })
+      set({ cancelling: true, message: '' })
       try {
-        const response = await missionApi.abort(m.mission_id, m.authority_epoch)
-        if (owner === identity) set({ message: response.ok ? '任务已中止' : `中止未确认 · ${response.code}` })
+        const response = await runApi.cancel(m.run_id)
+        if (owner === identity) set({ message: response.accepted && response.dispatch_blocked ? '取消已受理，已阻断新调用' : `取消未确认 · ${response.code}` })
       } catch (e) {
         if (owner === identity) set({ message: String(e) })
       } finally {
         if (owner === identity) {
-          set({ aborting: false })
+          set({ cancelling: false })
           void get().refresh()
         }
       }

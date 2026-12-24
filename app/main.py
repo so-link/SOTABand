@@ -42,8 +42,8 @@ from app.api.routes.file_routes import router as file_router
 from app.api.routes.llm_routes import router as llm_router
 from app.api.routes.market_routes import router as market_router
 from app.api.routes.migrate_routes import router as migrate_router
-from app.api.routes.mission_routes import router as mission_router
 from app.api.routes.model_routes import router as model_router
+from app.api.routes.run_routes import router as run_router
 from app.api.routes.scheme_routes import router as scheme_router
 from app.api.routes.task_job_routes import router as task_job_router
 from app.api.routes.task_routes import router as task_router
@@ -344,7 +344,7 @@ app.include_router(model_router, prefix="/api/model", tags=["model"])
 app.include_router(api_list_router, prefix="/api/apis", tags=["api"])
 app.include_router(auth_router, prefix="/api/auth", tags=["auth"])
 app.include_router(scheme_router, prefix="/api/schemes", tags=["schemes"])
-app.include_router(mission_router, prefix="/api/missions", tags=["missions"])
+app.include_router(run_router, prefix="/api/runs", tags=["runs"])
 app.include_router(task_router, prefix="/api/task", tags=["task"])
 # 长任务队列（低氧血症等工作流提交的耗时作业），与 Agent 执行历史分开
 app.include_router(task_job_router, prefix="/api/task-jobs", tags=["task-jobs"])

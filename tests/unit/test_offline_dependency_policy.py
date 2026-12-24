@@ -111,3 +111,43 @@ def test_offline_missing_file_parse_deps_warns_not_fails(offline, monkeypatch, c
     out = capsys.readouterr().out
     assert "openpyxl/pypdf" in out
     assert "跳过工具依赖同步" in out
+
+
+def test_platform_wheel_marker():
+    import tomllib
+
+    from packaging.requirements import Requirement
+
+    deps = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
+    marker = next(Requirement(d).marker for d in deps if d.startswith("pysqlite3-binary"))
+    assert marker.evaluate({"sys_platform": "linux", "platform_machine": "x86_64"})
+    assert not marker.evaluate({"sys_platform": "linux", "platform_machine": "aarch64"})
+    assert not marker.evaluate({"sys_platform": "win32", "platform_machine": "x86_64"})
+
+
+@pytest.mark.parametrize("name", ["uv", "uv.exe"])
+def test_uv_next_to_running_interpreter(tmp_path, monkeypatch, name):
+    monkeypatch.delenv("SOTABAND_UV", raising=False)
+    monkeypatch.setattr(deps.shutil, "which", lambda _: None)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    uv = tmp_path / name
+    uv.touch()
+    assert deps.uv_bin() == str(uv)
+    local = tmp_path / ".local/bin/uv"
+    local.parent.mkdir(parents=True)
+    local.touch()
+    assert deps.uv_bin() == str(uv)
+
+
+def test_ensure_uv_checks_target_before_offline_policy(offline, tmp_path, monkeypatch):
+    monkeypatch.setattr(deps, "uv_bin", Mock(side_effect=RuntimeError("missing")))
+    run = Mock(side_effect=AssertionError("unexpected pip install"))
+    monkeypatch.setattr(deps.subprocess, "run", run)
+    python = str(tmp_path / "python")
+    with pytest.raises(PermissionError):
+        deps.ensure_uv(python)
+    uv = tmp_path / ("uv.exe" if sys.platform == "win32" else "uv")
+    uv.touch()
+    assert deps.ensure_uv(python) == str(uv)
+    run.assert_not_called()

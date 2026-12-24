@@ -110,12 +110,12 @@ def onboard_runtime_dir() -> Path:
     return settings.runtime.runtime_dir
 
 
-def onboard_mission_db() -> Path:
-    return onboard_runtime_dir() / "mission.db"
+def onboard_run_db() -> Path:
+    return onboard_runtime_dir() / "run.db"
 
 
-def onboard_audit_db() -> Path:
-    return onboard_runtime_dir() / "audit.db"
+def onboard_run_audit_db() -> Path:
+    return onboard_runtime_dir() / "run_audit.db"
 
 
 def onboard_artifacts_dir() -> Path:

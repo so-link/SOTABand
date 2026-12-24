@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-18T04:20:58+00:00",
+  "generated_at": "2026-12-19T05:38:50+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -650,56 +650,6 @@
         "migrate"
       ]
     },
-    "GET /api/missions": {
-      "mode": "ui-consume",
-      "spec": "test_21_workbench_ui.py",
-      "reason": "",
-      "method": "GET",
-      "path": "/api/missions",
-      "tags": [
-        "missions"
-      ]
-    },
-    "GET /api/missions/outbox": {
-      "mode": "api",
-      "spec": "test_20_workbench_management.py",
-      "reason": "",
-      "method": "GET",
-      "path": "/api/missions/outbox",
-      "tags": [
-        "missions"
-      ]
-    },
-    "GET /api/missions/runtime-overview": {
-      "mode": "ui-consume",
-      "spec": "test_21_workbench_ui.py",
-      "reason": "",
-      "method": "GET",
-      "path": "/api/missions/runtime-overview",
-      "tags": [
-        "missions"
-      ]
-    },
-    "GET /api/missions/{mission_id}": {
-      "mode": "ui-consume",
-      "spec": "test_21_workbench_ui.py",
-      "reason": "",
-      "method": "GET",
-      "path": "/api/missions/{mission_id}",
-      "tags": [
-        "missions"
-      ]
-    },
-    "GET /api/missions/{mission_id}/audit": {
-      "mode": "ui-consume",
-      "spec": "test_21_workbench_ui.py",
-      "reason": "",
-      "method": "GET",
-      "path": "/api/missions/{mission_id}/audit",
-      "tags": [
-        "missions"
-      ]
-    },
     "GET /api/model/list": {
       "mode": "ui-consume",
       "spec": "test_02_resource_browser.py",
@@ -720,6 +670,46 @@
       "tags": [
         "model",
         "model"
+      ]
+    },
+    "GET /api/runs": {
+      "mode": "ui-consume",
+      "spec": "test_21_workbench_ui.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/runs",
+      "tags": [
+        "runs"
+      ]
+    },
+    "GET /api/runs/runtime-overview": {
+      "mode": "ui-consume",
+      "spec": "test_21_workbench_ui.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/runs/runtime-overview",
+      "tags": [
+        "runs"
+      ]
+    },
+    "GET /api/runs/{run_id}": {
+      "mode": "ui-consume",
+      "spec": "test_21_workbench_ui.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/runs/{run_id}",
+      "tags": [
+        "runs"
+      ]
+    },
+    "GET /api/runs/{run_id}/audit": {
+      "mode": "ui-consume",
+      "spec": "test_21_workbench_ui.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/runs/{run_id}/audit",
+      "tags": [
+        "runs"
       ]
     },
     "GET /api/schemes": {
@@ -1383,16 +1373,6 @@
         "migrate"
       ]
     },
-    "POST /api/missions/{mission_id}/abort": {
-      "mode": "api",
-      "spec": "test_20_workbench_management.py",
-      "reason": "",
-      "method": "POST",
-      "path": "/api/missions/{mission_id}/abort",
-      "tags": [
-        "missions"
-      ]
-    },
     "POST /api/model/purge-missing": {
       "mode": "excluded",
       "spec": "",
@@ -1413,6 +1393,16 @@
       "tags": [
         "model",
         "model"
+      ]
+    },
+    "POST /api/runs/{run_id}/cancel": {
+      "mode": "api",
+      "spec": "test_20_workbench_management.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/runs/{run_id}/cancel",
+      "tags": [
+        "runs"
       ]
     },
     "POST /api/schemes": {
