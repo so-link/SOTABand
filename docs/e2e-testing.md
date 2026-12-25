@@ -2,13 +2,13 @@
 
 > 目标：真实浏览器 + 真实后端 + 真实前端 + 确定性假 LLM，验证「接口返回的数据真的被页面消费」，并用 OpenAPI 覆盖台账防止新功能漏测。
 >
-> 当前工作树状态：**2026-12-24，分支 `fix/agent-file-params-and-selection-ux`（PR #34），HEAD `1efaaed`（第 2 轮审查修复，已推送 PR）+ 工作区未提交的第 3 轮审查回归修复（见第 22 节，含 `am20`）**。第 19 节全量 74/74 属于压平前 `a58c589` 时点记录；第 20–22 节记录各轮审查修复的实测结果。
+> 当前工作树状态：**2026-12-25，分支 `fix/agent-file-params-and-selection-ux`（PR #34），HEAD `8de3af7`（第 3 轮审查修复，已推送 PR）+ 工作区未提交的第 4 轮两项定点修复（见第 23 节：`am6` 忙窗 drop 竞态与 `>60` 配对清理）**。第 19 节全量 74/74 属于压平前 `a58c589` 时点记录；第 20–23 节记录各轮修复的实测结果。
 
 ## 0. 当前基线
 
 | 项 | 结果 |
 |---|---|
-| 浏览器/API 用例 | 第 19 节历史全量（压平前 `a58c589`）：**74 通过 / 0 失败 / 0 跳过**；第 3 轮修复后当前工作树（第 22 节）：**文件级全量 `test_23` 20/20 通过、`test_04_chat` 2/2 通过**（第 20–22 轮未重跑全量 `run_e2e.py` 套件门禁） |
+| 浏览器/API 用例 | 第 19 节历史全量（压平前 `a58c589`）：**74 通过 / 0 失败 / 0 跳过**；第 4 轮两项修复后当前工作树（第 23 节）：**独立全新环境下 `am6` 4 轮单跑 4/4 通过，第 5 个全新环境 `test_23` 20/20 通过、`test_04_chat` 2/2 通过**（未重跑全量 `run_e2e.py` 套件门禁） |
 | 路由覆盖 | **185 操作：137 / 137 应覆盖（100%）**；48 条显式排除（均有理由），未匹配请求 0 |
 | 工具静态冒烟 | **58 / 58 通过** |
 | 工具执行回归（fast） | **4 通过 / 0 失败**（按需，不阻断） |
@@ -651,4 +651,23 @@ Q1 完整根因链：
   - 隔离临时环境全文件 E2E：`test_23_agent_attachment_flow.py`（am1–am20）**20 passed（83.52s）**，`test_04_chat.py` **2 passed**。
   - 全量 `pytest -q -m unit`：**621 通过 / 3 失败 / 8 跳过**（3 个失败仍仅为既有基线：符号链接权限、宿主 `.env` key 串扰、内置工具 `os.replace` block）；定向相关 4 个测试文件单独运行 **88/88 通过**。
   - 前端 `npm run build`（`tsc -b` + `vite build`）与 `oxlint` **0 errors**；`core/agent/bus.py`、`core/agent/factory.py` 与 `test_23` 的 `ruff check` **0 告警**（测试文件仅存的 `I001` 等为 HEAD 既有风格提示）。
-  - 本轮改动目前在工作区未 commit、未 push，GitHub PR body 也未随本轮更新。临时测试进程与目录已全部清理，8211/5183/8111 端口关闭。
+  - 上述改动随后已提交为 `8de3af7` 并推送至 PR #34（PR body 已同步），随后进入第 4 轮审查（见下节）。
+
+## 23. 2026-12-25 第 4 轮 PR 审查定点修复（按用户指定仅处理 am6 与 `>60` 漏清两项）
+
+用户指定本轮只处理第 4 轮审查（`PR审查-第4轮.md`）中的前两项非阻塞问题；第 3 项（卡片取消遇网关已 `cancelled` 拒绝时不发静默清理）**按用户要求未改动**。核实结论与处理：
+
+| 项 | 核实结论 | 修改与测试 |
+|---|---|---|
+| 1. `am6` 忙窗时序竞态 | **属实（测试辅助函数假设缺陷，非产品 bug）**。候选卡按钮在 `isSending=True` 忙窗内也可点击，`am6` 只等 `btn_h.is_enabled()` 就调 `_drop_files`，而 `ChatView.handleDrop` 在 `isSending` 时直接 return 不发 `/api/file/upload` | 在 `_drop_files` 派发 `drop` 的 `page.evaluate` 之前加统一前置等待 `wait_until(chat-input.is_enabled())`（`chat-input` 的 `disabled={isSending}` 与忙态严格等价），既修 `am6` 也保护同样「先等文本/按钮再等 `_drop_files`」的其它调用点。产品代码 `ChatView` 未改 |
+| 2. ⓪ `>60` 放弃旧重投只清 `_pending_agents` 漏清 `_pending_agent_request` | **属实**。残留 `_pending_agent_request` 会在后续 `start_agent` 成功的 `platform_receipt` 被 `_explain_platform_receipt` 弹出并重派已放弃的旧原话 | `agent.py` `>60` 分支补 `self._pending_agent_request.pop(session_key, None)`；先写单测跑出红灯（断言 `"s1" not in _pending_agent_request` 失败），修复后转绿，并继续模拟一轮 `tool="start_agent"` 成功回执验证 `_dispatch_to_agent` 0 次派发 |
+
+### 实测结果与一处压力测试方法记录
+
+- **初版压力循环的假失败根因（测试方法问题）**：最初把 5 个 pytest 子进程指向同一个后端 `SOTABAND_HOME` 并复用同一个 `E2E_RUN_ID` 文件名（`am6-src-<同run>.csv`）连跑，导致同名覆盖上传触发 `user_files.register` 复用同一 `file_id` + `file-tree-store.uploadFiles` 不去重追加同 `id` 节点（持久化到后端用户树），进而触发 React duplicate key 与 `file-dnd.ts` `beforeIds` 差集为空，使后续用例连坐失败。这与 `run_e2e.py`「每轮独立全新 `SOTABAND_HOME`」的方式不同。
+  - *附带观察（本轮按用户指定范围未改产品代码）*：存量 `file-tree-store.ts` 的 `uploadFiles` 在上传同名文件（后端复用 `file_id`）时会向树里追加重复 `id` 节点，且 `file-dnd.ts` 以 `beforeIds` 差集找新节点会漏掉该文件——生产用户多次拖入同名文件时也可能遇到，建议后续单独评估修复。
+- **改用与 `run_e2e.py` 一致的每轮全新 `SOTABAND_HOME`（含独立 run_id/fake LLM nonce 与独立后端/前端）实测**：
+  - 4 个独立全新环境分别单跑 `am6`：**4/4 全部通过**（8.30s / 9.41s / 9.47s / 11.40s）。
+  - 第 5 个独立全新环境跑全量 `test_23_agent_attachment_flow.py`（am1–am20）与 `test_04_chat.py`：**20 passed（118.16s）**、**2 passed（2.90s）**。
+- **后端单元测试**：定向 4 个文件 **89 passed**；全量 `pytest -q -m unit` **622 通过 / 3 失败 / 8 跳过**（3 个失败仍为既有基线：WinError 1314 符号链接权限、宿主 `.env` key 串扰、内置工具 `os.replace` block），零新增失败。
+- 所有临时测试进程与目录已清理，8211 / 5183 / 8111 端口关闭，`coverage-manifest.json` 未动；本轮改动保留在工作区未 commit、未 push。

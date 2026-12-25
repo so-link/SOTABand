@@ -1254,3 +1254,52 @@ def test_cancel_agent_pending_receipt_clears_memory_silently():
     assert "s1" not in agent._pending_agents and "s1" not in agent._pending_agent_request
     assert not any(e.get("event") in ("content", "card") for e in ev), f"不应产生可见正文/卡片：{ev}"
     assert any(e.get("event") == "done" for e in ev), f"必须产出 done 结束流：{ev}"
+
+
+def test_long_topic_abandon_clears_paired_request_against_late_receipt(monkeypatch):
+    """第 4 轮审查第 2 项：>60 新话题放弃旧重投必须同时清 _pending_agent_request，后续 start_agent 回执不再重派旧请求。"""
+    agent = _bare_agent()
+    agent._pending_agent_request = {
+        "s1": {"agent_id": "weather-agent", "agent_name": "天气Agent", "request": "广州明天天气"},
+    }
+    agent._pending_agents["s1"] = {
+        "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": "广州明天天气",
+    }
+
+    class _FakeLLM:
+        async def chat_stream(self, *a, **k):
+            yield "收到"
+
+    agent.llm = _FakeLLM()
+    monkeypatch.setattr(agent, "_platform_tool_schemas", list)
+    monkeypatch.setattr(agent, "_build_system_with_context", lambda ws=None: "system")
+
+    async def _no_match(q):
+        return None
+    async def _no_tools(q, ws=None):
+        return [], None, []
+    monkeypatch.setattr(agent, "_match_agent", _no_match)
+    monkeypatch.setattr(agent, "_pre_match_tool", _no_tools)
+
+    dispatched: list[tuple[str, str]] = []
+
+    async def fake_dispatch(target, req, session_key, user_id=""):
+        dispatched.append((target["id"], req))
+        yield {"event": "content", "data": {"text": "AGENT_RAN"}}
+    monkeypatch.setattr(agent, "_dispatch_to_agent", fake_dispatch)
+    ctx = types.SimpleNamespace(session_id="s1", user_id="u1")
+    long_text = "用户换了一个全新的话题并且这段话特意写得足够长超过六十字以触发放弃旧重投的分支逻辑" * 2
+    assert len(long_text) > 60
+
+    async def run_turn(**kw):
+        return [ev async for ev in agent.execute(ctx, **kw)]
+
+    run_coro(run_turn(content=long_text, attachments=[]))
+    assert "s1" not in agent._pending_agents
+    assert "s1" not in agent._pending_agent_request, ">60 放弃旧重投时残留的 _pending_agent_request 未清理"
+
+    # 随后跨标签页/迟到的一轮 start_agent 成功 platform_receipt 到达：不得把已放弃的旧原话派发给 weather-agent
+    run_coro(run_turn(
+        content="（平台操作回执）", kind="platform_receipt",
+        receipt={"tool": "start_agent", "status": "ok", "summary": "启动天气Agent", "result": {}}))
+    assert dispatched == [], f"已放弃的旧提问被迟到回执重派给 Agent：{dispatched}"

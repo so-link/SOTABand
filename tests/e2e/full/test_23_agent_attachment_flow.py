@@ -181,6 +181,13 @@ def _drop_files(page, files: list[tuple[str, str]]) -> list[str]:
 
     page.on("response", _on_response)
     try:
+        # 候选卡按钮在忙窗内也可点击，不能把「按钮可点」当成「流已空闲」：ChatView.handleDrop 在
+        # isSending=True 时直接 return 根本不发 /api/file/upload。先等输入框恢复 enabled（isSending=False）再派发 drop。
+        wait_until(
+            lambda: page.get_by_test_id(S.chat_input).is_enabled(),
+            timeout=20,
+            description="拖入文件前等待聊天流空闲（chat-input 可用）",
+        )
         page.evaluate(
             """(items) => {
                 const dt = new DataTransfer();

@@ -279,10 +279,12 @@ class InteractiveAgent(BaseAgent):
                                                         ctx.user_id or ""):
                     yield ev
                 return
-            # >60 字的新长输入说明用户已开启新话题而非回复「继续」重投：放弃旧重投待办（pop）。
+            # >60 字的新长输入说明用户已开启新话题而非回复「继续」重投：放弃旧重投待办。
             # 若保留 _pending_agents 落入后续工具/对话流程，下一轮 ≤60 字短回复（如工具参数答案）
-            # 会被优先级最高的 ⓪ 截走并拼给旧 Agent（上游原有语义即为 pop 后进入主流程）。
+            # 会被优先级最高的 ⓪ 截走并拼给旧 Agent；同时必须清配对的 _pending_agent_request，
+            # 防止之后跨标签页/迟到的 start_agent 成功回执把已放弃的旧原话重新派发执行。
             self._pending_agents.pop(session_key, None)
+            self._pending_agent_request.pop(session_key, None)
 
         # ① 正在等待用户选择模式
         pending_mode = self._pending_modes.get(session_key)
