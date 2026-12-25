@@ -241,3 +241,84 @@ def test_path_param_detection_excludes_logical_ids():
     # 真正的路径参数仍要识别出来
     assert InteractiveAgent._is_path_param(
         {"name": "input_file", "type": "string", "desc": "输入文件"}) is True
+
+
+def test_path_param_detection_ignores_object_nouns_and_non_string_types():
+    """说明文字里提到图像/文件/CSV 不等于该参数是路径。
+
+    回归：rice-grain-image-generator 的 sample_ids 说明为「要生成图像的
+    样本 ID，多个用英文逗号分隔，如 c201,c202」，命中「图像」被误判为
+    路径参数；用户答 `c201` 后被要求找文件，回退查数据集又报「没有找到
+    名为 c201 的数据集」。
+    """
+    from resources.agents.implementations.interactive_agent.agent import InteractiveAgent as A
+
+    sample_ids = {"name": "sample_ids", "type": "string",
+                  "desc": "要生成图像的样本 ID，多个用英文逗号分隔，如 c201,c202"}
+    assert A._is_path_param(sample_ids) is False
+    # 同一工具的真实路径参数仍要识别
+    assert A._is_path_param({"name": "genotype_csv", "type": "string",
+                             "desc": "基因型 CSV 文件路径；默认使用模型目录中的数据"}) is True
+    assert A._is_path_param({"name": "model_dir", "type": "string",
+                             "desc": "已训练模型权重及预处理器所在目录"}) is True
+    assert A._is_path_param({"name": "output_dir", "type": "string",
+                             "desc": "输出图片目录，默认使用平台下载目录"}) is True
+
+    # 非字符串标量与逻辑/计数/枚举形态一律不是路径
+    assert A._is_path_param({"name": "n", "type": "int", "desc": "需要生成的图片数量"}) is False
+    assert A._is_path_param({"name": "n_images", "type": "integer",
+                             "desc": "每个样本生成的图像数量，1 至 4"}) is False
+    assert A._is_path_param({"name": "image_size", "type": "list",
+                             "desc": "输出图像的尺寸（宽度, 高度），单位像素"}) is False
+    assert A._is_path_param({"name": "register_output", "type": "bool",
+                             "desc": "导出文件时可选登记到平台数据空间"}) is False
+    assert A._is_path_param({"name": "dedupe", "type": "bool",
+                             "desc": "按文件字节 sha256 精确去重"}) is False
+    assert A._is_path_param({"name": "dataset_name", "type": "string",
+                             "desc": "数据集名称，通过【获取数据集信息】获取图片目录"}) is False
+    assert A._is_path_param({"name": "model_name", "type": "string",
+                             "desc": "已注册的 LSTM 模型名称，工具将通过【获取模型信息】获取其存储路径"}) is False
+    assert A._is_path_param({"name": "format", "type": "string",
+                             "desc": "markdown / latex / bibtex / docx / pdf / bundle"}) is False
+
+    # 真实路径参数（含 list 形态与仅靠 desc 路径语义识别的）保持识别
+    assert A._is_path_param({"name": "image_path", "type": "string",
+                             "desc": "待检测图片的文件路径"}) is True
+    assert A._is_path_param({"name": "file", "type": "string",
+                             "desc": "输入图片的文件路径"}) is True
+    assert A._is_path_param({"name": "voice", "type": "string",
+                             "desc": "输入音频文件的路径（支持 WAV、MP3 等常见格式）"}) is True
+    assert A._is_path_param({"name": "input", "type": "string",
+                             "desc": "输入 VCF 文件路径，支持 .vcf 或 .vcf.gz 格式"}) is True
+    assert A._is_path_param({"name": "material_paths", "type": "list",
+                             "desc": "本机材料文件路径"}) is True
+    assert A._is_path_param({"name": "source_path", "type": "string",
+                             "desc": "本地源码目录"}) is True
+    assert A._is_path_param({"name": "dir", "type": "string",
+                             "desc": "目标文件夹路径"}) is True
+    # file_/dir_ 强路径前缀不被 _list$ 后缀误杀
+    assert A._is_path_param({"name": "file_list", "type": "list",
+                             "desc": "输入文件路径列表"}) is True
+    assert A._is_path_param({"name": "dir_list", "type": "string",
+                             "desc": "目录路径列表"}) is True
+    assert A._is_path_param({"name": "item_list", "type": "list",
+                             "desc": "条目列表"}) is False
+
+    # 显式 format 元数据优先于启发式
+    assert A._is_path_param({"name": "x", "type": "string", "format": "path",
+                             "desc": "任意说明"}) is True
+    assert A._is_path_param({"name": "y", "type": "string", "format": "text",
+                             "desc": "文件路径"}) is False
+
+
+def test_answer_params_accepts_sample_id_as_plain_string():
+    """用户答 `c201` 应直接写入 sample_ids，而不是走路径/数据集查找分支。"""
+    import asyncio
+
+    from resources.agents.implementations.interactive_agent.agent import InteractiveAgent
+
+    agent = InteractiveAgent.__new__(InteractiveAgent)
+    param = {"name": "sample_ids", "type": "string", "required": True,
+             "desc": "要生成图像的样本 ID，多个用英文逗号分隔，如 c201,c202"}
+    out = asyncio.run(agent._extract_answer_params("c201", "rice-grain-image-generator", param))
+    assert out == {"sample_ids": "c201"}

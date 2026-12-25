@@ -408,27 +408,26 @@ class AgentFactory:
             from core.chat_control import gateway
             claimed = str(frame.get("user_id") or "").strip()
             bound = self._exec_uid.get(src)
-            if bound:
-                if claimed and claimed not in gateway.PLACEHOLDER_IDENTITIES and claimed != bound:
-                    print(f"[agent_factory] platform_call 身份伪造: {src} 自报 uid={claimed}，"
-                          f"实际执行 uid={bound}，已拒绝")
-                    result = {"status": "error", "tool": frame.get("tool"),
-                              "error": "平台调用身份与当前执行轮次不符，已拒绝"}
+            # 身份交叉校验与下面计算 owner 的规则对普通 platform_call 与 cancel_op 完全一致
+            if bound and claimed and claimed not in gateway.PLACEHOLDER_IDENTITIES and claimed != bound:
+                print(f"[agent_factory] platform_call 身份伪造: {src} 自报 uid={claimed}，"
+                      f"实际执行 uid={bound}，已拒绝")
+                result = {"status": "error", "tool": frame.get("tool"),
+                          "error": "平台调用身份与当前执行轮次不符，已拒绝"}
+            else:
+                owner = bound if bound else gateway.resolve_owner(claimed)
+                if frame.get("action") == "cancel_op":
+                    # 会话内取消待办时联动取消网关 pending 单：owner 用上一步校验后的执行身份，
+                    # gateway.cancel_op 内部再核 op.owner，跨用户取消会被网关拒绝。
+                    op_id = str(frame.get("op_id") or "")
+                    result = (gateway.cancel_op(op_id, owner=owner) if op_id
+                              else {"status": "error", "error": "缺少 op_id"})
                 else:
                     result = await gateway.platform_call(
                         str(frame.get("tool", "")), frame.get("args") or {},
-                        owner=bound,
+                        owner=owner,
                         session_id=str(frame.get("session_id") or "default"),
                     )
-            else:
-                # 无登记 = 该 Agent 从未在本主进程执行过任务，不存在
-                # 「发起对话的用户」；回退帧内声明或实例身份（匿名单用户
-                # 部署中即为超管，与 REST 路径同口径）。
-                result = await gateway.platform_call(
-                    str(frame.get("tool", "")), frame.get("args") or {},
-                    owner=gateway.resolve_owner(frame.get("user_id")),
-                    session_id=str(frame.get("session_id") or "default"),
-                )
         except Exception as e:
             logger.debug("platform_call failed", exc_info=True)
             result = {"status": "error", "tool": frame.get("tool"),
