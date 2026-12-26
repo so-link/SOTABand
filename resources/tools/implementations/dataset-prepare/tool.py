@@ -250,6 +250,7 @@ def _resolve_path(path: str) -> str:
 
 # === 头部结束，以下由 LLM 生成 ===
 
+from core.resource.tool_files import replace_work_file
 from resources.tools._yolo.datasets import (
     CfgError as _CfgError,
     entry_path as _entry_path,
@@ -445,7 +446,7 @@ def _retire_cache(root: Path) -> int:
             if key in seen or not f.is_file() or f.name.endswith(".stale"):
                 continue
             seen.add(key)
-            os.replace(f, f.with_name(f.name + ".stale"))
+            replace_work_file(root, f, f.with_name(f.name + ".stale"))
             n += 1
     return n
 
@@ -559,19 +560,16 @@ def _merge_back(work: Path) -> int:
                 if not f.is_file():
                     continue
                 dst = _unique_dst(work / kind / f.name)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(f, dst)
+                replace_work_file(work, f, dst)
                 moved += 1
     return moved
 
 
 def _move_pair(img: Path, lbl: Path, work: Path, subset: str) -> None:
     dst_img = work / subset / "images" / img.name
-    dst_img.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(img, dst_img)
+    replace_work_file(work, img, dst_img)
     dst_lbl = work / subset / "labels" / f"{img.stem}.txt"
-    dst_lbl.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(lbl, dst_lbl)
+    replace_work_file(work, lbl, dst_lbl)
 
 
 def _class_instances(subset_dirs: dict) -> dict:

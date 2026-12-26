@@ -474,3 +474,102 @@ def test_workspace_audit_owner_rebound_to_registered_uid():
         assert "owner=0" in recorded["error"]
     finally:
         audit.record = orig
+
+
+@pytest.mark.asyncio
+async def test_platform_call_cancel_op_uses_bound_owner():
+    """cancel_op 帧：owner 取主进程登记 uid，可真正取消网关 pending 且取消后 confirm 被拒。"""
+    from core.agent.factory import AgentFactory
+    from core.chat_control import confirm, gateway
+
+    op = confirm.create(tool="start_agent", args={"agent_id": "a"}, risk="write",
+                        summary="启动", args_view={}, owner="1000", session_id="s1")
+    try:
+        f = AgentFactory()
+        proc = _FakeProc()
+        f._processes["a"] = proc
+        f._exec_uid["a"] = "1000"
+        await f._handle_platform_call("a", {
+            "v": 1, "dir": "o", "type": "platform_call", "req": "r1",
+            "tool": "cancel_platform_op", "action": "cancel_op", "op_id": op.op_id,
+            "user_id": "default"})
+        frame = _collect_frames(f, "a")[0]
+        assert frame["result"]["status"] == "ok", frame
+        assert confirm.get(op.op_id).status == "cancelled"
+        receipt = await gateway.confirm_op(op.op_id, owner="1000", token=op.token)
+        assert receipt["status"] == "error"
+    finally:
+        confirm._ops.pop(op.op_id, None)
+
+
+@pytest.mark.asyncio
+async def test_bus_client_cancel_platform_op_roundtrip():
+    """验证 AgentBusClient.cancel_platform_op 发出的帧能被 factory._handle_platform_call 路由并被 resolve_platform 解包。"""
+    from core.agent.bus import AgentBusClient
+    from core.agent.factory import AgentFactory
+    from core.chat_control import confirm
+
+    op = confirm.create(tool="start_agent", args={"agent_id": "a"}, risk="write",
+                        summary="启动", args_view={}, owner="1000", session_id="s1")
+    try:
+        f = AgentFactory()
+        proc = _FakeProc()
+        f._processes["a"] = proc
+        f._exec_uid["a"] = "1000"
+
+        bus = AgentBusClient("a")
+
+        async def fake_send(frame: dict) -> bool:
+            # 模拟主进程收到子进程 stdout 帧并回写 platform_call_response 到子进程
+            assert frame["type"] == "platform_call" and frame.get("action") == "cancel_op"
+            await f._handle_platform_call("a", frame)
+            resp = proc.frames[-1]
+            assert resp["type"] == "platform_call_response" and resp.get("req") == frame.get("req")
+            bus.resolve_platform(resp)
+            return True
+
+        bus._writer = object()  # 非 None 即可；_send 被覆盖
+        bus._send = fake_send  # type: ignore[method-assign]
+        result = await bus.cancel_platform_op(op.op_id)
+        assert result.get("status") == "ok", result
+        assert confirm.get(op.op_id).status == "cancelled"
+    finally:
+        confirm._ops.pop(op.op_id, None)
+
+
+@pytest.mark.asyncio
+async def test_platform_call_cancel_op_rejects_forged_and_cross_user():
+    """cancel_op 帧：伪造 uid 或跨用户 op_id 都不能取消他人的 pending op。"""
+    from core.agent.factory import AgentFactory
+    from core.chat_control import confirm
+
+    op_mine = confirm.create(tool="start_agent", args={"agent_id": "a"}, risk="write",
+                             summary="启动", args_view={}, owner="1000", session_id="s1")
+    op_other = confirm.create(tool="start_agent", args={"agent_id": "b"}, risk="write",
+                              summary="启动", args_view={}, owner="2000", session_id="s2")
+    try:
+        f = AgentFactory()
+        proc = _FakeProc()
+        f._processes["a"] = proc
+        f._exec_uid["a"] = "1000"
+
+        # 1) 自报 uid=0 与登记 uid=1000 不符 → 拒绝，op 保持 pending
+        await f._handle_platform_call("a", {
+            "v": 1, "dir": "o", "type": "platform_call", "req": "r1",
+            "tool": "cancel_platform_op", "action": "cancel_op", "op_id": op_mine.op_id,
+            "user_id": "0"})
+        r1 = _collect_frames(f, "a")[-1]["result"]
+        assert r1["status"] == "error" and "不符" in r1["error"]
+        assert confirm.get(op_mine.op_id).status == "pending"
+
+        # 2) 身份正常但试图取消 owner=2000 的 op → gateway.cancel_op 拒绝
+        await f._handle_platform_call("a", {
+            "v": 1, "dir": "o", "type": "platform_call", "req": "r2",
+            "tool": "cancel_platform_op", "action": "cancel_op", "op_id": op_other.op_id,
+            "user_id": "1000"})
+        r2 = _collect_frames(f, "a")[-1]["result"]
+        assert r2["status"] == "error"
+        assert confirm.get(op_other.op_id).status == "pending"
+    finally:
+        confirm._ops.pop(op_mine.op_id, None)
+        confirm._ops.pop(op_other.op_id, None)

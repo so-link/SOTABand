@@ -230,6 +230,12 @@ def _track(request, page, guards: Guards) -> None:
 
 def _open_page(browser, token_value: str, *, wait_selector: str = '[data-testid="main-layout"]'):
     context = browser.new_context(viewport={"width": 1600, "height": 1000})
+    if os.environ.get("SOTABAND_E2E_OFFLINE_FONTS") == "1":
+        # 离线运行只替代外部字体样式表，由应用原有的 font-family 回退到系统字体。
+        context.route(
+            "https://fonts.googleapis.com/css2?*",
+            lambda route: route.fulfill(content_type="text/css", body="/* system fonts */"),
+        )
     # 令牌必须在首次导航前就写入，否则首屏会先发一轮 401 再 reload。
     if token_value:
         context.add_init_script(

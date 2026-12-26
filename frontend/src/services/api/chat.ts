@@ -16,9 +16,13 @@ export class ApiChatService implements IChatService {
 
   async *sendMessage(
     input: CreateMessageInput,
-    opts?: { onTitle?: (title: string, sessionId: string) => void },
+    opts?: {
+      onTitle?: (title: string, sessionId: string) => void
+      onPlatformOpUpdate?: (data: { op_id?: string; status?: string }) => void
+    },
   ): AsyncGenerator<Message> {
     const onTitle = opts?.onTitle
+    const onPlatformOpUpdate = opts?.onPlatformOpUpdate
     // 创建新的 AbortController
     this.currentAbortController = new AbortController()
     this.currentSessionId = input.sessionId || 'default'
@@ -175,6 +179,11 @@ export class ApiChatService implements IChatService {
                   onTitle?.(payload.title || '', payload.session_id || '')
                   break
 
+                case 'platform_op_update':
+                  // 平台确认单状态变更（如文字取消联动网关取消）：回调 store 原地更新旧卡，不构造新消息
+                  onPlatformOpUpdate?.(payload as { op_id?: string; status?: string })
+                  break
+
                 case 'stopped':
                   produced = true
                   yield {
@@ -278,6 +287,34 @@ export function cancelPlatformCall(req: {
   sessionId: string
 }): Promise<PlatformOpReceipt> {
   return postPlatformOp('/api/chat/platform-call/cancel', { ...req, userId: 'default' })
+}
+
+/** 卡片点「取消」后静默通知子进程清理 _pending_agents 重投待办（后端零 LLM、无正文产出，前端不渲染、不落库） */
+export async function notifyAgentPendingCancelled(req: {
+  sessionId: string
+  opId?: string
+}): Promise<void> {
+  try {
+    const res = await fetch(`${BASE_URL}/api/chat/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: '',
+        attachments: [],
+        sessionId: req.sessionId,
+        kind: 'platform_receipt',
+        receipt: {
+          tool: 'cancel_agent_pending',
+          status: 'cancelled',
+          ...(req.opId ? { op_id: req.opId } : {}),
+        },
+      }),
+    })
+    if (res.ok && res.body) {
+      const reader = res.body.getReader()
+      while (!(await reader.read()).done) { /* 读到流结束确保后端处理完成 */ }
+    }
+  } catch { /* 清理通知失败不影响网关侧 op 已取消的事实 */ }
 }
 
 /** 平台操作审计流水条目 */

@@ -5,19 +5,28 @@
 """
 
 import asyncio
-import types
+import json
 
 import pytest
 
-from core.agent.tool_runtime import ToolRuntime, _WORKER_PRELUDE, _WORKER_TAIL
+from core import user_paths
+from core.agent.tool_runtime import _WORKER_PRELUDE, _WORKER_TAIL, ToolRuntime
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(user_paths, "USER_HOME_ROOT", tmp_path / "users")
 
 
 def _make_runtime(tmp_path, tool_id: str, tool_code: str) -> ToolRuntime:
     rt = ToolRuntime(project_root=tmp_path)
-    fake_dir = tmp_path / "impl" / tool_id
+    # 未登记执行模式的工具默认走 one_shot，无法覆盖 Worker 的静态审查和审计前导。
+    tools = user_paths.user_home() / "tools"
+    fake_dir = tools / "implementations" / tool_id
     fake_dir.mkdir(parents=True)
     (fake_dir / "tool.py").write_text(tool_code, encoding="utf-8")
-    rt._tool_dir = lambda tid, _d=fake_dir: _d  # type: ignore[method-assign]
+    entry = {"id": tool_id, "governance": {"execution_mode": "worker"}}
+    (tools / "registry.json").write_text(json.dumps([entry]), encoding="utf-8")
     return rt
 
 

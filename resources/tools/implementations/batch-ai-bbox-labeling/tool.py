@@ -247,6 +247,7 @@ def _resolve_path(path: str) -> str:
 
 # === 头部结束，以下由 LLM 生成 ===
 
+from core.resource.tool_files import replace_work_file
 from resources.tools._yolo.datasets import (
     CfgError as _CfgError,
     entry_path as _entry_path,
@@ -367,7 +368,7 @@ def _write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    replace_work_file(path.parent, tmp, path)
 
 
 
@@ -693,10 +694,9 @@ def _backup_labels(work: Path, imgs: list) -> str:
         except ValueError:
             rel = Path("labels") / lbl.name
         dst = dst_root / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.exists():
             dst = dst.with_name(f"{dst.stem}__{moved}{dst.suffix}")
-        os.replace(lbl, dst)
+        replace_work_file(work, lbl, dst)
         moved += 1
     return str(dst_root) if moved else ""
 
