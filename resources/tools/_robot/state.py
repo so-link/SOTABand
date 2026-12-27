@@ -16,7 +16,9 @@ RULES = {
     "ptz_center": {"evidence": ("telemetry",), "poll_ms": 1000, "budget_ms": 25000},
     "ptz_stop": {"evidence": ("gateway", "sdk", "telemetry"), "poll_ms": 500, "budget_ms": 5000},
     "photo_capture": {"evidence": ("gateway", "server"), "poll_ms": 1000, "budget_ms": 25000},
-    "thermal_measure_once": {"evidence": ("telemetry", "server"), "poll_ms": 1000, "budget_ms": 25000},
+    # HM §10.2：单次测温最终 command_result 的 evidence=gateway，温度值由
+    # request_id 关联的 vendor_event / 遥测测量项携带，不把最终回执冒充 telemetry。
+    "thermal_measure_once": {"evidence": ("gateway", "server"), "poll_ms": 1000, "budget_ms": 25000},
 }
 DEFAULT_RULE = {"evidence": ("gateway",), "poll_ms": 1000, "budget_ms": 25000}
 

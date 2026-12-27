@@ -50,15 +50,15 @@ def default_env_file() -> Path:
 def read_env_file(path: str | Path) -> dict[str, str]:
     """只解析 `.env` 中机器人网关相关的两个键；其它键不读取、不注入环境。
 
-    解析规则与 config/settings.py::_load_dotenv 对齐：跳过空行与整行注释，
-    `=` 两侧去空白；非引号值的「空白 + # 到行尾」视为行内注释，引号值去包裹引号。
+    跳过空行与整行注释，`=` 两侧去空白；非引号值的「空白 + # 到行尾」视为行内注释，
+    引号值取闭合引号内部内容（其后空白与 # 注释忽略）；按 UTF-8（兼容 utf-8 BOM）读取。
     `.env` 缺失返回空字典；存在但读不了（权限/编码）抛 ConfigError。
     """
     p = Path(path)
     if not p.is_file():
         return {}
     try:
-        text = p.read_text(encoding="utf-8")
+        text = p.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"无法读取配置文件 {p}：{exc}") from exc
 
@@ -73,7 +73,9 @@ def read_env_file(path: str | Path) -> dict[str, str]:
             continue
         raw = val.strip()
         if raw.startswith(('"', "'")):
-            raw = raw.strip('"').strip("'")
+            quote = raw[0]
+            end = raw.find(quote, 1)
+            raw = raw[1:end] if end > 0 else raw.strip('"').strip("'")
         else:
             raw = _INLINE_COMMENT_RE.sub("", raw).strip()
         out[key] = raw

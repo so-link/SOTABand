@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import math
 import time
 
 
@@ -101,7 +102,7 @@ def ptz_from_snapshot(snapshot: dict) -> dict | None:
     out = {}
     for axis in ("p", "t", "z"):
         raw = value.get(axis)
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
             out[axis] = None
         else:
             out[axis] = float(raw)
@@ -244,7 +245,7 @@ def _pick_number(raw: dict, keys: tuple[str, ...]):
         val = raw.get(key)
         if isinstance(val, bool) or val is None:
             continue
-        if isinstance(val, (int, float)):
+        if isinstance(val, (int, float)) and math.isfinite(val):
             return float(val)
     return None
 
@@ -303,7 +304,7 @@ def pose_from_status(snapshot: dict) -> dict:
         if isinstance(source_time, (int, float)) and not isinstance(source_time, bool) \
                 and 0 < source_time < 10 ** 11:
             source_time = source_time * 1000
-    if isinstance(source_time, bool) or not isinstance(source_time, (int, float)):
+    if isinstance(source_time, bool) or not isinstance(source_time, (int, float)) or not math.isfinite(source_time):
         source_time = None
 
     return {
@@ -335,7 +336,7 @@ def normalize_pose(raw) -> dict | None:
         x = y = z = yaw = 0.0
     map_id = raw.get("map_id", raw.get("mapId"))
     source_time = raw.get("source_time")
-    if isinstance(source_time, bool) or not isinstance(source_time, (int, float)):
+    if isinstance(source_time, bool) or not isinstance(source_time, (int, float)) or not math.isfinite(source_time):
         source_time = None
     return {
         "x": 0.0 if x is None else x,
@@ -360,7 +361,7 @@ def normalize_ptz(raw) -> dict | None:
     out = {}
     for axis in ("p", "t", "z"):
         val = raw.get(axis)
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             out[axis] = None
         else:
             out[axis] = float(val)
@@ -412,7 +413,14 @@ def within_tolerance(actual: dict, target: dict,
             continue
         if got is None:
             return False
-        diff = abs(float(got) - float(want))
+        try:
+            got_f = float(got)
+            want_f = float(want)
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(got_f) and math.isfinite(want_f)):
+            return False
+        diff = abs(got_f - want_f)
         if axis == "p":
             wrapped = diff % 360.0
             diff = min(wrapped, 360.0 - wrapped)

@@ -6,8 +6,12 @@
 from __future__ import annotations
 
 import json
+# TRADEOFF: 保持标准库 sqlite3 直连，不 import core.user_db 连接池 |
+# 降低: _robot 工具独立 venv 零平台依赖、可单独加载 | 增加: 无 pysqlite3 回退，依赖宿主 sqlite3 |
+# 触发重构条件: 目标发行版缺标准库 sqlite3 扩展或平台把驱动统一变成硬门禁时
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 SCHEMA = """
@@ -72,13 +76,25 @@ class Store:
         self._init()
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        return sqlite3.connect(self.db_path, timeout=30.0)
 
     def _init(self) -> None:
+        # TRADEOFF: 用回滚日志（DELETE）替代 WAL | 降低: Windows 下最后一个连接关闭时
+        # WAL checkpoint 删除 -wal/-shm 与并发新建连接竞争报 SQLITE_READONLY | 增加:
+        # 读写不能并行，但本库写入已由 BEGIN IMMEDIATE 串行化，04 场景读多在独立进程
+        # 触发重构条件: 出现实测高并发读写吞吐瓶颈且目标环境不再是 Windows 时
         with self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    def _migrate(self, conn) -> None:
+        """旧库增量列迁移钩子（CREATE TABLE IF NOT EXISTS 不会给旧表补列）。
+
+        当前为首版 schema，无需迁移；后续新增列必须在这里按 PRAGMA table_info
+        检查缺列后 ALTER TABLE 补列。
+        """
+        return None
 
     # ── 请求与结果 ──────────────────────────────────────
 
@@ -140,6 +156,58 @@ class Store:
                 (biz_key, request_id, _now_ms()),
             )
 
+    def dedup_reserve(self, biz_key: str, new_request_id: str,
+                      window_s: int = 60, is_success=None) -> tuple[str, bool, bool]:
+        """单事务占位业务幂等键，替代「先查后写」两次连接。
+
+        返回 (request_id, created, previous_failed)：
+        - created=True：用 new_request_id 占位成功，调用方应真正下发；
+          previous_failed=True 表示覆盖了窗口内上次未成功的记录；
+        - created=False：窗口内已有未过期记录且上次结果为空或成功，复用 request_id。
+        """
+        cutoff = _now_ms() - int(window_s) * 1000
+        # TRADEOFF: BEGIN IMMEDIATE 把查旧记录/判结果/写占位收进同一写事务 |
+        # 降低: 并发同业务键双查空后各自下发物理动作 | 增加: 同库写锁串行等待（timeout=30s） |
+        # 触发重构条件: 业务幂等迁移到服务端或改由平台统一分配请求编号时
+        with closing(self._conn()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT request_id, created_at FROM dedup WHERE biz_key=?",
+                    (biz_key,),
+                ).fetchone()
+                previous_failed = False
+                if row and row[1] >= cutoff:
+                    existing = row[0]
+                    res_row = conn.execute(
+                        "SELECT result FROM tool_results WHERE request_id=?",
+                        (existing,),
+                    ).fetchone()
+                    cached = None
+                    if res_row is not None:
+                        try:
+                            cached = json.loads(res_row[0])
+                        except (TypeError, ValueError):
+                            cached = None
+                    ok = (cached is None or is_success is None
+                          or bool(is_success(cached)))
+                    if ok:
+                        conn.commit()
+                        return existing, False, False
+                    previous_failed = True
+                conn.execute(
+                    "INSERT INTO dedup (biz_key, request_id, created_at)"
+                    " VALUES (?,?,?)"
+                    " ON CONFLICT(biz_key) DO UPDATE SET"
+                    " request_id=excluded.request_id, created_at=excluded.created_at",
+                    (biz_key, new_request_id, _now_ms()),
+                )
+                conn.commit()
+                return new_request_id, True, previous_failed
+            except Exception:
+                conn.rollback()
+                raise
+
     # ── 审计 ────────────────────────────────────────────
 
     def audit(self, request_id: str, tool: str, phase: str, evidence: str,
@@ -173,25 +241,34 @@ class Store:
         if not key:
             raise ValueError("alert_id 不能为空")
         day = day or time.strftime("%Y%m%d")
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT mission_id FROM missions WHERE alert_id=?", (key,)
-            ).fetchone()
-            if row:
-                return row[0]
-            counter = conn.execute(
-                "SELECT seq FROM daily_counters WHERE day=?", (day,)
-            ).fetchone()
-            seq = (int(counter[0]) if counter else 0) + 1
-            if counter:
-                conn.execute("UPDATE daily_counters SET seq=? WHERE day=?", (seq, day))
-            else:
+        # TRADEOFF: BEGIN IMMEDIATE 跨进程写锁串行化编号分配，零 schema 变更 |
+        # 降低: 并发 mission_id 重复/串号与 daily_counters 首行唯一冲突 |
+        # 增加: 同库并发写锁等待（上限由 _conn timeout=30s 约束） |
+        # 触发重构条件: 未来迁移到服务端数据库或单库写锁成为实测瓶颈时
+        with closing(self._conn()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT mission_id FROM missions WHERE alert_id=?", (key,)
+                ).fetchone()
+                if row:
+                    conn.commit()
+                    return row[0]
                 conn.execute(
-                    "INSERT INTO daily_counters (day, seq) VALUES (?,?)", (day, seq)
+                    "INSERT INTO daily_counters (day, seq) VALUES (?, 1)"
+                    " ON CONFLICT(day) DO UPDATE SET seq = seq + 1",
+                    (day,),
                 )
-            mission_id = f"M-{day}-{seq:04d}"
-            conn.execute(
-                "INSERT INTO missions (alert_id, mission_id, created_at) VALUES (?,?,?)",
-                (key, mission_id, _now_ms()),
-            )
-            return mission_id
+                seq = conn.execute(
+                    "SELECT seq FROM daily_counters WHERE day=?", (day,)
+                ).fetchone()[0]
+                mission_id = f"M-{day}-{int(seq):04d}"
+                conn.execute(
+                    "INSERT INTO missions (alert_id, mission_id, created_at) VALUES (?,?,?)",
+                    (key, mission_id, _now_ms()),
+                )
+                conn.commit()
+                return mission_id
+            except Exception:
+                conn.rollback()
+                raise

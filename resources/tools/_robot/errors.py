@@ -19,6 +19,16 @@ DEVICE_ERRORS = (
     "INVALID_STATE", "DEVICE_AUTH_FAILED", "DEVICE_OFFLINE", "SDK_RESPONSE_ERROR",
 )
 
+# 真机 1.3.0 本地 HTTP 实测返回、但不在工具层 17 码内的网关错误码；
+# 映射到语义最接近的工具层码，不新增自定义码。
+# 出处：2026-12-24 板卡实测 —— 400 {"code":"INVALID_ID"}、401 UNAUTHORIZED、
+# 404 {"code":"NOT_FOUND"}。
+GATEWAY_CODE_MAP = {
+    "INVALID_ID": "INVALID_PARAMS",
+    "UNAUTHORIZED": "PRECONDITION_FAILED",
+    "NOT_FOUND": "PRECONDITION_FAILED",
+}
+
 # 可重试的错误码（危险动作的 TIMEOUT 例外，由调用方覆盖为不可重试）
 _RETRYABLE = frozenset({"EXPIRED", "RATE_LIMITED", "NOT_ONLINE", "MEDIA_FAILED"})
 
@@ -55,6 +65,9 @@ def map_http(status_code: int) -> tuple[str, bool]:
 
 def normalize(code: str | None) -> str:
     """把网关返回的 code 归一化到工具层枚举；未知值归 INTERNAL_ERROR。"""
-    if isinstance(code, str) and code in TOOL_ERRORS:
-        return code
+    if isinstance(code, str):
+        if code in TOOL_ERRORS:
+            return code
+        if code in GATEWAY_CODE_MAP:
+            return GATEWAY_CODE_MAP[code]
     return "INTERNAL_ERROR"
