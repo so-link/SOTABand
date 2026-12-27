@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import types
 from pathlib import Path
@@ -150,6 +151,16 @@ def test_read_returns_none_on_timeout_connect_error_or_missing_lib(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "websocket", None)
     assert hmtd_ws.read_hmtd_measurements("http://127.0.0.1:8088", "t") is None
+
+
+def test_missing_ws_lib_logs_explicit_warning(monkeypatch, caplog):
+    """缺 websocket-client 时仍降级返回 None，但必须显式告警，避免误判成定位超时。"""
+    monkeypatch.setitem(sys.modules, "websocket", None)
+    hmtd_ws.LAST_ERROR = None
+    with caplog.at_level(logging.WARNING, logger=hmtd_ws.__name__):
+        assert hmtd_ws.read_hmtd_measurements("http://127.0.0.1:8088", "t") is None
+    assert "websocket-client" in caplog.text and "install-deps" in caplog.text
+    assert hmtd_ws.LAST_ERROR and "websocket-client" in hmtd_ws.LAST_ERROR
 
 
 def test_reader_short_cache_and_fail_cache(monkeypatch):

@@ -18,6 +18,9 @@ from .local_http import GatewayError
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+# P2：本地读取/解码资源上限（正常照片 0.5–2MB，远低于上限）
+_MAX_EXIF_READ_BYTES = 4 * 1024 * 1024
+_MAX_IMAGE_BYTES = 32 * 1024 * 1024
 
 
 class MediaError(RuntimeError):
@@ -140,7 +143,8 @@ def read_exif_metadata(path: str | None) -> dict | None:
     if not path:
         return None
     try:
-        raw = Path(path).read_bytes()
+        with open(path, "rb") as f:
+            raw = f.read(_MAX_EXIF_READ_BYTES)
     except OSError:
         return None
     desc = _exif_description_from_jpeg(raw)
@@ -220,11 +224,17 @@ def fetch_ai_result(gw, result_id: str, out_dir: str) -> dict:
     b64 = image.get("base64") if isinstance(image, dict) else None
     if not b64:
         raise MediaError(f"{result_id} 不含图片")
+    if not isinstance(b64, str):
+        raise MediaError(f"{result_id} 图片 Base64 格式非法")
+    if len(b64) > 4 * ((_MAX_IMAGE_BYTES + 2) // 3):
+        raise MediaError(f"{result_id} 图片过大（Base64 长度超过上限）")
 
     try:
         raw = base64.b64decode(b64, validate=True)
     except (ValueError, TypeError) as exc:
         raise MediaError(f"{result_id} 图片 Base64 损坏") from exc
+    if len(raw) > _MAX_IMAGE_BYTES:
+        raise MediaError(f"{result_id} 图片过大（解码后超过上限）")
 
     if not (raw.startswith(_JPEG_MAGIC) or raw.startswith(_PNG_MAGIC)):
         raise MediaError(f"{result_id} 图片不是 JPEG/PNG")

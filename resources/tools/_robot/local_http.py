@@ -10,12 +10,26 @@
 """
 from __future__ import annotations
 
+import os
+import uuid
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 
 from . import hmtd_ws as hmtd_ws_mod
+
+# P2：媒体下载流字节上限（正常照片 0.5–2MB，64 MiB 仅作异常/篡改响应兜底）
+MAX_MEDIA_DOWNLOAD_BYTES = 64 * 1024 * 1024
+
+
+def _close_quietly(resp) -> None:
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
 
 
 class GatewayError(RuntimeError):
@@ -221,7 +235,7 @@ class LocalGateway:
 
     def ai_result(self, result_id: str) -> dict:
         """单条算法结果（含图片 Base64）。"""
-        return self._get_json(f"/api/ai/results/{result_id}")
+        return self._get_json(f"/api/ai/results/{quote(str(result_id), safe='')}")
 
     def ai_results(self, **filters) -> dict:
         """算法结果列表/分组元数据（不带图片 Base64）；filters 透传为查询参数。"""
@@ -237,50 +251,78 @@ class LocalGateway:
         `base_url` 解析相对地址后再下载（绝对 URL 保持原样）。其他响应字段/鉴权要求
         等真机/接口变更再按实际样本补。
         """
-        resp = self._request("POST", f"/api/media-library/files/{file_id}/download", json={})
-        if resp.status_code != 200:
-            raise GatewayError(f"获取下载链接失败：HTTP {resp.status_code}",
-                               status_code=resp.status_code)
-        url = _find_download_url(self._json(resp))
+        resp = self._request(
+            "POST",
+            f"/api/media-library/files/{quote(str(file_id), safe='')}/download",
+            json={},
+        )
+        try:
+            if resp.status_code != 200:
+                raise GatewayError(f"获取下载链接失败：HTTP {resp.status_code}",
+                                   status_code=resp.status_code)
+            url = _find_download_url(self._json(resp))
+        finally:
+            _close_quietly(resp)
         if not url:
             raise GatewayError("下载响应里没有 url 字段", retryable=False)
-        if url.startswith("/"):
-            url = self.base_url + url
-        elif not url.startswith(("http://", "https://")):
-            url = urljoin(self.base_url + "/", url)
-        else:
-            parsed = urlparse(url)
-            if f"{parsed.scheme}://{parsed.netloc}" != self.base_url:
-                raise GatewayError("下载地址不是网关同源地址，已拒绝", retryable=False)
+        # TRADEOFF: 统一 urljoin 解析后按规范化 origin 三元组比对，不靠前缀判 scheme |
+        # 降低: 大写 scheme 绕过同源白名单造成 SSRF | 增加: 协议相对跨源 //host 一并显式拒绝 |
+        # 触发重构条件: 企业提供额外可信下载域白名单时再扩展为白名单列表
+        url = urljoin(self.base_url + "/", url)
+        parsed = urlparse(url)
+        base_parsed = urlparse(self.base_url)
+
+        def _port(p):
+            return p.port or (443 if p.scheme.lower() == "https" else 80)
+
+        same_origin = (
+            parsed.scheme.lower() in ("http", "https")
+            and not parsed.username and not parsed.password
+            and (parsed.scheme.lower(), (parsed.hostname or "").lower(), _port(parsed))
+            == (base_parsed.scheme.lower(), (base_parsed.hostname or "").lower(), _port(base_parsed))
+        )
+        if not same_origin:
+            raise GatewayError("下载地址不是网关同源地址，已拒绝", retryable=False)
         try:
             got = requests.get(url, timeout=self.timeout_s, stream=True,
                                allow_redirects=False,
                                proxies={"http": None, "https": None})
         except requests.RequestException as exc:
             raise GatewayError(f"下载失败：{type(exc).__name__}") from exc
-        if 300 <= got.status_code < 400:
-            raise GatewayError(f"下载被重定向（HTTP {got.status_code}），已拒绝",
-                               status_code=got.status_code)
-        if got.status_code != 200:
-            raise GatewayError(f"下载失败：HTTP {got.status_code}",
-                               status_code=got.status_code)
         dest = Path(dest_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp: Path | None = None
         try:
-            with open(dest, "wb") as f:
+            if 300 <= got.status_code < 400:
+                raise GatewayError(f"下载被重定向（HTTP {got.status_code}），已拒绝",
+                                   status_code=got.status_code)
+            if got.status_code != 200:
+                raise GatewayError(f"下载失败：HTTP {got.status_code}",
+                                   status_code=got.status_code)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # TRADEOFF: 先写同目录唯一临时文件，完整落盘后再 os.replace 原子替换 |
+            # 降低: 断流/写盘失败把已有同名旧文件截断或删掉，或留半成品 |
+            # 增加: 下载期间目录多一个 .part 临时文件，失败路径需清理 |
+            # 触发重构条件: 网关提供带校验的官方下载 SDK 时改为 SDK 流式写。
+            tmp = dest.with_name(f".{dest.name}.part-{uuid.uuid4().hex}")
+            total = 0
+            with open(tmp, "wb") as f:
                 for chunk in got.iter_content(65536):
                     if chunk:
+                        total += len(chunk)
+                        if total > MAX_MEDIA_DOWNLOAD_BYTES:
+                            raise GatewayError(
+                                f"下载内容超过大小上限（{MAX_MEDIA_DOWNLOAD_BYTES} 字节），已中止",
+                                retryable=False)
                         f.write(chunk)
+            os.replace(tmp, dest)
+            tmp = None
         except requests.RequestException as exc:
-            close = getattr(got, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    pass
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise GatewayError(f"下载中断：{type(exc).__name__}") from exc
+        finally:
+            _close_quietly(got)
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return str(dest)

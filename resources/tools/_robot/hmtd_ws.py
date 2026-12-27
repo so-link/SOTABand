@@ -37,9 +37,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
+# 最近一次只读遥测失败原因（仅诊断，不含令牌/报文内容）；成功时清空。
+LAST_ERROR: str | None = None
 
 # 网关网页 HM 控制卡片的内部 WebSocket 路径（未文档化）；通道 2=可见光、3=红外，
 # 两路共用同一物理云台，位置遥测在通道 2 的状态消息里就能拿到，只开通道 2。
@@ -135,9 +140,15 @@ def read_hmtd_measurements(base_url: str, token: str, *,
 
     注意：这是未文档化的网页内部通道，仅临时使用；本函数只发送认证帧。
     """
+    global LAST_ERROR
     try:
         import websocket  # 延迟导入：未安装时降级，不影响工具模块加载
     except ImportError:
+        # 板卡系统 Python 为 EXTERNALLY-MANAGED，websocket-client 必须装在工具
+        # 独立 .venv；缺依赖时静默返回 None 会表现为定位/回中一直超时，故显式告警。
+        LAST_ERROR = ("HM 遥测依赖 websocket-client 未安装：请为工具独立环境执行 "
+                      "install-deps（否则定位/回中因缺少遥测而超时）")
+        logger.warning("%s", LAST_ERROR)
         return None
 
     url = ws_url(base_url, channel)
@@ -157,6 +168,8 @@ def read_hmtd_measurements(base_url: str, token: str, *,
             except Exception as exc:
                 if _is_timeout(exc):
                     continue
+                LAST_ERROR = f"HM 只读遥测接收失败：{type(exc).__name__}"
+                logger.warning("%s", LAST_ERROR)
                 return None
             if isinstance(msg, bytes):
                 continue  # 预览截图帧：丢弃，不落盘、不解析
@@ -165,10 +178,15 @@ def read_hmtd_measurements(base_url: str, token: str, *,
             except (TypeError, ValueError):
                 continue
             if isinstance(state, dict) and state.get("type") == "state":
+                LAST_ERROR = None
                 return measurements_from_state(state)
             # type=result 只会在发过动作后出现；本模块从不发动作，直接忽略
+        LAST_ERROR = "HM 只读遥测等待 state 首帧超时"
+        logger.warning("%s", LAST_ERROR)
         return None
-    except Exception:
+    except Exception as exc:
+        LAST_ERROR = f"HM 只读遥测连接/认证失败：{type(exc).__name__}"
+        logger.warning("%s", LAST_ERROR)
         return None
     finally:
         if ws is not None:
