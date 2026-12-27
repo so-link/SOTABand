@@ -186,6 +186,10 @@ EXCLUDED_REASONS: dict[str, str] = {
     "POST /api/cron/jobs/{job_id}/trigger": "会真实触发工具/Agent 执行，依赖工具 venv 与运行态；只验证创建/更新/删除",
     # 其它破坏性
     "DELETE /api/tool/{tool_id}": "会删除私有工具夹具；覆盖写接口后由夹具自己清理，不在通用路由用例重复删除",
+    # 04 机器人本地只读调试接口（由 tests/test_robot_routes.py 单测覆盖，非浏览器业务页功能）
+    "GET /api/robot/progress": "04 本地实时进度调试接口；由 tests/test_robot_routes.py 单测覆盖，不占浏览器 E2E",
+    "GET /api/robot/records": "04 本地审计记录调试接口；由 tests/test_robot_routes.py 单测覆盖，不占浏览器 E2E",
+    "GET /api/robot/records/{request_id}": "04 本地单条回执详情调试接口；由 tests/test_robot_routes.py 单测覆盖，不占浏览器 E2E",
 }
 
 

@@ -251,7 +251,7 @@ expect_api_consumed(
 - **V5 Agent 派生线（2026-11-30 已修复并回归）**：旧实现把 `forked_from` 写进公共层 registry，私有层没有条目，导致 `fork-sync` 被公共层闸门判 403、徽章也不显示「我的副本」。修复后 `AgentRegistry.update` 只写私有层（系统身份的私有根即系统根），并对旧副本提供 `_heal_legacy_fork` 收敛；`test_17_fork_sync.py` 断言 `forked=true`、公共条目无 `forked_from`、空 files=400、不存在文件=skipped，并有新增单测覆盖。
 - **`/api/{tool|agent}/{id}/flowchart` 目前仅 API 覆盖**：前端 `FlowchartPanel.tsx` 与 `toolApi.flowchart` / `agentApi.flowchart` 无调用点（详情页展示的是 `BusinessFlowPanel`），因此按 `api` 模式登记，不做 DOM 对账。
 - 文档节点精化用例依赖编辑器链路（详情 → 编辑 → Step2 → 文档要点概览）；若后续编辑器信息架构调整，需同步更新 `test_18_spec_refine_sse.py` 的导航步骤（断言核心不变：必须渲染「改后」）。
-- 48 条路由显式排除，主要类别：Agent 生成/运行时控制、工具 LLM 生成/自动调试/装依赖、迁移包导入、模型注册、数据目录扫描/归属改写、全局 LLM 配置写、cron 真实触发、工具沙箱执行。每条原因见 `coverage-manifest.json`。
+- 51 条路由显式排除，主要类别：Agent 生成/运行时控制、工具 LLM 生成/自动调试/装依赖、迁移包导入、模型注册、数据目录扫描/归属改写、全局 LLM 配置写、cron 真实触发、工具沙箱执行、04 本地只读调试接口（由 pytest 单测覆盖）。每条原因见 `coverage-manifest.json`。
 - 未验证 UI 视觉回归、跨浏览器、移动端。
 - 数据集编辑 UI 用例通过 Playwright `expect_file_chooser` + 目录 `set_files` 驱动文件/目录上传，断言绑定 input 的 `webkitdirectory`/`multiple` 能力、目录上传后请求与目录树 DOM、以及删除最后对象时的页面错误提示；操作系统原生选择器窗口的外观本身不在自动化范围。只读数据集的后端写入拒绝（409）由 API 用例覆盖。
 - **IDE 沙箱的 safe-delete 拦截器会让删除类接口偶发 500**：在带 `sitecustomize` safe-delete shim 的环境里跑全量，`DELETE /api/{tool|agent}/{id}/fork` 走 `shutil.rmtree` 时可能被转到回收站并失败

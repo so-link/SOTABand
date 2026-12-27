@@ -723,9 +723,9 @@
       ]
     },
     "GET /api/robot/progress": {
-      "mode": "uncovered",
+      "mode": "excluded",
       "spec": "",
-      "reason": "",
+      "reason": "04 本地实时进度调试接口；由 tests/test_robot_routes.py 单测覆盖，不占浏览器 E2E",
       "method": "GET",
       "path": "/api/robot/progress",
       "tags": [
@@ -733,9 +733,9 @@
       ]
     },
     "GET /api/robot/records": {
-      "mode": "uncovered",
+      "mode": "excluded",
       "spec": "",
-      "reason": "",
+      "reason": "04 本地审计记录调试接口；由 tests/test_robot_routes.py 单测覆盖，不占浏览器 E2E",
       "method": "GET",
       "path": "/api/robot/records",
       "tags": [
@@ -743,9 +743,9 @@
       ]
     },
     "GET /api/robot/records/{request_id}": {
-      "mode": "uncovered",
+      "mode": "excluded",
       "spec": "",
-      "reason": "",
+      "reason": "04 本地单条回执详情调试接口；由 tests/test_robot_routes.py 单测覆盖，不占浏览器 E2E",
       "method": "GET",
       "path": "/api/robot/records/{request_id}",
       "tags": [

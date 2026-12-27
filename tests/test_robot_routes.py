@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -69,6 +70,25 @@ def test_robot_progress_filtered_by_run(tmp_path, monkeypatch):
     with pytest.raises(robot_routes.HTTPException) as ei:
         asyncio.run(robot_routes.robot_progress(limit=10, run="../evil"))
     assert ei.value.status_code == 400
+
+
+def test_robot_progress_bounded_tail_read(tmp_path, monkeypatch):
+    robot_dir = tmp_path / "data" / "robot"
+    robot_dir.mkdir(parents=True)
+    lines = "\n".join(json.dumps({"at": i, "text": f"行{i}"}, ensure_ascii=False)
+                      for i in range(1, 41)) + "\n"
+    (robot_dir / "progress-run-tail.jsonl").write_text(lines, encoding="utf-8")
+    monkeypatch.setattr(robot_routes, "robot_data_dir", lambda *a, **k: robot_dir)
+
+    prog = asyncio.run(robot_routes.robot_progress(limit=3, run="run-tail"))
+    assert [x["at"] for x in prog["progress"]] == [38, 39, 40]
+
+    # 有界读取：只读尾部字节并丢掉被截断的首行，仍返回最后若干条合法记录
+    monkeypatch.setattr(robot_routes, "_MAX_PROGRESS_READ_BYTES", 120)
+    prog2 = asyncio.run(robot_routes.robot_progress(limit=3, run="run-tail"))
+    ats = [x["at"] for x in prog2["progress"]]
+    assert ats and ats[-1] == 40 and ats == list(range(41 - len(ats), 41))
+    assert len(ats) <= 3
 
 
 def test_route_uses_shared_path_helpers():

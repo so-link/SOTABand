@@ -26,6 +26,38 @@ router = APIRouter(dependencies=[Depends(require_login)])
 # 本次运行标识：交互层 call_tool 生成的 uuid hex 或工具自生成的 run-... 标识。
 _RUN_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
+# P2：进度文件只读尾部有界字节，避免大文件整文件读入阻塞事件循环
+_MAX_PROGRESS_READ_BYTES = 4 * 1024 * 1024
+
+
+def _read_progress_tail(path: Path, limit: int) -> list[dict]:
+    """读取进度文件尾部（最多 _MAX_PROGRESS_READ_BYTES 字节）并返回最后 limit 条。"""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size <= 0:
+        return []
+    read_size = min(size, _MAX_PROGRESS_READ_BYTES)
+    try:
+        with open(path, "rb") as f:
+            f.seek(size - read_size)
+            data = f.read(read_size)
+    except OSError:
+        return []
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if size > read_size and lines:
+        lines = lines[1:]  # 第一行可能从中间截断
+    items: list[dict] = []
+    for line in lines[-limit:]:
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            items.append(obj)
+    return items
+
 
 @router.get("/progress")
 async def robot_progress(limit: int = Query(default=20, ge=1, le=100),
@@ -34,19 +66,7 @@ async def robot_progress(limit: int = Query(default=20, ge=1, le=100),
     if not _RUN_RE.fullmatch(run):
         raise HTTPException(400, "run 参数非法")
     path = robot_data_dir() / f"progress-{run}.jsonl"
-    items: list[dict] = []
-    if path.is_file():
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            lines = []
-        for line in lines[-limit:]:
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                items.append(obj)
+    items = _read_progress_tail(path, limit) if path.is_file() else []
     return {"progress": items}
 
 
