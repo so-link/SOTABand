@@ -171,3 +171,29 @@ def test_tool_venv_interpreter_loads_shared_lib(tmp_path):
     assert "SHARED_LIB_OK" in out, f"独立 venv 里共享库 import 失败：\n{out[-2000:]}"
     assert "ModuleNotFoundError" not in out and "ImportError" not in out, out[-2000:]
     assert str(root) in out, "共享库不是从注入的 SOTABAND_ROOT 加载的"
+
+
+def test_uv_env_reads_cache_dir_from_dotenv(tmp_path, monkeypatch):
+    """板卡根分区紧张时可由 .env 的 UV_CACHE_DIR 把 uv/pip 缓存改到 /userdata。"""
+    from core.resource import deps
+
+    root = tmp_path / "proj"
+    (root / "core" / "resource").mkdir(parents=True)
+    fake_deps = root / "core" / "resource" / "deps.py"
+    fake_deps.write_text("", encoding="utf-8")
+    (root / ".env").write_text(
+        "# 部署缓存\nUV_CACHE_DIR=/userdata/.uv-cache  # 根分区仅剩 2.9G\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(deps, "__file__", str(fake_deps), raising=False)
+    for key in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "UV_DEFAULT_INDEX", "UV_INDEX_URL"):
+        monkeypatch.delenv(key, raising=False)
+
+    env = deps.uv_env()
+    assert env["UV_CACHE_DIR"] == "/userdata/.uv-cache"
+    assert env["PIP_CACHE_DIR"] == "/userdata/.uv-cache/pip"
+    assert env["UV_DEFAULT_INDEX"] == deps.DEFAULT_UV_INDEX
+
+    # 宿主显式设置优先，不覆盖
+    monkeypatch.setenv("UV_CACHE_DIR", "/custom/cache")
+    assert deps.uv_env()["UV_CACHE_DIR"] == "/custom/cache"
