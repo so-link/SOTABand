@@ -14,6 +14,9 @@ from .. import envelope, errors, media, result
 from ..envelope import now_ms
 from ..local_http import GatewayError
 
+# P1：groups 回退串行查询总预算（秒）；组多/单组超时时避免拖到 200s 级
+_AI_GROUPS_BUDGET_S = 20.0
+
 
 def _base_warnings(ctx: dict) -> list[str]:
     return list(ctx.get("warnings") or [])
@@ -115,16 +118,20 @@ def _looks_like_error(body, expected_keys: tuple[str, ...]) -> bool:
 
 
 def _fail_gateway(ctx: dict, tool: str, request_id: str, exc: GatewayError,
-                  started: float, what: str) -> dict:
+                  started: float, what: str, *,
+                  warnings: list[str] | None = None) -> dict:
     """把只读接口的 GatewayError 按 HTTP 状态映射为失败，不冒充成功空数据。"""
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         code, retryable = errors.map_http(status)
         phase = "REJECTED" if status in (400, 401, 403, 404, 413, 415) else "FAILED"
+    elif getattr(exc, "timed_out", False):
+        # ToolSchema 1.3：TIMEOUT 对只读查询可重试（retryable=True），区别于设备离线 NOT_ONLINE
+        code, retryable, phase = "TIMEOUT", True, "TIMEOUT"
     else:
         code, retryable, phase = "NOT_ONLINE", True, "FAILED"
     return _fail(ctx, tool, request_id, code, f"{what}：{exc}", started,
-                 phase=phase, retryable=retryable)
+                 phase=phase, retryable=retryable, warnings=warnings)
 
 
 def capabilities(params: dict, ctx: dict) -> dict:
@@ -239,6 +246,8 @@ def _extract_rows(body) -> list:
 def ai_results(params: dict, ctx: dict) -> dict:
     tool = "ai_results_get"
     started = time.monotonic()
+    clock = ctx.get("clock", time.monotonic)
+    budget_deadline = clock() + _AI_GROUPS_BUDGET_S
     request_id = envelope.new_id()
     gw = ctx["gw"]
     result_id = params.get("result_id")
@@ -271,7 +280,8 @@ def ai_results(params: dict, ctx: dict) -> dict:
             data["synthetic"] = bool(row.get("synthetic"))
         return _ok(ctx, tool, request_id, data, started)
 
-    limit = params.get("limit", 10)
+    raw_limit = params.get("limit")
+    limit = 10 if raw_limit is None else raw_limit
     if isinstance(limit, bool) or not isinstance(limit, int):
         return _fail(ctx, tool, request_id, "INVALID_PARAMS",
                      "limit 必须是整数", started, phase="REJECTED")
@@ -302,12 +312,11 @@ def ai_results(params: dict, ctx: dict) -> dict:
                      started, phase="REJECTED")
     rows_raw = [item for item in _extract_rows(body) if isinstance(item, dict)]
     groups = body.get("groups") if isinstance(body.get("groups"), list) else None
-    total = body.get("count") if isinstance(body.get("count"), int) else None
-    if groups is not None and total is None:
-        total = sum(g.get("count") for g in groups
-                    if isinstance(g, dict) and isinstance(g.get("count"), int))
+    raw_count = body.get("count")
+    total = raw_count if (isinstance(raw_count, int) and not isinstance(raw_count, bool)) else None
+    in_groups_fallback = bool(groups and not rows_raw)
     warnings: list[str] = []
-    if groups and not rows_raw:
+    if in_groups_fallback:
         # 真机网关：不带筛选时只返回 groups（各 model_id/task_id 的条数），
         # results 为空；按分组逐个带筛选查询，拼出最新的 limit 条元数据。
         # 调用方原有过滤条件（model_id/task_id/route_task_id 等）继续生效：
@@ -315,6 +324,10 @@ def ai_results(params: dict, ctx: dict) -> dict:
         caller_filters = dict(filters)
         merged: list[dict] = []
         seen: set[str] = set()
+        group_attempts = 0
+        group_failures = 0
+        groups_budget_exhausted = False
+        last_group_exc: GatewayError | None = None
         for group in groups:
             if not isinstance(group, dict) or len(merged) >= limit:
                 continue
@@ -324,18 +337,24 @@ def ai_results(params: dict, ctx: dict) -> dict:
                 continue
             if caller_filters.get("model_id") and model_id != caller_filters["model_id"]:
                 continue
-            if caller_filters.get("task_id") and isinstance(task_id, str) \
-                    and task_id and task_id != caller_filters["task_id"]:
+            # task_id 过滤严格相等：分组 task_id 为 None 时同样不得放行混入其它任务结果
+            if caller_filters.get("task_id") and task_id != caller_filters["task_id"]:
                 continue
+            if clock() >= budget_deadline:
+                groups_budget_exhausted = True
+                break
             query = {"model_id": model_id}
             if isinstance(task_id, str) and task_id:
                 query["task_id"] = task_id
             for key, val in caller_filters.items():
                 if key not in ("model_id", "task_id"):
                     query[key] = val
+            group_attempts += 1
             try:
                 part = gw.ai_results(**query)
-            except GatewayError:
+            except GatewayError as exc:
+                group_failures += 1
+                last_group_exc = exc
                 if "ai_group_query_failed" not in warnings:
                     warnings.append("ai_group_query_failed")
                 continue
@@ -350,7 +369,23 @@ def ai_results(params: dict, ctx: dict) -> dict:
                 merged.append(item)
                 if len(merged) >= limit:
                     break
+        if groups_budget_exhausted and "ai_groups_budget_exhausted" not in warnings:
+            warnings.append("ai_groups_budget_exhausted")
+        if not merged and (
+                (group_attempts > 0 and group_failures == group_attempts)
+                or (group_attempts == 0 and groups_budget_exhausted)):
+            if last_group_exc is not None and not groups_budget_exhausted:
+                return _fail_gateway(ctx, tool, request_id, last_group_exc,
+                                     started, "读取算法结果列表失败",
+                                     warnings=warnings)
+            return _fail(ctx, tool, request_id, "TIMEOUT",
+                         "算法结果分组查询超出时间预算，未取得结果", started,
+                         phase="TIMEOUT", retryable=True, warnings=warnings)
         rows_raw = merged
+        if total is None:
+            total = sum(g.get("count") for g in groups
+                        if isinstance(g, dict) and isinstance(g.get("count"), int)
+                        and not isinstance(g.get("count"), bool))
     rows = [_ai_row_view(item) for item in rows_raw]
     if total is None:
         total = len(rows)
@@ -364,8 +399,10 @@ def media_files(params: dict, ctx: dict) -> dict:
     request_id = envelope.new_id()
     gw = ctx["gw"]
 
-    page = params.get("page", 1)
-    page_size = params.get("page_size", 20)
+    raw_page = params.get("page")
+    raw_size = params.get("page_size")
+    page = 1 if raw_page is None else raw_page
+    page_size = 20 if raw_size is None else raw_size
     for name, val in (("page", page), ("page_size", page_size)):
         if isinstance(val, bool) or not isinstance(val, int) or val < 1:
             return _fail(ctx, tool, request_id, "INVALID_PARAMS",
@@ -423,7 +460,7 @@ def media_files(params: dict, ctx: dict) -> dict:
             row["synthetic"] = bool(item.get("synthetic"))
         files.append(row)
     total = body.get("total")
-    if not isinstance(total, int):
+    if not isinstance(total, int) or isinstance(total, bool):
         total = len(files)
     data = {"total": total, "files": files}
     return _ok(ctx, tool, request_id, data, started)

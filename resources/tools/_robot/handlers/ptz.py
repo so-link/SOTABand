@@ -163,6 +163,9 @@ def _delta(target: dict, actual: dict | None) -> dict:
         got = (actual or {}).get(axis)
         if want is None or got is None:
             out[axis] = None
+        elif axis == "p":
+            # p 为 0–360 圆周角：与 caps.within_tolerance 一致输出最短有符号角差（如 359.9→0 为 +0.1）
+            out[axis] = round(((float(got) - float(want) + 180.0) % 360.0) - 180.0, 4)
         else:
             out[axis] = round(float(got) - float(want), 4)
     return out
@@ -210,9 +213,11 @@ _ENVELOPE_KEYS = frozenset({
 def _normalize_receipt(body, request_id: str) -> dict | None:
     """把网关各种回执形状归一化为 {outcome, data}；编号不匹配返回 None。
 
-    真机待验证（暂缓）：以下兼容分支按企业文档与本地假网关形状实现，真机本地
-    HTTP 回执的真实嵌套层、phase/code/evidence 取值尚未实测；拿到真机样本后再增删
-    分支，不提前猜新格式，也不要因为兼容分支多就删掉已验证的文档形状。
+    2026-12-24 板卡实测的本地 HTTP `command_result` 顶层形状为
+    `event/id/outcome/ts/version/sn`（无 data/extensions），其中 outcome 含
+    phase/final/code/message/evidence；本函数首个分支已覆盖该形状，且
+    `_ENVELOPE_KEYS` 已排除 event/sn/ts/version，data 不会被信封字段污染。
+    其余兼容分支来自企业文档与本地假网关形状，保留不删。
     """
     if not isinstance(body, dict):
         return None
@@ -248,9 +253,11 @@ def _normalize_receipt(body, request_id: str) -> dict | None:
     if code in errors.DEVICE_ERRORS:
         data.setdefault("raw_diagnostic", {"code": code})
         outcome["code"] = "SDK_REJECTED"
-    elif code not in (None, "OK") and code not in errors.TOOL_ERRORS:
-        data.setdefault("raw_diagnostic", {"code": code})
-        outcome["code"] = "INTERNAL_ERROR"
+    elif code not in (None, "OK"):
+        norm = errors.normalize(code)
+        if norm == "INTERNAL_ERROR" and code not in errors.TOOL_ERRORS:
+            data.setdefault("raw_diagnostic", {"code": code})
+        outcome["code"] = norm
     # 不补默认证据等级：回执缺 evidence 时保持缺失（None），由完成判定判为不达标
     # （协议里 evidence 是必带字段，补成 gateway 会让缺字段回执冒充达标）。
     outcome.setdefault("message", None)
@@ -279,7 +286,9 @@ def _is_failure(receipt: dict) -> bool:
 
 
 def _stats_from(obj, request_id: str) -> dict | None:
-    if not isinstance(obj, dict):
+    # 严格核对统计自带的 request_id：调用方（事件/快照）均已先校验 request_id 一致，
+    # 绝不用本次 request_id 顶替缺失或异请求的编号。
+    if not isinstance(obj, dict) or obj.get("request_id") != request_id:
         return None
     min_v = obj.get("min", obj.get("min_temperature"))
     max_v = obj.get("max", obj.get("max_temperature"))
@@ -289,12 +298,11 @@ def _stats_from(obj, request_id: str) -> dict | None:
     count = obj.get("sample_count")
     if isinstance(count, bool) or not isinstance(count, int):
         count = None
-    rid = obj.get("request_id") or request_id
     measured_at = obj.get("measured_at")
     if isinstance(measured_at, bool) or not isinstance(measured_at, int):
         measured_at = None
     return {
-        "request_id": rid,
+        "request_id": request_id,
         "min": min_v,
         "max": max_v,
         "average": avg_v,
@@ -304,23 +312,17 @@ def _stats_from(obj, request_id: str) -> dict | None:
 
 
 def _thermal_from_body(body, request_id: str) -> dict | None:
-    """从 vendor_event(hmtd_temperature_result) 提取温度统计；按 request_id 关联。"""
+    """仅从 vendor_event(hmtd_temperature_result) 提取温度统计；严格按 request_id 关联。"""
     if not isinstance(body, dict):
+        return None
+    if body.get("event") != "vendor_event" or body.get("name") != "hmtd_temperature_result":
         return None
     data = body.get("data")
     if not isinstance(data, dict):
         return None
-    result_obj = None
-    rid = None
-    if body.get("event") == "vendor_event" and body.get("name") == "hmtd_temperature_result":
-        result_obj = data.get("result") if isinstance(data.get("result"), dict) else data
-        rid = data.get("request_id") or (result_obj or {}).get("request_id")
-    elif isinstance(data.get("result"), dict):
-        result_obj = data["result"]
-        rid = data.get("request_id") or result_obj.get("request_id")
-    else:
-        return None
-    if rid is not None and rid != request_id:
+    result_obj = data.get("result") if isinstance(data.get("result"), dict) else data
+    rid = data.get("request_id") or result_obj.get("request_id")
+    if rid != request_id:
         return None
     return _stats_from(result_obj, request_id)
 
@@ -359,7 +361,8 @@ def _deadline_for(ctx: dict, budget_ms: int) -> float:
 def _poll_terminal(gw, request_id: str, rule: state.CompletionRule, ctx: dict,
                    *, deadline: float, topic: str = "control",
                    thermal: bool = False,
-                   stats_probe=None) -> tuple[dict | None, dict | None]:
+                   stats_probe=None,
+                   stats_source: list[str] | None = None) -> tuple[dict | None, dict | None]:
     """轮询到终态/预算耗尽；返回 (规范回执或None, 温度统计或None)。"""
     clock = ctx.get("clock", time.monotonic)
     sleeper = ctx.get("sleeper", time.sleep)
@@ -397,14 +400,12 @@ def _poll_terminal(gw, request_id: str, rule: state.CompletionRule, ctx: dict,
                 norm = _normalize_receipt(body, request_id)
             if norm:
                 last = norm
-                if thermal:
-                    found = _stats_from(norm.get("data"), request_id)
-                    if found:
-                        stats = found
             if thermal:
                 found = _thermal_from_body(body, request_id)
                 if found:
                     stats = found
+                    if stats_source is not None and "vendor_event" not in stats_source:
+                        stats_source.append("vendor_event")
             phase = ((last or {}).get("outcome") or {}).get("phase")
             if isinstance(phase, str) and phase != last_phase:
                 last_phase = phase
@@ -420,6 +421,9 @@ def _poll_terminal(gw, request_id: str, rule: state.CompletionRule, ctx: dict,
                     stats = stats_probe()
                 except Exception:  # noqa: BLE001 - 备用来源失败按没有处理
                     stats = None
+                if stats is not None and stats_source is not None \
+                        and "status_measurement" not in stats_source:
+                    stats_source.append("status_measurement")
             if thermal and stats is not None and (last is None or not _is_failure(last)):
                 return last, stats
             if _is_final(last):
@@ -432,10 +436,14 @@ def _poll_terminal(gw, request_id: str, rule: state.CompletionRule, ctx: dict,
 
 
 def _cached_result_is_success(cached) -> bool:
-    """缓存结果是否可作为幂等复用；失败/超时结果允许同业务键重试重新下发。"""
-    return (isinstance(cached, dict)
+    """缓存结果是否可作为幂等复用；失败/超时或下载未完成结果允许同业务键重试。"""
+    if not (isinstance(cached, dict)
             and cached.get("phase") == "SUCCEEDED"
-            and cached.get("code") in (None, "", "OK"))
+            and cached.get("code") in (None, "", "OK")):
+        return False
+    data = cached.get("data")
+    # 拍照回执成功但下载失败（download_state=FAILED）不是可取用的完整结果，不占成功幂等
+    return not (isinstance(data, dict) and data.get("download_state") == "FAILED")
 
 
 def _reuse_will_hit(ctx: dict, biz_action: str) -> bool:
@@ -463,26 +471,11 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
     gw = ctx["gw"]
     store = ctx.get("store")
     warnings: list[str] = []
+    thermal_source: list[str] = []
     reused = False
-    rid = None
+    rid = envelope.new_id()
     dedup_key = None
     previous_failed = False
-    if dedup_enabled and store is not None and ctx.get("alert_id") and ctx.get("step_id"):
-        dedup_key = dedup.biz_key(ctx["alert_id"], ctx["step_id"], biz_action)
-        existing = dedup.lookup(store, dedup_key)
-        if existing:
-            cached_prev = store.get_result(existing)
-            if cached_prev is not None and not _cached_result_is_success(cached_prev):
-                # 上一次同业务请求明确未成功（含本地/网关拒绝、执行失败、超时）：
-                # 不占用 60 秒幂等窗口，本次人工/上层重试按新请求重新下发。
-                previous_failed = True
-            else:
-                rid = existing
-                reused = True
-    if rid is None:
-        rid = envelope.new_id()
-    if previous_failed:
-        progress.emit(ctx, "上次同业务请求未成功，本次重试下发新请求")
 
     # 真机待验证（暂缓）：ts 用本机时钟，企业协议最多允许超前网关 1 秒；
     # 板卡与网关时钟是否同步未在真机验证，暂不做校时/偏移补偿。
@@ -499,6 +492,20 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
                 "error": {"phase": "REJECTED", "code": "INVALID_PARAMS",
                           "message": "；".join(problems), "retryable": False},
                 "warnings": warnings, "thermal_stats": None}
+
+    if dedup_enabled and store is not None and ctx.get("alert_id") and ctx.get("step_id"):
+        dedup_key = dedup.biz_key(ctx["alert_id"], ctx["step_id"], biz_action)
+        # TRADEOFF: 单事务占位业务幂等键，替代「先查后写」两次连接 |
+        # 降低: 并发同业务键各自查空后重复下发物理动作 | 增加: 同库写锁串行等待（上限 30s） |
+        # 触发重构条件: 业务幂等迁移到服务端或改由平台统一分配请求编号时
+        rid, created, previous_failed = store.dedup_reserve(
+            dedup_key, rid, 60, is_success=_cached_result_is_success)
+        if not created:
+            reused = True
+        elif previous_failed:
+            # 上一次同业务请求明确未成功（含本地/网关拒绝、执行失败、超时）：
+            # 不占用 60 秒幂等窗口，本次人工/上层重试按新请求重新下发。
+            progress.emit(ctx, "上次同业务请求未成功，本次重试下发新请求")
 
     if reused:
         warnings.append("dedup_reused")
@@ -520,14 +527,14 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
             thermal=(tool == "thermal_measure_once"),
             stats_probe=(lambda: _thermal_stats_from_status(ctx, rid))
             if tool == "thermal_measure_once" else None,
+            stats_source=thermal_source,
         )
         return {"request_id": rid, "reused": True, "receipt": receipt,
-                "warnings": warnings, "thermal_stats": stats}
+                "warnings": warnings, "thermal_stats": stats,
+                "thermal_stats_source": thermal_source[0] if thermal_source else None}
 
     if store is not None:
         store.remember_request(rid, tool, "control", env)
-        if dedup_key:
-            dedup.remember(store, dedup_key, rid)
 
     progress.emit(ctx, f"已提交指令：{_ACTION_CN.get(action, action)}（请求 {rid}）")
     try:
@@ -566,15 +573,13 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
             found = _thermal_from_body(body, rid)
             if found:
                 stats = found
-            if norm:
-                found = _stats_from(norm.get("data"), rid)
-                if found:
-                    stats = found
+                thermal_source.append("vendor_event")
         if tool == "thermal_measure_once" and stats is not None and \
                 (norm is None or not _is_failure(norm)):
             progress.emit(ctx, "已收到测温结果事件")
             return {"request_id": rid, "reused": False, "receipt": norm,
-                    "warnings": warnings, "thermal_stats": stats}
+                    "warnings": warnings, "thermal_stats": stats,
+                    "thermal_stats_source": "vendor_event"}
         if norm and _is_final(norm):
             if tool != "thermal_measure_once" or stats is not None or _is_failure(norm):
                 _emit_receipt_phase(ctx, norm)
@@ -585,13 +590,15 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
             thermal=(tool == "thermal_measure_once"),
             stats_probe=(lambda: _thermal_stats_from_status(ctx, rid))
             if tool == "thermal_measure_once" else None,
+            stats_source=thermal_source,
         )
         if receipt is None:
             receipt = norm
         if stats is None:
             stats = late_stats
         return {"request_id": rid, "reused": False, "receipt": receipt,
-                "warnings": warnings, "thermal_stats": stats}
+                "warnings": warnings, "thermal_stats": stats,
+                "thermal_stats_source": thermal_source[0] if thermal_source else None}
 
     if isinstance(body, dict):
         norm = _normalize_receipt(body, rid)
@@ -633,7 +640,11 @@ def _build_from_transfer(ctx: dict, tool: str, sent: dict, data: dict, *,
     extra_warnings = list(sent.get("warnings") or []) + list(warnings or [])
     cached = sent.get("cached")
     if cached:
-        return cached
+        copy = json.loads(json.dumps(cached, ensure_ascii=False))
+        if extra_warnings:
+            copy["warnings"] = list(dict.fromkeys(
+                list(copy.get("warnings") or []) + extra_warnings))
+        return copy
     err = sent.get("error")
     if err:
         return _failed_result(
@@ -1564,52 +1575,17 @@ def thermal(params: dict, ctx: dict) -> dict:
     rule = state.CompletionRule.for_tool(tool)
     deadline = _deadline_for(ctx, rule.budget_ms)
 
-    # 测温前先切专家模式（ToolSchema T-24 / 清单 §6.2：temperature_mode 须 expert）。
-    # 能力快照明确未声明该动作时跳过并记警告；其余情况尝试一次，失败只记警告、
-    # 不阻断 temperature_capture（真机行为未实测，避免把准备步骤失败误当能力缺失）。
-    prep_warnings: list[str] = []
-    snap = None
-    caps_obj = ctx.get("caps")
-    if caps_obj is not None:
-        try:
-            snap = caps_obj.get()
-        except Exception:
-            snap = None
-    declared = (caps_mod.hmtd_action_declared(snap, "temperature_mode")
-                if isinstance(snap, dict) else None)
-    if declared is False:
-        prep_warnings.append("temperature_mode_not_declared")
-    else:
-        progress.emit(ctx, "切换测温专家模式（temperature_mode=expert）")
-        prep = _send(ctx, "thermal_expert_mode", "vendor_action", {
-            "namespace": "hmtd",
-            "name": "temperature_mode",
-            "arguments": {"mode": "expert"},
-        }, "thermal_measure_once:temperature_mode", rule,
-            deadline=min(deadline, started + 5.0))
-        prep_receipt = prep.get("receipt")
-        if prep.get("cached"):
-            prep_ok = _cached_result_is_success(prep.get("cached"))
-        elif prep.get("error") or not isinstance(prep_receipt, dict):
-            prep_ok = False
-        elif _is_failure(prep_receipt) or not _is_final(prep_receipt):
-            prep_ok = False
-        else:
-            prep_ok = True
-        if prep_ok:
-            progress.emit(ctx, "测温专家模式已确认")
-        else:
-            prep_warnings.append("temperature_mode_not_confirmed")
-
+    # HM 专门协议第 10 节（2026-11-06）：temperature_capture 无需预置位、专家模式或
+    # 机器人控制权，也不修改设备测温模式和参数（需要 expert 的是 temperature_rule
+    # 测温规则）。这里直接发单次测温，不预切 temperature_mode=expert。
     sent = _send(ctx, tool, "vendor_action", raw_params, "thermal_measure_once",
                  rule, deadline=deadline)
-    if prep_warnings:
-        sent["warnings"] = list(sent.get("warnings") or []) + prep_warnings
     empty_data = {"request_id": sent["request_id"], "min": None, "max": None,
-                  "average": None, "sample_count": None}
+                  "average": None, "sample_count": None, "evidence_source": None}
     rid = sent["request_id"]
     receipt = sent.get("receipt")
     stats = sent.get("thermal_stats")
+    stats_source = sent.get("thermal_stats_source")
 
     if sent.get("cached") or sent.get("error"):
         early = _build_from_transfer(ctx, tool, sent, empty_data, started=started)
@@ -1624,6 +1600,8 @@ def thermal(params: dict, ctx: dict) -> dict:
     if stats is None and receipt is not None and _is_final(receipt) \
             and not _is_failure(receipt):
         stats = _thermal_stats_from_status(ctx, rid)
+        if stats is not None:
+            stats_source = "status_measurement"
     if stats is None:
         early = _build_from_transfer(ctx, tool, sent, empty_data, started=started)
         if early is not None:
@@ -1636,7 +1614,7 @@ def thermal(params: dict, ctx: dict) -> dict:
                 "final": True,
                 "code": "TIMEOUT",
                 "message": timeout_data["reason"],
-                "evidence": "telemetry",
+                "evidence": None,
             }
         }
         out = result.build(
@@ -1657,6 +1635,9 @@ def thermal(params: dict, ctx: dict) -> dict:
         "max": stats.get("max"),
         "average": stats.get("average"),
         "sample_count": stats.get("sample_count"),
+        # 口径 A（HM §10.2 / ToolSchema 1.2）：最终回执 evidence 如实取 gateway，
+        # 温度数值的实际载体另记在此，不把测量值冒充最终回执的证据等级。
+        "evidence_source": stats_source,
     }
     success_receipt = {
         "outcome": {
@@ -1665,7 +1646,7 @@ def thermal(params: dict, ctx: dict) -> dict:
             "code": "OK",
             "message": (receipt or {}).get("outcome", {}).get("message")
             if receipt else None,
-            "evidence": "telemetry",
+            "evidence": "gateway",
         }
     }
     # 测量质量来自结果里的真实 measured_at（HM 协议 §10.2：网关完成抓取与计算的

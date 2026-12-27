@@ -145,7 +145,11 @@ def _to_number(value, name: str) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ParamError(f"参数 {name} 必须是数字", field=name, value=value,
                          expected={"type": "number"})
-    num = float(value)
+    try:
+        num = float(value)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise ParamError(f"参数 {name} 必须是有限数字", field=name, value=value,
+                         expected={"type": "finite number"}) from exc
     if not math.isfinite(num):
         raise ParamError(f"参数 {name} 必须是有限数字", field=name, value=value,
                          expected={"type": "finite number"})
@@ -372,9 +376,18 @@ def _validate_ai_results(params: dict) -> None:
         raise ParamError("result_id 必须是字符串", field="result_id", value=result_id,
                          expected={"type": "string"})
     if isinstance(result_id, str) and result_id.strip():
+        # 单条查询会拼进网关 URL 路径段：拒绝路径分隔/查询/片段/上跳与控制字符，
+        # 避免带管理令牌的请求被引到其它网关端点（local_http 侧另有 URL 编码兜底）。
+        bad = (any(ch in result_id for ch in ("/", "\\", "?", "#"))
+               or ".." in result_id
+               or any(ord(ch) < 32 or ord(ch) == 127 for ch in result_id))
+        if bad:
+            raise ParamError("result_id 含非法路径字符", field="result_id", value=result_id,
+                             expected={"pattern": "不含 / \\ ? # .. 与控制字符"})
         # 单条查询路径：与 handlers/observe.py 现行为一致，不校验列表过滤参数。
         return
-    limit = params.get("limit", 10)
+    raw_limit = params.get("limit")
+    limit = 10 if raw_limit is None else raw_limit
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise ParamError("limit 必须是整数", field="limit", value=limit,
                          expected={"type": "int", "min": 1, "max": 200})
@@ -391,11 +404,13 @@ def _validate_ai_results(params: dict) -> None:
 
 
 def _validate_media_files(params: dict) -> None:
-    page = params.get("page", 1)
+    raw_page = params.get("page")
+    page = 1 if raw_page is None else raw_page
     if isinstance(page, bool) or not isinstance(page, int) or page < 1:
         raise ParamError("page 必须是正整数", field="page", value=page,
                          expected={"type": "int", "min": 1})
-    page_size = params.get("page_size", 20)
+    raw_size = params.get("page_size")
+    page_size = 20 if raw_size is None else raw_size
     if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
         raise ParamError("page_size 必须是正整数", field="page_size",
                          value=page_size, expected={"type": "int", "min": 1})

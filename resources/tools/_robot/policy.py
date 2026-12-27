@@ -80,7 +80,8 @@ def _persist(ctx: dict, out: dict, started: float) -> None:
 
 def _deny(tool_id: str, ctx: dict, started: float, checks: list[dict], *,
           phase: str, code: str, message: str, failed_check: str,
-          detail: str, data: dict | None = None) -> Decision:
+          detail: str, data: dict | None = None,
+          scope: str | None = None) -> Decision:
     request_id = envelope.new_id()
     spec = ACTIONS.get(tool_id)
     payload = dict(data or {})
@@ -91,6 +92,8 @@ def _deny(tool_id: str, ctx: dict, started: float, checks: list[dict], *,
         "denied": {"check": failed_check, "reason": detail or message},
         "checks": checks,
     }
+    if scope is not None:
+        payload["policy"]["scope"] = scope
     receipt = {
         "outcome": {
             "phase": phase,
@@ -131,20 +134,25 @@ def _capability_need(capability: str, params: dict):
     参数合法性不是门的职责：这里只看能明确对应到哪个通道 / 扩展的字段，
     识别不了就跳过能力预检，交给后面的参数校验给出参数类错误。
     """
+    # None 与动作适配 actions.py 的默认值语义保持一致（channel 默认 2、camera_channel 默认 1），
+    # 避免「actions 按默认 2 放行而 policy 因 None 跳过能力预检」的缝隙；显式非法值（如 0）仍跳过交参数校验。
     if capability == "channel":
-        ch = _as_int(params.get("channel", 2))
+        raw_ch = params.get("channel")
+        ch = 2 if raw_ch is None else _as_int(raw_ch)
         if ch in (2, 3):
             return ("channel", ch)
         return None
     if capability == "zoom":
-        ch = _as_int(params.get("channel", 2))
+        raw_ch = params.get("channel")
+        ch = 2 if raw_ch is None else _as_int(raw_ch)
         direction = params.get("direction")
         direction = direction.strip().lower() if isinstance(direction, str) else ""
         if ch == 2 and direction in ("in", "out", "stop"):
             return ("channel", 2)
         return None
     if capability == "camera":
-        cam = _as_int(params.get("camera_channel", 1))
+        raw_cam = params.get("camera_channel")
+        cam = 1 if raw_cam is None else _as_int(raw_cam)
         if cam == 1:
             return ("channel", 2)
         if cam == 2:
@@ -251,17 +259,20 @@ def guard(tool_id: str, params: dict | None, ctx: dict | None) -> Decision:
             })
         else:
             kind, value = need
+            scope = "action"
             try:
                 if kind == "channel":
                     snap = _cap_snapshot(ctx)
                     ok = value in caps_mod.declared_channels(snap)
                     cap_detail = f"设备未声明云台通道 {value}"
-                    if ok and tool_id == "photo_capture":
+                    if not ok:
+                        scope = "channel"
+                    elif tool_id == "photo_capture":
                         declared = caps_mod.control_action_declared(snap, "media_library")
                         if declared is False:
                             ok = False
                             cap_detail = "设备未声明媒体库拍照能力（media_library）"
-                    elif ok:
+                    else:
                         act = _CORE_ACTIONS.get(tool_id)
                         if act:
                             declared = caps_mod.channel_action_declared(snap, value, act)
@@ -307,6 +318,7 @@ def guard(tool_id: str, params: dict | None, ctx: dict | None) -> Decision:
                     tool_id, ctx, started, checks,
                     phase="REJECTED", code="ACTION_UNSUPPORTED",
                     message=detail, failed_check="capability", detail=detail, data=data,
+                    scope=scope,
                 )
             checks.append({"name": "capability", "status": "pass",
                            "detail": "设备已声明所需能力"})
