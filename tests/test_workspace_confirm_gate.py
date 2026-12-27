@@ -351,8 +351,8 @@ def test_direct_match_requires_confirmation(monkeypatch):
 
     executed = []
 
-    async def fake_exec(tool_id, params, ctx, session_key, confirmed=False):
-        executed.append({"id": tool_id, "confirmed": confirmed})
+    async def fake_exec(tool_id, params, ctx, session_key, confirmed=False, run=None):
+        executed.append({"id": tool_id, "confirmed": confirmed, "run": run})
         return {"status": "success", "data": {}, "output_format": "file"}
     monkeypatch.setattr(agent, "_exec_via_gateway", fake_exec)
 
@@ -399,6 +399,7 @@ def test_direct_match_requires_confirmation(monkeypatch):
     assert executed and executed[-1]["id"] == "t-weather"
     # 确认门放行后经网关执行（confirmed=True 让网关跳过二次确认）
     assert executed[-1]["confirmed"] is True
+    assert isinstance(executed[-1]["run"], str) and executed[-1]["run"]
     assert "s1" not in agent._pending_confirm
 
     statuses = [a["status"] for a in audited]

@@ -419,6 +419,7 @@ class AgentFactory:
                         str(frame.get("tool", "")), frame.get("args") or {},
                         owner=bound,
                         session_id=str(frame.get("session_id") or "default"),
+                        allow_pre_confirmed=True,
                     )
             else:
                 # 无登记 = 该 Agent 从未在本主进程执行过任务，不存在
