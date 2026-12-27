@@ -306,6 +306,12 @@ _DOC = {
 }
 # 步间固定等待；测试里置 0 以免拖慢回归。
 STEP_INTERVAL_S = 1.0
+# P3：整轮时间预算（秒）。test 24 步各步预算之和 + 步间等待会超过平台对话调用
+# 300s 客户端超时（超时只在前端返回、不取消子进程）；预算耗尽后剩余步骤标 skipped
+# 并中止，每一步与失败收尾都经 ctx["deadline"] 共享同一个绝对截止时间。
+ROUND_BUDGET_S = 260.0
+# PDF 4.2 abort_on / 4.5 人工优先让渡：命中这三类码立即中止且不再下发任何收尾/后续动作
+_ABORT_CODES = frozenset({"SUPERSEDED", "CONTROL_OCCUPIED", "LOCAL_PRIORITY"})
 
 
 def _text(status, message, payload):
@@ -516,11 +522,15 @@ def _cleanup_after_failure(step, ctx, mode):
             "mission_id": ctx["mission_id"],
             "alert_id": ctx.get("alert_id"),
             "out_dir": ctx["out_dir"],
-            "step_id": f"ptz-test-{mode}-{int(step.get('seq') or 0):02d}-{suffix}",
+            # TRADEOFF: 收尾 step_id 带纳秒唯一后缀避免命中 60s 业务幂等 |
+            # 降低: 失败重试时收尾 stop/center 被旧缓存吞掉却假报已复原 |
+            # 增加: adapter.db 每次收尾多一条真实请求审计记录（允许） |
+            # 触发重构条件: 若 _send 暴露显式 dedup=False 参数可改回固定语义 step_id
+            "step_id": f"ptz-cleanup-{mode}-{int(step.get('seq') or 0):02d}-{suffix}-{time.time_ns()}",
             "warnings": ["mission_placeholder"],
             "progress_file": ctx.get("progress_file"),
         }
-        for key in ("home_position", "clock", "sleeper"):
+        for key in ("home_position", "clock", "sleeper", "deadline"):
             if key in ctx:
                 cleanup_ctx[key] = ctx[key]
         try:
@@ -614,10 +624,23 @@ def _run_steps(steps, mode, used):
     unavailable = set()
     cleanups = []
     home_position = None
+    aborted = False
+    budget_exhausted = False
+    round_deadline = time.monotonic() + ROUND_BUDGET_S
+
+    def _mark_skipped_range(start_idx, reason_text):
+        for rest in steps[start_idx:]:
+            rest["skipped"] = True
+            rest["skip_reason"] = reason_text
+            rest["attempted"] = False
+            rest["dispatched"] = False
+            rest["finished"] = False
+
     for idx, s in enumerate(steps):
         ch = s.get("channel")
         if ch in unavailable:
             s["skipped"] = True
+            s["unavailable"] = True
             s["skip_reason"] = f"通道 {ch} 未声明能力，其余步骤不再执行"
             s["attempted"] = False
             s["dispatched"] = False
@@ -633,9 +656,16 @@ def _run_steps(steps, mode, used):
             "out_dir": out_dir,
             "warnings": ["mission_placeholder"],
             "progress_file": progress_file,
+            "deadline": round_deadline,
         }
         if home_position is not None:
             ctx["home_position"] = home_position
+        if time.monotonic() >= round_deadline:
+            budget_exhausted = True
+            _mark_skipped_range(idx, "整轮时间预算耗尽，剩余步骤不再下发")
+            reasons.append(f"整轮时间预算（{int(ROUND_BUDGET_S)}s）耗尽，剩余步骤不再下发")
+            progress_mod.emit(ctx, "整轮时间预算耗尽，中止剩余步骤")
+            break
         progress_mod.emit(ctx, f"第 {s['seq']} 步开始：{s.get('ability') or s['tool_id']}")
         step_started = time.monotonic()
         try:
@@ -660,14 +690,24 @@ def _run_steps(steps, mode, used):
         if tr.get("code") == "ACTION_UNSUPPORTED" and ch is not None:
             policy_info = (tr.get("data") or {}).get("policy")
             denied_check = None
+            scope = None
             if isinstance(policy_info, dict):
                 denied_check = (policy_info.get("denied") or {}).get("check")
+                scope = policy_info.get("scope")
             if denied_check == "capability":
-                unavailable.add(ch)
                 s["unavailable"] = True
-                reasons.append(
-                    f"通道 {ch}（{_GIMBAL[ch]['name']}）未声明能力（ACTION_UNSUPPORTED），"
-                    "该通道其余步骤不适用，不计断链")
+                if scope == "action":
+                    reasons.append(
+                        f"第 {s['seq']} 步 {s['tool_id']} 所需动作/媒体能力未声明，仅跳过本步，"
+                        "不影响后续回中等复原步骤")
+                else:
+                    data_info = tr.get("data") if isinstance(tr.get("data"), dict) else {}
+                    deny_ch = data_info.get("channel")
+                    target_ch = deny_ch if deny_ch in (2, 3) else ch
+                    unavailable.add(target_ch)
+                    reasons.append(
+                        f"通道 {target_ch}（{_GIMBAL[target_ch]['name']}）未声明能力（ACTION_UNSUPPORTED），"
+                        "该通道其余步骤不适用，不计断链")
                 continue
         total += 1
         if not s["finished"]:
@@ -688,6 +728,18 @@ def _run_steps(steps, mode, used):
             else:
                 broken += 1
                 reasons.append(f"第 {s['seq']} 步 {s['tool_id']}：" + "；".join(why))
+        step_code = tr.get("code")
+        if step_code in _ABORT_CODES:
+            # TRADEOFF: abort_on 让渡码不发 stop/center 不抢本地优先控制权 |
+            # 降低: 与本地人工操控争用云台或覆盖新指令 | 增加: 角度由本地操作者自行恢复 |
+            # 触发重构条件: 企业提供明确的接管后安全复位协议时再评估恢复动作
+            aborted = True
+            reasons.append(
+                f"第 {s['seq']} 步返回 {step_code}：按让渡规则立即中止，"
+                "不发送收尾补停/回中，不再下发剩余步骤")
+            progress_mod.emit(ctx, f"收到 {step_code}，立即让渡并中止剩余步骤")
+            _mark_skipped_range(idx + 1, f"因 {step_code} 让渡中止，不再下发")
+            break
         if not step_ok:
             c = _cleanup_after_failure(s, ctx, mode)
             if c is not None:
@@ -696,8 +748,14 @@ def _run_steps(steps, mode, used):
                 text = _cleanup_reason(s["seq"], c)
                 reasons.append(text)
                 progress_mod.emit(ctx, text)
+            if mode == "operate":
+                # operate 的连续动作存在目标依赖（如定位后拍照），前序失败不在错误位姿继续取证
+                _mark_skipped_range(idx + 1, "前序 operate 步骤未成功，跳过依赖后续动作")
+                break
         if idx < len(steps) - 1 and STEP_INTERVAL_S > 0 and not s.get("unavailable"):
-            time.sleep(STEP_INTERVAL_S)
+            remaining = round_deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(STEP_INTERVAL_S, remaining))
 
     planned_total = len([x for x in steps
                          if not x.get("skipped") and not x.get("unavailable")])
@@ -706,18 +764,23 @@ def _run_steps(steps, mode, used):
     tested_control = len([x for x in steps
                           if x.get("attempted") and not x.get("unavailable")
                           and x.get("tool_id") != "robot_capabilities_get"])
-    if tested_control == 0:
+    if tested_control == 0 and not aborted:
         reasons.append("没有执行任何云台控制类步骤（通道未声明或计划为空），不能判定链路完整")
     chain_ok = (broken == 0 and total == planned_total and total > 0
-                and tested_control > 0 and not_run == 0)
+                and tested_control > 0 and not_run == 0 and not aborted)
     title = "云台全功能测试" if mode == "test" else "云台操作"
     message = (f"{title}：尝试 {total} 步 / 通过 {passed} 步 / 断链 {broken} 步"
                + (f" / 计划 {planned_total} 步" if total != planned_total else "")
                + ("，链路完整" if chain_ok else "，链路有断点"))
+    if aborted:
+        message += "（触发本地优先/控制权让渡，已中止剩余步骤）"
+    if budget_exhausted:
+        message += f"（整轮时间预算 {int(ROUND_BUDGET_S)}s 耗尽，已中止剩余步骤）"
     report = {
         "mode": mode, "chain_ok": chain_ok, "planned_only": False,
         "passed": passed, "total": total, "planned_total": planned_total,
-        "broken": broken, "aborted": False, "not_run": not_run,
+        "broken": broken, "aborted": aborted, "budget_exhausted": budget_exhausted,
+        "not_run": not_run,
         "cleanup": cleanups, "used_params": used, "steps": steps,
         "reasons": reasons or (["各步终态均为 SUCCEEDED，链路完整"] if chain_ok else []),
         "tool_audit": _audit(used, chain_ok),

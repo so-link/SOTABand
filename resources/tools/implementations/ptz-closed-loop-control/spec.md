@@ -43,7 +43,9 @@ updated: 2026-12-23
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | mode | string | 本次模式：test / operate |
-| chain_ok | bool | 所有计划步骤都拿到终态且证据达标才为 true |
+| chain_ok | bool | 所有计划步骤都拿到终态且证据达标、未发生让渡中止才为 true |
+| aborted | bool | 是否因 LOCAL_PRIORITY / CONTROL_OCCUPIED / SUPERSEDED 让渡中止 |
+| budget_exhausted | bool | 是否因整轮时间预算（默认 260 秒）耗尽而中止剩余步骤 |
 | planned_only | bool | dry_run 时为 true |
 | passed / total / broken | int | 通过步数 / 已尝试步数 / 断链步数 |
 | planned_total | int | 计划步数（扣除跳过与未声明通道） |
@@ -92,7 +94,7 @@ updated: 2026-12-23
 
 1. 动作选择与参数校验统一由动作适配层 `resources/tools/_robot/actions.py` 的 `translate_operate` 负责：把 operate 外部参数（`action` + `pan_deg`/`tilt_deg`/`zoom`/`camera_channel`/...）映射为内部动作语义名与规范参数，并做严格类型/范围/通道/镜头校验——非空非法值（如 `channel="abc"`、越界坐标、零宽高矩形）直接返回 `failed`，不再静默回默认值；只有未传、`None` 或空白字符串按未提供取默认值。入口出现未知参数名（模式允许的字段集合之外）直接返回 `failed`（消息含「未知参数」）。与当前 `action` 无关的参数（如拍照时传 `pan_deg`）不解析、不校验，报告 `used_params` 里对应字段为 `null`；只有当前动作实际使用的参数才会被严格校验。
 2. `dry_run=true` 时同样逐步骤调用 `actions.validate_detail` 做参数边界校验（不读配置、不连网关），校验通过才返回计划；否则读取显式配置并通过 `_robot.handlers.dispatch` 执行。
-3. 单次测温（`action=thermal`）在下发 `temperature_capture` 前，若能力快照声明包含 `temperature_mode`（真机 `/api/status` 的 `capabilities.extensions.hmtd.actions`），先发一条 `vendor_action / hmtd / temperature_mode {"mode": "expert"}` 切专家模式（准备预算 ≤5 秒）；准备失败只记 `temperature_mode_not_confirmed` 警告并继续采集，能力明确未声明时记 `temperature_mode_not_declared` 跳过。云台定位（`action=position`）的遥测到位确认要求样本 `received_at` 在指令之后推进（读不到前置快照时退化为不比较）。
+3. 单次测温（`action=thermal`）直接下发 `vendor_action / hmtd / temperature_capture`，不预切 `temperature_mode`：HM 专门协议第 10 节（2026-11-06）明确 `temperature_capture` 无需预置位、专家模式或机器人控制权，也不修改设备测温模式和参数（需要 expert 的是 `temperature_rule` 测温规则）。云台定位（`action=position`）的遥测到位确认要求样本 `received_at` 在指令之后推进（读不到前置快照时退化为不比较）。
 4. 组装 `ToolResult` 汇总报告并返回。
 
 ## 3. 输出规范
@@ -112,13 +114,16 @@ updated: 2026-12-23
 - 参数边界统一在动作适配层（`resources/tools/_robot/actions.py`）：经 `handlers.dispatch` 的调用被参数边界拒绝时，该步 `result.data` 为 `{"reason": "invalid_params", "detail": {"field": ..., "value": ..., "expected": ...}}`；`p`/`t`/`z` 越界时 `data` 另带 `{"axis": "t", "current": ..., "target": ...}`（`current` 只读一次最新状态快照，读不到为 `null`，`message` 写明“当前值读取失败”与目标值）。
 - 拍照回执成功且拿到 `file_id` 即视为拍照完成（ToolSchema T-19/清单 §8.2）；本地下载/哈希失败不再把整步标为 `FAILED`，而是返回成功回执并在 `data` 写 `download_state="FAILED"`、`local_path=null`、`sha256=null`、`download_error`，`warnings` 带 `media_download_failed`。
 - 拍照 EXIF 的 `ptz` 若 `valid=false`，不当作拍摄时刻云台角：回退到网关回执/状态快照，并带 `exif_ptz_invalid` 警告。
-- 完成判定：每一步要求 `phase=SUCCEEDED`、`final=true`、`code=OK`；云台定位默认要求 `evidence=telemetry`，回中要求 `evidence=telemetry`（定位显式 `verify=false` 不做实时到位确认时带 `position_not_verified` 警告，此时接受 `gateway`/`sdk` 受理证据且 `settled=false`；`verify` 默认 true），方向短租约/连续变焦接受 `gateway`/`sdk`/`telemetry`，拍照要求 `gateway` 或 `server`，单次测温要求 `telemetry` 或 `server`，能力查询要求 `gateway`；停止成功时证据为 `gateway`（完成判定表接受 `gateway`/`sdk`/`telemetry`）。
+- 完成判定：每一步要求 `phase=SUCCEEDED`、`final=true`、`code=OK`；云台定位默认要求 `evidence=telemetry`，回中要求 `evidence=telemetry`（定位显式 `verify=false` 不做实时到位确认时带 `position_not_verified` 警告，此时接受 `gateway`/`sdk` 受理证据且 `settled=false`；`verify` 默认 true），方向短租约/连续变焦接受 `gateway`/`sdk`/`telemetry`，拍照要求 `gateway` 或 `server`，单次测温按 HM §10.2 要求最终回执 `gateway`（或 `server`），温度数值实际载体另记在 `data.evidence_source`（`vendor_event` / `status_measurement`），能力查询要求 `gateway`；停止成功时证据为 `gateway`（完成判定表接受 `gateway`/`sdk`/`telemetry`）。
 - 方向短租约/连续变焦失败时不自动重试（`retryable=false`），且只下发一次、不续发；结束后自动补发 `ptz_stop`。
-- 任一步失败/超时后，若该步是运动类动作（定位/回中/方向短租约/变焦），收尾会按步骤参数里的 `channel`（`test` 模式用步骤 `channel`，`operate` 模式从 `params.channel` 取）补发 `ptz_stop` 并尝试 `ptz_center` 复原；失败收尾经安全门执行，不覆盖原步骤的策略记录。
+- 任一步普通失败/超时后，若该步是运动类动作（定位/回中/方向短租约/变焦），收尾会按步骤参数里的 `channel`（`test` 模式用步骤 `channel`，`operate` 模式从 `params.channel` 取）补发 `ptz_stop` 并尝试 `ptz_center` 复原；收尾每次真实下发新请求（不占 60 秒业务幂等键），经安全门执行，不覆盖原步骤的策略记录。
+- 让渡例外（PDF 4.2 `abort_on` / 4.5 人工优先）：任一步返回 `LOCAL_PRIORITY`、`CONTROL_OCCUPIED`、`SUPERSEDED` 时立即让渡，**不发送补停/回中等收尾动作**，剩余步骤全部标 `skipped`、报告 `aborted=true`、外层 `failed`；`operate` 模式下前序步骤未成功时不再执行依赖后续动作（如定位失败不再继续 `photo_after` 拍照，剩余步骤标 `skipped`）。
+- 整轮时间预算（P3）：每轮设绝对截止时间（`ROUND_BUDGET_S=260` 秒），通过步骤上下文 `deadline` 传给每步与失败收尾（`_deadline_for` 取与单步预算的较小值）；每步开始前检查，预算耗尽后剩余步骤标 `skipped`、报告 `budget_exhausted=true`、外层 `failed`，步间等待不超过剩余预算。
+- 资源上限（P2）：媒体下载流最多 64 MiB（超限中止并清理临时文件，报 `MEDIA_FAILED`）；EXIF 只读文件头部最多 4 MiB；算法结果图片 Base64 解码前检查长度上限（解码后最多 32 MiB），超限报 `MEDIA_FAILED`。
 - 不返回令牌、下载链接或图片 Base64；拍照步骤的结果数据会包含本地落盘的绝对路径 `local_path` 与 `sha256`。
 - 拍照下载后会解析照片 EXIF `ImageDescription`（真机版本化 JSON：pose/ptz/ts/task_id 等）：`pose`/`ptz` 优先取 EXIF 中的拍摄时刻值，无 EXIF 再回退网关回执/状态快照；`data.exif` 保存解析结果。若 EXIF 标记 `synthetic=true`（测试媒体），则 `data.synthetic=true` 且 `warnings` 带 `synthetic_media`，调用方可识别测试媒体。
 - 所有报文由 Adapter 生成，业务参数不夹带 `id/ts/ttl_ms/mission_id/step_id/version`。
-- 业务幂等：`operate` 模式按 `mode` + 规范化动作步骤（内部动作名 + 规范参数）稳定摘要生成临时 `alert_id`（`adhoc:ptz:operate:<摘要>`）传给处理器（与无关输入字段无关，例如拍照时 `channel` 取 2 或 3 复用同一请求）；`mission_id` 通过 `store.ensure_mission(alert_id)` 与同一业务编号绑定；**上次结果为成功时**相同调用 60 秒内重试复用原请求编号与结果（步骤结果 warnings 带 `dedup_reused`），**上次结果为失败/超时等未成功状态时不占用幂等窗口，同参重试会下发新请求（新请求编号）**；参数不同则是新请求；`test` 模式每次运行使用一次性 `alert_id`（`adhoc:ptz:test:<时间>`），重复运行会真正重新执行，不复用上次缓存。
+- 业务幂等：`operate` 模式按 `mode` + 规范化动作步骤（内部动作名 + 规范参数）稳定摘要生成临时 `alert_id`（`adhoc:ptz:operate:<摘要>`）传给处理器（与无关输入字段无关，例如拍照时 `channel` 取 2 或 3 复用同一请求）；`mission_id` 通过 `store.ensure_mission(alert_id)` 与同一业务编号绑定；**上次结果为成功时**相同调用 60 秒内复用原请求编号与结果（步骤结果 warnings 带 `dedup_reused`），**上次结果为失败/超时或拍照 `download_state=FAILED` 等未成功状态时不占用幂等窗口，同参重试下发新请求（新请求编号）**；参数不同则是新请求；`test` 模式每次运行使用一次性 `alert_id`（`adhoc:ptz:test:<时间>`），重复运行会真正重新执行，不复用上次缓存。失败后的收尾 `ptz_stop`/`ptz_center` 不参与 60 秒业务幂等复用，每次真实下发。
 
 ## 4. 依赖环境
 
@@ -145,8 +150,8 @@ updated: 2026-12-23
 
 - 未配置网关地址/令牌（配置错误）：外层 `failed`，不自动连任何网关。
 - 参数非法或动作不支持：外层 `failed` 并说明范围。
-- 设备未声明通道：该通道标不适用，不计断链。
-- 回执失败/超时：记录该步 `phase/code/evidence` 与原因，计入断链；运动类步骤失败后先补停并尝试回中复原，再继续后续步骤，不中止整个计划；不无限重试。
+- 设备未声明通道：该通道标不适用（`unavailable=true`），不计断链也不计入 `not_run`；仅某动作或 `media_library` 媒体能力未声明时仅当前步标不适用，不牵连该通道后续回中复原步骤。
+- 回执普通失败/超时（非让渡码）：记录该步 `phase/code/evidence` 与原因，计入断链；`test` 模式运动类步骤失败后先补停并尝试回中复原，再继续后续步骤，不中止整个计划；`operate` 模式前序失败则跳过后续依赖步骤；不无限重试。
 
 ## 6. 版本历史
 

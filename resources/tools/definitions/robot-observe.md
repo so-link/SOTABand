@@ -135,7 +135,7 @@ updated: 2026-12-23
 
 1. 校验模式标识与 `result_id` / `model_id` / `task_id` / `route_task_id` / `limit`。
 2. 给定 `result_id`：调用 `GET /api/ai/results/{result_id}`，校验图片为 JPEG/PNG 头后写入用户目录 `data/robot/observe/`，返回路径与检测/位姿/云台字段。
-3. 未给 `result_id`：调用 `GET /api/ai/results`（带填写的过滤参数），过滤掉图片字段并按 `limit` 截取；真机不带筛选只返回 `groups` 且 `results` 为空时，按分组再查并拼接，调用方传入的过滤条件（`model_id`/`task_id`/`route_task_id` 等）继续生效（只查匹配分组并原样带给网关）。
+3. 未给 `result_id`：调用 `GET /api/ai/results`（带填写的过滤参数），过滤掉图片字段并按 `limit` 截取；真机不带筛选只返回 `groups` 且 `results` 为空时，按分组再查并拼接，调用方传入的过滤条件（`model_id`/`task_id`/`route_task_id` 等）继续生效（只查匹配分组并原样带给网关）。分组回退总预算 20 秒：超预算停止继续查询并加 `ai_groups_budget_exhausted` 警告；若所有已尝试分组查询都失败且无任何结果，按最后错误返回失败（超预算为 `TIMEOUT`、`retryable=true`），不冒充成功空列表。
 4. 结果写入本地结果表与审计表。
 
 ### 模式 4：媒体列表（media_files）
@@ -212,7 +212,8 @@ updated: 2026-12-23
 - 参数不合法：`phase=REJECTED`、`code=INVALID_PARAMS`，不发起网关请求。
 - 网关不可达/断网：`phase=FAILED`、`code=NOT_ONLINE`（只读可按 `retryable=true` 重试）。
 - 能力/鉴权/回执格式异常：`code=PRECONDITION_FAILED`，提示检查令牌或部署位置。
-- 算法结果图片缺失或 Base64 损坏：`code=MEDIA_FAILED`，不落盘损坏内容。
+- 算法结果图片缺失、Base64 损坏或过大（解码后超过 32 MiB）：`code=MEDIA_FAILED`，不落盘损坏内容。
+- 媒体下载流超过 64 MiB、EXIF 读取超过 4 MiB 上限：下载中止并清理临时文件报 `MEDIA_FAILED`；EXIF 只读文件头部，不整文件读入。
 
 ## 6. 版本历史
 
