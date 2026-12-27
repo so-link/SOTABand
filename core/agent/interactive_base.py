@@ -317,6 +317,11 @@ class InteractiveAgentBase(BaseAgent):
 
     _direct_tool_warned = False
 
+    def _uses_tool_gateway(self) -> bool:
+        """是否处于工具网关模式（onboard 或显式 use_tool_gateway）。"""
+        from core.user_paths import is_onboard_mode
+        return bool(is_onboard_mode() or self.config.get("use_tool_gateway") is True)
+
     async def run_tool(self, tool_id: str, params: dict,
                        ctx: AgentContext | None = None,
                        run: str | None = None) -> dict:
@@ -359,9 +364,18 @@ class InteractiveAgentBase(BaseAgent):
             print(f"[agent] {self.agent_id}: 未运行在子进程模式（无总线），"
                   f"工具执行不经平台网关、不落对话审计")
         try:
-            if run:
-                return await self.call_tool(tool_id, params, run_id=run)
-            return await self.call_tool(tool_id, params)
+            if run and not self._uses_tool_gateway():
+                # run 标识不经 BaseAgent.call_tool 穿透：无总线且非网关模式时
+                # 直接走 ToolExecutor 子进程，与平台 run_tool 主路径一致。
+                from core.executor.tool_executor import ToolExecutor
+                result = await ToolExecutor.execute(tool_id, params, run_id=run)
+            else:
+                result = await self.call_tool(tool_id, params)
+            if (isinstance(result, dict) and result.get("status") != "success"
+                    and result.get("detail") is None):
+                # 与有总线路径对齐：失败时把工具返回的 data 作为 detail 带出
+                result = {**result, "detail": result.get("data")}
+            return result
         except Exception as e:
             return {"status": "failed", "message": f"工具执行异常: {str(e)[:200]}"}
 
@@ -477,6 +491,12 @@ class InteractiveAgentBase(BaseAgent):
         except Exception:
             return {}
 
+    def _failure_detail_card(self, tool_id: str, tool_name: str, msg: str,
+                             detail) -> dict | None:
+        """工具失败时的可选结果卡；通用基类默认不发（避免把单一业务失败卡扩散到
+        所有交互 Agent），需要展示失败详情的子类可覆写本方法。"""
+        return None
+
     async def _execute_and_reply(self, ctx: AgentContext, tool: dict, params: dict, st: dict):
         """执行工具并用 LLM 汇总结果回复。"""
         tool_id = tool.get("id")
@@ -493,24 +513,12 @@ class InteractiveAgentBase(BaseAgent):
         if not isinstance(result, dict) or result.get("status") != "success":
             msg = result.get("message") if isinstance(result, dict) else "未知错误"
             detail = result.get("detail") if isinstance(result, dict) else None
+            if detail is None and isinstance(result, dict):
+                detail = result.get("data")
             yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」失败", "status": "error", "tool": tool_id, "run": run}}
-            if isinstance(detail, dict):
-                yield {
-                    "event": "card",
-                    "data": {
-                        "type": "result-summary",
-                        "title": f"工具执行: {tool_name}",
-                        "summary": msg or "执行失败",
-                        "data": {
-                            "tool_id": tool_id,
-                            "result": {
-                                "status": "failed",
-                                "message": msg or "",
-                                "data": detail,
-                            },
-                        },
-                    },
-                }
+            card = self._failure_detail_card(tool_id, tool_name, msg or "执行失败", detail)
+            if card is not None:
+                yield {"event": "card", "data": card}
             err_text = f"执行失败：{msg}"
             if isinstance(msg, str) and msg.startswith("执行失败"):
                 err_text = msg

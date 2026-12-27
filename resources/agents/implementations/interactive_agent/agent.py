@@ -2552,6 +2552,13 @@ class InteractiveAgent(BaseAgent):
         key = str(raw).strip().lower()
         v = self._PTZ_DIRECTION_ALIASES.get(key)
         if not v:
+            # 允许「方向词 + 可选角度单位」（如「向下 30 度」「up 30°」），只取方向词不猜角度正负
+            m = re.match(
+                r"^(拉近|拉远|向上|向下|向左|向右|放大|缩小|停止|up|down|left|right|in|out|stop|上|下|左|右|停)"
+                r"\s*-?\d+(?:\.\d+)?\s*(?:°|度)?$", key)
+            if m:
+                v = self._PTZ_DIRECTION_ALIASES.get(m.group(1))
+        if not v:
             raise ValueError(
                 "方向只能填：up/down/left/right（或 上/下/左/右）或 in/out/stop（或 拉近/拉远/停止）"
             )
@@ -2635,10 +2642,11 @@ class InteractiveAgent(BaseAgent):
     def _parse_position_axes(self, raw: str) -> dict:
         text = str(raw).strip()
         found: dict = {}
+        # 英文轴标签前不得紧贴英文字母，避免把 "set 30"/"step 30" 的词尾 t/p 误当轴标签
         for key, pattern in (
-            ("pan_deg", r"(?:水平角?|pan_deg|pan|p)\s*[=:：]?\s*(-?\d+(?:\.\d+)?)"),
-            ("tilt_deg", r"(?:俯仰角?|tilt_deg|tilt|t)\s*[=:：]?\s*(-?\d+(?:\.\d+)?)"),
-            ("zoom", r"(?:倍率|变焦|zoom|z)\s*[=:：]?\s*(-?\d+(?:\.\d+)?)"),
+            ("pan_deg", r"(?:水平角?|(?<![A-Za-z])(?:pan_deg|pan|p))\s*[=:：]?\s*(-?\d+(?:\.\d+)?)"),
+            ("tilt_deg", r"(?:俯仰角?|(?<![A-Za-z])(?:tilt_deg|tilt|t))\s*[=:：]?\s*(-?\d+(?:\.\d+)?)"),
+            ("zoom", r"(?:倍率|变焦|(?<![A-Za-z])(?:zoom|z))\s*[=:：]?\s*(-?\d+(?:\.\d+)?)"),
         ):
             m = re.search(pattern, text, flags=re.IGNORECASE)
             if m:
@@ -2675,9 +2683,13 @@ class InteractiveAgent(BaseAgent):
             obj = [float(x) for x in nums] if nums else None
         if not isinstance(obj, list):
             raise ValueError("测温坐标格式：点测温 [x, y]，区域测温 [x1, y1, x2, y2]（0–1000 整数）")
+        # 与 actions.py 严格整数口径一致：拒绝 bool 与非整数浮点，不静默强转坐标
+        if any(isinstance(x, bool) or not isinstance(x, (int, float))
+               or (isinstance(x, float) and not x.is_integer()) for x in obj):
+            raise ValueError("测温坐标必须是整数")
         try:
-            nums = [int(float(x)) for x in obj]
-        except (TypeError, ValueError):
+            nums = [int(x) for x in obj]
+        except (TypeError, ValueError, OverflowError):
             raise ValueError("测温坐标必须是整数")
         if len(nums) not in (2, 4):
             raise ValueError("测温坐标格式：点测温 [x, y]，区域测温 [x1, y1, x2, y2]")

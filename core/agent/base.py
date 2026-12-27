@@ -244,7 +244,6 @@ class BaseAgent(ABC):
 
     async def call_tool(
         self, tool_id: str, params: dict | None = None, *, step_id: str | None = None,
-        run_id: str | None = None,
     ) -> dict:
         """统一调用已注册工具。
 
@@ -320,7 +319,7 @@ class BaseAgent(ABC):
         if result is None:
             from core.executor.tool_executor import ToolExecutor
 
-            result = await ToolExecutor.execute(tool_id, params, run_id=run_id)
+            result = await ToolExecutor.execute(tool_id, params)
 
         # 产物登记：常驻 Worker 绕过了 ToolExecutor 出口的登记，在这里补齐
         # （register_result_paths 幂等：回退路径登记过的 id 复用不变）

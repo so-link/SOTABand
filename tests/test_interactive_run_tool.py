@@ -25,8 +25,7 @@ def _agent(bus=None, direct_result=None, direct_exc=None):
     if bus is not None:
         agent._bus = bus
 
-    async def fake_call_tool(tool_id, params=None, run_id=None):
-        agent.last_direct_run_id = run_id
+    async def fake_call_tool(tool_id, params=None):
         if direct_exc:
             raise direct_exc
         return direct_result
@@ -115,7 +114,16 @@ async def test_error_receipt_keeps_detail():
 
 
 @pytest.mark.asyncio
-async def test_failure_with_detail_emits_result_card():
+async def test_no_bus_failure_aligns_detail_from_data():
+    agent = _agent(direct_result={"status": "failed", "message": "执行失败: x",
+                                  "data": {"field": "p"}})
+    out = await agent.run_tool("t", {}, CTX)
+    assert out["status"] == "failed" and out["detail"] == {"field": "p"}
+
+
+@pytest.mark.asyncio
+async def test_failure_detail_card_default_off_and_hook_override():
+    # 通用交互基类默认不发失败详情卡（避免把单一业务卡扩散到无关交互 Agent）
     agent = _agent()
 
     async def fake_run_tool(tool_id, params, ctx=None, run=None):
@@ -123,30 +131,64 @@ async def test_failure_with_detail_emits_result_card():
                 "detail": {"text": "{\"steps\": []}"}}
 
     agent.run_tool = fake_run_tool
-    tool = {"id": "ptz-closed-loop-control", "name": "云台控制"}
+    tool = {"id": "city-info-query-agent", "name": "城市查询"}
     events = [e async for e in agent._execute_and_reply(CTX, tool, {}, {})]
-    cards = [e for e in events if e["event"] == "card"]
-    assert len(cards) == 1
-    card = cards[0]["data"]
-    assert card["type"] == "result-summary"
-    assert card["data"]["tool_id"] == "ptz-closed-loop-control"
-    assert card["data"]["result"]["status"] == "failed"
-    assert card["data"]["result"]["data"] == {"text": "{\"steps\": []}"}
+    assert [e for e in events if e["event"] == "card"] == []
     errs = [e for e in events if e["event"] == "error"]
     assert errs and errs[0]["data"]["message"] == "执行失败: x"
 
+    # 子类覆写钩子后才发卡；失败回执缺 detail 时回退到 data
+    class _CardAgent(InteractiveAgentBase):
+        def _failure_detail_card(self, tool_id, tool_name, msg, detail):
+            if not isinstance(detail, dict):
+                return None
+            return {
+                "type": "result-summary",
+                "title": f"工具执行: {tool_name}",
+                "summary": msg,
+                "data": {"tool_id": tool_id,
+                         "result": {"status": "failed", "message": msg,
+                                    "data": detail}},
+            }
+
+    agent2 = _CardAgent(AgentSpec(id="t-card", name="测试"))
+
+    async def fake_run_tool2(tool_id, params, ctx=None, run=None):
+        return {"status": "failed", "message": "执行失败: y", "data": {"steps": []}}
+
+    agent2.run_tool = fake_run_tool2
+    events2 = [e async for e in agent2._execute_and_reply(CTX, tool, {}, {})]
+    cards = [e for e in events2 if e["event"] == "card"]
+    assert len(cards) == 1
+    card = cards[0]["data"]
+    assert card["type"] == "result-summary"
+    assert card["data"]["tool_id"] == "city-info-query-agent"
+    assert card["data"]["result"]["status"] == "failed"
+    assert card["data"]["result"]["data"] == {"steps": []}
+
 
 @pytest.mark.asyncio
-async def test_run_id_passed_to_run_tool_and_direct_call():
+async def test_run_id_passed_to_run_tool_and_direct_call(monkeypatch):
     bus = _Bus(receipt={"status": "ok", "result": {"status": "success"}})
     agent = _agent(bus=bus)
     await agent.run_tool("calc-square", {"n": 5}, CTX, run="r-abc")
     assert bus.calls[0]["args"] == {"tool_id": "calc-square", "params": {"n": 5},
                                     "confirmed": True, "run": "r-abc"}
 
+    from core.executor.tool_executor import ToolExecutor
+
+    seen = {}
+
+    async def fake_execute(tool_id, params=None, timeout=None, code=None, *,
+                           _ticket=None, run_id=None):
+        seen.update({"tool_id": tool_id, "run_id": run_id})
+        return {"status": "success"}
+
+    monkeypatch.setattr(ToolExecutor, "execute", fake_execute)
     agent2 = _agent(direct_result={"status": "success"})
-    await agent2.run_tool("t", {}, CTX, run="r-def")
-    assert agent2.last_direct_run_id == "r-def"
+    out = await agent2.run_tool("t", {}, CTX, run="r-def")
+    assert out == {"status": "success"}
+    assert seen == {"tool_id": "t", "run_id": "r-def"}
 
 
 @pytest.mark.asyncio

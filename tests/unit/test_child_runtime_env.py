@@ -19,6 +19,7 @@ def test_child_env(mode, tmp_path, monkeypatch):
     child = runtime_env(private)
     assert child["SOTABAND_CHILD_PROCESS"] == "1"
     assert all(child[k] == "" for k in private)
+    assert child["SOTABAND_RUN_ID"] == ""
     (tmp_path / ".env").write_text(
         "LLM_API_KEY=business\nSOTABAND_OPS_TOKEN=test\nSOTABAND_ONBOARD_CONFIG=test.env\n"
     )
