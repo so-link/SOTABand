@@ -629,7 +629,8 @@ def test_thermal_success_by_request_id(tmp_path):
     )
     assert out["phase"] == "SUCCEEDED" and out["code"] == "OK"
     assert out["data"] == {"request_id": out["request_id"], "min": 30.1,
-                           "max": 42.5, "average": 35.2, "sample_count": 12}
+                           "max": 42.5, "average": 35.2, "sample_count": 12,
+                           "evidence_source": "vendor_event"}
     params = gw.submitted[0][1]["params"]
     assert params["namespace"] == "hmtd"
     assert params["name"] == "temperature_capture"
@@ -680,7 +681,8 @@ def test_thermal_falls_back_to_status_temperature_capture(tmp_path):
         "thermal_measure_once", {"type": "point", "points": [500, 500]},
         _ctx(gw, tmp_path))
     assert out["phase"] == "SUCCEEDED" and out["code"] == "OK"
-    assert out["evidence"] == "telemetry"
+    assert out["evidence"] == "gateway"
+    assert out["data"]["evidence_source"] == "status_measurement"
     assert out["data"]["max"] == 30.1 and out["data"]["sample_count"] == 1
     assert "hmtd_position_unavailable" not in out["warnings"]
 
@@ -866,7 +868,8 @@ def test_photo_exif_ptz_invalid_falls_back_to_receipt(tmp_path, monkeypatch):
     assert out["data"]["ptz"] == {"p": 0.0, "t": 0.0, "z": 1.0}
 
 
-def test_thermal_switches_expert_mode_before_capture(tmp_path):
+def test_thermal_does_not_switch_expert_mode_before_capture(tmp_path):
+    """HM 专门协议 §10：temperature_capture 无需专家模式，直接单次测温不预切 temperature_mode。"""
     gw = FakeGw()
     gw.temperature_mode_declared = True
     gw.thermal_vendor_event = True
@@ -874,11 +877,7 @@ def test_thermal_switches_expert_mode_before_capture(tmp_path):
     def submit(topic, env):
         gw.submitted.append((topic, env))
         rid = env["id"]
-        name = (env.get("params") or {}).get("name")
-        if name == "temperature_mode":
-            receipt = FakeGw._receipt(rid, "SUCCEEDED", True, "OK", "sdk")
-        else:
-            receipt = FakeGw._receipt(rid, "RUNNING", False, "OK", "sdk")
+        receipt = FakeGw._receipt(rid, "RUNNING", False, "OK", "sdk")
         gw.receipts[rid] = receipt
         return {"status_code": 200, "body": receipt}
 
@@ -887,12 +886,10 @@ def test_thermal_switches_expert_mode_before_capture(tmp_path):
         "thermal_measure_once", {"type": "point", "points": [500, 500]},
         _ctx(gw, tmp_path))
     assert out["phase"] == "SUCCEEDED" and out["code"] == "OK"
-    assert "temperature_mode_not_confirmed" not in out["warnings"]
     submits = [env["params"] for _, env in gw.submitted
                if env["action"] == "vendor_action"]
-    assert [p.get("name") for p in submits] == ["temperature_mode", "temperature_capture"]
+    assert [p.get("name") for p in submits] == ["temperature_capture"]
     assert submits[0]["namespace"] == "hmtd"
-    assert submits[0]["arguments"] == {"mode": "expert"}
 
 
 def test_ptz_position_requires_fresh_telemetry_after_command(tmp_path):

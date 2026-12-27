@@ -314,7 +314,9 @@ def test_real_ai_results_groups_fallback_and_filtered_list(tmp_path):
         _ctx(gw2, tmp_path),
     )
     assert out2["phase"] == "SUCCEEDED"
-    assert out2["data"]["count"] == 158
+    # 带筛选返回：真机 05_ai_results_filtered 样例无顶层 count，groups 仍是全量分组（合计 158），
+    # results 才是筛选后结果；此时 count 不得拿全量 groups 求和冒充，应等于本次返回条数。
+    assert out2["data"]["count"] == len(out2["data"]["results"])
     assert len(out2["data"]["results"]) == 2
     assert gw2.ai_calls == [{"model_id": "yolov12x_smoking_rk3588",
                              "task_id": "task-sample0001"}]
@@ -346,3 +348,134 @@ def test_real_local_only_403_mapping():
     assert sample == {"code": "LOCAL_ONLY"}
     assert errors.map_http(403) == ("PRECONDITION_FAILED", False)
     assert errors.is_retryable("PRECONDITION_FAILED") is False
+
+
+def test_real_board_error_codes_and_command_result_shape():
+    """2026-12-24 板卡实测：网关额外错误码归一 + command_result 顶层形状。"""
+    from resources.tools._robot.handlers import ptz as ptz_handlers
+
+    assert errors.normalize("INVALID_ID") == "INVALID_PARAMS"
+    assert errors.normalize("UNAUTHORIZED") == "PRECONDITION_FAILED"
+    assert errors.normalize("NOT_FOUND") == "PRECONDITION_FAILED"
+    assert errors.normalize("ACTION_UNSUPPORTED") == "ACTION_UNSUPPORTED"
+    assert errors.normalize("UNKNOWN_FUTURE_CODE") == "INTERNAL_ERROR"
+    assert errors.map_http(400) == ("INVALID_PARAMS", False)
+
+    rid = "probe-1798107060414-unknown"
+    body = {
+        "event": "command_result", "id": rid,
+        "outcome": {"phase": "REJECTED", "final": True,
+                    "code": "ACTION_UNSUPPORTED",
+                    "message": "Action is not declared by this adapter",
+                    "evidence": "gateway"},
+        "ts": 1798107060443, "version": "1.1",
+        "sn": "140WD2WRA226AFPYL096",
+    }
+    norm = ptz_handlers._normalize_receipt(body, rid)
+    assert norm is not None
+    assert norm["outcome"]["code"] == "ACTION_UNSUPPORTED"
+    assert norm["outcome"]["evidence"] == "gateway"
+    assert norm["data"] == {}
+    # 网关额外错误码在 outcome 里出现时一并归一，不自造新码
+    bad = {**body, "outcome": {**body["outcome"], "code": "INVALID_ID"}}
+    assert ptz_handlers._normalize_receipt(bad, rid)["outcome"]["code"] == "INVALID_PARAMS"
+
+
+def test_draft_action_slots_match_real_status_capabilities():
+    """共享动作词条表草案 7 行与 12-22 真机 01_status.json 能力声明逐字段核对。
+
+    纯离线规则核对：真机 arguments schema 内联（不读 gitignore 样例目录），
+    验证草案槽位、必填/可选与真机一致，不落业务代码、不造新表项。
+    """
+    from resources.tools._robot import actions as actions_mod
+
+    # 01_status.json 真机声明（只保留本核对需要的字段）
+    ptz_args = {
+        "ptz_position": {"properties": {"channel": {"enum": [2, 3]},
+                                        "p": {"minimum": 0, "maximum": 360},
+                                        "t": {"minimum": -90, "maximum": 90},
+                                        "z": {"minimum": 1, "maximum": 32}},
+                         "required": ["channel"]},
+        "ptz_move": {"properties": {"channel": {"enum": [2, 3]},
+                                    "direction": {"enum": ["up", "down", "left", "right"]},
+                                    "speed": {"minimum": 1, "maximum": 100},
+                                    "duration_ms": {"minimum": 100, "maximum": 500}},
+                     "required": ["channel", "direction"]},
+        "ptz_zoom": {"properties": {"channel": {"enum": [2]},
+                                    "direction": {"enum": ["in", "out", "stop"]},
+                                    "duration_ms": {"minimum": 100, "maximum": 500}},
+                     "required": ["channel", "direction"]},
+        "ptz_center": {"properties": {"channel": {"enum": [2, 3]}},
+                       "required": ["channel"]},
+        "ptz_stop": {"properties": {"channel": {"enum": [2, 3]}},
+                     "required": ["channel"]},
+    }
+    hmtd_capture = {
+        "properties": {"type": {"enum": ["point", "region"]},
+                       "points": {"items": {"properties": {"x": {"minimum": 0, "maximum": 1000},
+                                                           "y": {"minimum": 0, "maximum": 1000}}}}},
+        "required": ["type", "points"],
+    }
+    ch3_actions = ["ptz_move", "ptz_stop", "ptz_center", "ptz_position"]  # 无 ptz_zoom / z
+
+    # 设计草案 §2.3 的 7 行（内部动作名 → 草案参数槽）
+    draft = {
+        "ptz_position_set": ({"channel", "p", "t", "z"}, {"channel"}),
+        "ptz_move": ({"channel", "direction", "duration_ms", "speed"}, {"channel", "direction"}),
+        "ptz_zoom": ({"channel", "direction", "duration_ms"}, {"channel", "direction"}),
+        "ptz_center": ({"channel"}, {"channel"}),
+        "ptz_stop": ({"channel"}, {"channel"}),
+        "photo_capture": ({"camera_channel"}, {"camera_channel"}),
+        "thermal_measure_once": ({"type", "points"}, {"type", "points"}),
+    }
+    for internal, (slots, required) in draft.items():
+        assert internal in actions_mod.WHITELIST
+        if internal == "photo_capture":
+            # 媒体库扩展镜头 1=可见光/2=红外；04 侧参数槽 camera_channel 映射到 camera 对象
+            assert slots == {"camera_channel"} and required == {"camera_channel"}
+            continue
+        # 04 内部动作语义名 → 真机 V1.1 原始 action 名（仅定位名不同）
+        gateway_action = {"ptz_position_set": "ptz_position"}.get(internal, internal)
+        schema = hmtd_capture if internal == "thermal_measure_once" else ptz_args[gateway_action]
+        assert slots <= set(schema["properties"]), (internal, slots - set(schema["properties"]))
+        assert required == set(schema["required"]), internal
+    # 通道 3 无变焦、无 z 轴（01_status.json capabilities.core.ptz.channels[1]）
+    ch3_position = {"p": {"minimum": 0, "maximum": 360},
+                    "t": {"minimum": -90, "maximum": 90}}
+    assert "ptz_zoom" not in ch3_actions
+    assert "z" not in ch3_position
+
+
+def test_small_brain_navigation_compatible_and_tolerances_not_mixed():
+    """12-22 10_small_brain.json 契约核对：位姿解析兼容、导航容差不混入云台容差。
+
+    /api/config、/api/ai/status、/api/small-brain 是独立只读端点，不属于 04
+    两个工具的输出面；本用例只锁定与 caps.py 重叠的 navigation 形状与容差边界，
+    不把小脑围栏（fences_confirmed / fence_operation）当作 04 安全门禁区数据源。
+    """
+    from resources.tools._robot import caps
+
+    # 10_small_brain.json 精简内联夹具
+    navigation = {
+        "live": True, "connected": True, "pose_time": 1797930936904,
+        "mapId": "2123598550037831681",
+        "navigation": {"x": 7.3407, "y": 4.1111, "z": -0.4338,
+                       "yaw": 0.0382, "calibrated": True,
+                       "source_timestamp": 1797930930},
+        "position_tolerance": 0.5, "yaw_tolerance_deg": 8,
+        "fences_confirmed": True,
+    }
+    pose = caps.pose_from_status({"navigation": navigation})
+    assert pose["valid"] is True
+    assert pose["x"] == 7.3407 and pose["yaw"] == 0.0382
+    assert pose["yaw_unit"] == "rad"
+    assert pose["source_time"] == 1797930936904  # 取 pose_time 毫秒，不用秒级 source_timestamp
+    assert pose["map_id"] == "2123598550037831681"
+
+    # 07_config.json 的 xuanji.position_tolerance=0.5 / yaw_tolerance_deg=8 与
+    # 10_small_brain 的同名键都是导航定位容差，不是云台 p/t/z 容差（1°/0.2）：
+    # 2° 偏差会被云台判据拒绝，若误用导航 8° 容差则会放行。
+    assert caps.within_tolerance({"p": 10.0, "t": 0.0, "z": 1.0},
+                                 {"p": 12.0, "t": 0.0, "z": 1.0}) is False
+    assert caps.within_tolerance({"p": 10.0, "t": 0.0, "z": 1.0},
+                                 {"p": 10.5, "t": 0.0, "z": 1.0}) is True

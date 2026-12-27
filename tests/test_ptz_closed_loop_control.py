@@ -143,7 +143,8 @@ def test_operate_move_zoom_center_with_fake_gateway(tmp_path, monkeypatch):
         assert thermal["chain_ok"] is True
         tdata = thermal["steps"][0]["result"]["data"]
         assert tdata["average"] == 37.4 and tdata["sample_count"] == 64
-        assert thermal["steps"][0]["result"]["evidence"] == "telemetry"
+        assert thermal["steps"][0]["result"]["evidence"] == "gateway"
+        assert tdata["evidence_source"] == "vendor_event"
 
 
 def test_operate_rejects_unsupported_inputs(tmp_path, monkeypatch):
