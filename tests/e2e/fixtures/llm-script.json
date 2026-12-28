@@ -1,10 +1,110 @@
 {
   "_comment": [
-    "按提示词包含关键字匹配；默认回复带 run nonce，用于证明流式内容真的渲染。",
-    "SLOWSTREAM 规则用于停止按钮用例：分块较多，前端先渲染再中断。"
+    "按提示词包含关键字匹配（match 单条件，all_match 要求全部子串同时出现）；默认回复带 run nonce，用于证明流式内容真的渲染。",
+    "SLOWSTREAM 规则用于停止按钮用例：分块较多，前端先渲染再中断。",
+    "E2EAM_* 规则服务 test_23_agent_attachment_flow.py：交互 Agent 跨轮选工具/选模式/参数收集，all_match 绑定阶段提示词与当次 run_id，避免跨用例或自由对话误命中。"
   ],
   "default": "E2E_REPLY_{{nonce}}",
   "rules": [
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_M1_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-a-{{nonce}}\", \"e2e-am-b-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_M1_{{nonce}}", "已注入: {\"csv_file\":"],
+      "response": "{\"model_type\": \"random_forest\"}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_M5_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-g-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_M5_{{nonce}}"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_M2_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-c-{{nonce}}\", \"e2e-am-d-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_M3_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-e-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_M3_{{nonce}}", "已注入: {\"file_a\":"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_M4_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-f-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_M4_{{nonce}}"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_M6_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-h-{{nonce}}\", \"e2e-am-i-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_M6_{{nonce}}"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_UX_SLOW_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-j-{{nonce}}\", \"e2e-am-k-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["你是会话标题生成器", "E2EAM_UX_SLOW_{{nonce}}"],
+      "delay_ms": 2000,
+      "response": "E2E慢窗口标题"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_AUTO0_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-auto0-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_AUTO0_{{nonce}}"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_AUTO1_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-auto1-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_AUTO1_{{nonce}}"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_WX_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-wx-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_WX_{{nonce}}"],
+      "response": "{}"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_ADDWS_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-add1-{{nonce}}\", \"e2e-am-add2-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["你是会话标题生成器", "E2EAM_ADDWS_{{nonce}}"],
+      "delay_ms": 1800,
+      "response": "E2E仓库工具标题"
+    },
+    {
+      "all_match": ["你是工具匹配器", "E2EAM_MQ_{{nonce}}"],
+      "response": "{\"matched_tool_ids\": [\"e2e-am-q-{{nonce}}\"], \"need_new_tool\": false}"
+    },
+    {
+      "all_match": ["从用户输入中提取工具参数，只返回能从输入中明确得到的参数", "E2EAM_MQ_{{nonce}}", "已注入: {\"csv_file\":"],
+      "response": "{\"model_type\": \"random_forest\"}"
+    },
+    {
+      "all_match": ["你是会话标题生成器", "E2EAM_MQ_{{nonce}}"],
+      "delay_ms": 2000,
+      "response": "E2E模式队列标题"
+    },
     {
       "match": "E2E_REF_SHEET_MARKER",
       "reasoning": "E2E_CLARIFY_REF_THINK：已读取引用文件中的权重表，按表头与样例判断需求还缺输出形态。",

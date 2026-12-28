@@ -543,7 +543,18 @@ def test_mission_monitor_ui(page, fixtures):
         if auto.is_checked():
             auto.uncheck()
     finally:
-        for name in _DB_FILES:
-            (home / name).unlink(missing_ok=True)
-        for name, data in backups.items():
-            (home / name).write_bytes(data)
+        # 清理隔离根因：仅 uncheck「自动刷新」会触发 useEffect([auto, refresh]) 无条件再发一轮 refresh，
+        # 若立即 unlink mission.db 会撞后端未返回请求持有的只读 sqlite 句柄（Windows WinError 32）。
+        # 先切回对话页卸载 TaskMonitorView（走 effect 卸载 clearInterval、不再新发 refresh），
+        # 确认组件 detach 并等 networkidle 排空在途请求（snapshot() 连接随响应返回前关闭）后再删库。
+        try:
+            tab = page.locator('[data-view="chat"]')
+            if tab.count() > 0 and tab.first.is_visible():
+                tab.first.click()
+            page.get_by_test_id(S.task_monitor_root).wait_for(state="detached", timeout=10_000)
+            page.wait_for_load_state("networkidle", timeout=15_000)
+        finally:
+            for name in _DB_FILES:
+                (home / name).unlink(missing_ok=True)
+            for name, data in backups.items():
+                (home / name).write_bytes(data)

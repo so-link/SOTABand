@@ -19,7 +19,6 @@
      原请求，不需要用户再说一句话。
 """
 
-import asyncio
 import importlib.util
 import types
 from pathlib import Path
@@ -49,11 +48,15 @@ class FakeBus:
         self.started = False
         self.confirm = start_confirm
         self.executed_payloads: list[dict] = []
+        self.executed_agent_ids: list[str] = []
+        self.last_op = None
+        self.cancelled_ops: list[str] = []
 
     async def call_agent(self, agent_id, action, params, timeout=300):
         if action != "execute":
             return {"error": "unsupported"}
         self.executed_payloads.append(params)
+        self.executed_agent_ids.append(agent_id)
         if not self.started:
             return {"error": "Agent 未运行"}
         return {"ok": True, "result": {"text": RESULT_TEXT}}
@@ -62,10 +65,21 @@ class FakeBus:
         if name != "start_agent":
             return {"error": "unsupported"}
         if self.confirm:
-            # 手工确认：网关只登记 pending，执行发生在用户点「确认执行」之后
-            return {"status": "pending", "confirm": dict(self.confirm)}
+            # 手工确认：网关只登记 pending，执行发生在用户点「确认执行」之后。
+            # 用真实 confirm.create / public() 生成与生产同形状（必带 op_id/token/fingerprint）的卡片数据。
+            from core.chat_control import confirm as gw_confirm
+            self.last_op = gw_confirm.create(
+                tool="start_agent", args=dict(args or {}), risk="write",
+                summary=self.confirm.get("summary", "启动 Agent"),
+                args_view=dict(args or {}), owner=user_id or "u-test",
+                session_id=session_id or "default")
+            return {"status": "pending", "confirm": self.last_op.public()}
         self.started = True
         return {"status": "ok"}
+
+    async def cancel_platform_op(self, op_id, *, timeout=15):
+        self.cancelled_ops.append(op_id)
+        return {"status": "ok", "op_id": op_id}
 
 
 def _load_agent_module():
@@ -85,6 +99,13 @@ def _make_agent(module, bus):
     agent._pending_modes = {}
     agent._pending_confirm = {}
     agent._pending_agent_request = {}
+    agent.config = {"max_history": 20, "max_tokens": 1000, "temperature": 0.7}
+    agent._platform_tool_schemas = list
+    agent._workspace_tool_schemas = lambda *a, **k: []
+
+    async def _no_pre_match(q, ws=None):
+        return [], None, []
+    agent._pre_match_tool = _no_pre_match
 
     async def _no_summary(*args, **kwargs):
         return
@@ -111,6 +132,17 @@ def _collect(agent, session="s-test"):
     async def run():
         return [ev async for ev in
                 agent._dispatch_to_agent(AGENT_ENTRY, USER_REQUEST, session, "u-test")]
+
+    return run_coro(run())
+
+
+def _collect_turn(agent, content=USER_REQUEST, session="s-test"):
+    """走生产真实入口 agent.execute（含 ⓪ 前置状态机），而非直接调 _dispatch_to_agent 绕开状态机。"""
+    ctx = types.SimpleNamespace(session_id=session, user_id="u-test")
+
+    async def run():
+        return [ev async for ev in agent.execute(
+            ctx, content=content, attachments=[], workspace_tool_ids=[])]
 
     return run_coro(run())
 
@@ -191,27 +223,59 @@ def test_manual_confirm_prompts_user_to_start_agent():
     assert (agent._pending_agents.get("s-test") or {}).get("request") == USER_REQUEST
 
 
-def test_manual_confirm_resumes_original_request_after_confirm():
-    """手工确认后：前端补发原话 → 后端把待办请求重投给刚启动的 Agent。"""
+@pytest.mark.parametrize("second_match_result", [None, {"id": "other-agent", "name": "别的Agent", "role": "interactive"}])
+def test_manual_confirm_resumes_original_request_after_confirm(monkeypatch, second_match_result):
+    """手工确认后（真实 agent.execute 入口）：网关单已被 finish 移出 _ops 也不影响 ⓪ 把原话派给锁定的 Agent。
+
+    覆盖第 3 轮审查回归：二次 _match_agent 未命中（None）或漂移（other-agent）都不应导致重匹配，
+    原话必须直接交给首轮锁定的 weather-agent，且 _pending_agents / _pending_agent_request 均清掉。
+    """
+    from core.chat_control import confirm as gw_confirm
+
     module = _load_agent_module()
     bus = FakeBus(start_confirm={"tool": "start_agent", "summary": "启动 Agent 天气Agent"})
     agent = _make_agent(module, bus)
-    _collect(agent)                      # 第一轮：下发确认卡
-    bus.started = True                   # 用户点了「确认执行」，启动完成
+    match_queries: list[str] = []
 
-    events = _collect(agent)             # 第二轮：前端补发的原话（新会话内续跑）
+    async def fake_match_agent(q):
+        match_queries.append(q)
+        # 首轮匹配到天气Agent；若状态机 bug 导致续跑轮二次匹配，返回 None 或漂移的 other-agent
+        return AGENT_ENTRY if len(match_queries) == 1 else second_match_result
+    monkeypatch.setattr(agent, "_match_agent", fake_match_agent)
+    async def _no_tools(q, ws=None):
+        return [], None, []
+    monkeypatch.setattr(agent, "_pre_match_tool", _no_tools)
 
-    assert bus.executed_payloads, "续跑后原请求未送达 Agent"
-    # 首轮那次是「探测运行状态」的调用（返回未运行），续跑又提交一次；
-    # 两次内容都必须是原话原文，不能拼接成「问题，问题」。
-    assert all(p.get("content") == USER_REQUEST for p in bus.executed_payloads), \
-        f"原请求重投不正确（不能拼接成「问题，问题」）: {bus.executed_payloads}"
-    assert any(e.get("event") == "card"
-               and e["data"].get("type") == "result-summary" for e in events), \
-        f"确认后没有拿到 Agent 结果，事件: {[e.get('event') for e in events]}"
-    # 「有结果还留着待办」会让用户的下一条消息又被重投一次原提问：
-    # 续跑成功后必须清掉待办。
-    assert "s-test" not in agent._pending_agents, "续跑已成功但待办请求未清理"
+    try:
+        ev1 = _collect_turn(agent, USER_REQUEST)   # 第一轮：走 ④ _match_agent → _dispatch_to_agent 下发启动确认卡
+        card = next((e["data"] for e in ev1
+                     if e.get("event") == "card" and e["data"].get("type") == "platform-confirm"), None)
+        assert card is not None and card["data"].get("op_id"), f"确认卡缺少真实 op_id：{ev1}"
+        assert match_queries == [USER_REQUEST]
+
+        # 模拟用户在平台确认卡点「确认执行」→ 网关 mark_confirmed + finish（从 _ops 移除，confirm.get 返回 None）
+        bus.started = True
+        gw_confirm.mark_confirmed(bus.last_op.op_id, owner="u-test", token=bus.last_op.token,
+                                  fingerprint_=bus.last_op.fp)
+        gw_confirm.finish(bus.last_op.op_id, "executed", result={"status": "started"})
+        assert gw_confirm.get(bus.last_op.op_id) is None
+
+        ev2 = _collect_turn(agent, card["data"]["request"])  # 第二轮：前端 resolvePlatformOp 补发原话
+
+        assert match_queries == [USER_REQUEST], f"确认续跑不应做二次语义匹配：{match_queries}"
+        assert bus.executed_agent_ids[-1] == AGENT_ENTRY["id"], (
+            f"原话应派给首轮锁定的 {AGENT_ENTRY['id']}，实际派给 {bus.executed_agent_ids[-1]}"
+        )
+        assert all(p.get("content") == USER_REQUEST for p in bus.executed_payloads), \
+            f"原请求重投不正确（不能拼接成「问题，问题」）: {bus.executed_payloads}"
+        assert any(e.get("event") == "card"
+                   and e["data"].get("type") == "result-summary" for e in ev2), \
+            f"确认后没有拿到 Agent 结果，事件: {[e.get('event') for e in ev2]}"
+        assert "s-test" not in agent._pending_agents, "续跑已成功但 _pending_agents 未清理"
+        assert "s-test" not in agent._pending_agent_request, "续跑已成功但 _pending_agent_request 未清理"
+    finally:
+        if bus.last_op is not None:
+            gw_confirm._ops.pop(bus.last_op.op_id, None)
 
 
 # ────────────────────────── 新会话检查项 ──────────────────────────

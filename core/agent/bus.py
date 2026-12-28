@@ -182,6 +182,18 @@ class AgentBusClient:
         finally:
             self._pending.pop(req, None)
 
+    async def cancel_platform_op(self, op_id: str, *, timeout: float = 15) -> dict:
+        """请求主进程取消网关里的一个待确认操作（复用 platform_call 帧 + action=cancel_op）。
+
+        主进程 _handle_platform_call 按 action 分流到 gateway.cancel_op（非工具注册表调用），
+        owner 取主进程登记的本轮执行身份（此处 user_id 传占位值，身份交叉校验照常生效），
+        返回 gateway.cancel_op 的 dict（{"status": "ok"|"error", ...}）。
+        """
+        return await self._request(
+            "platform_call", timeout,
+            tool="cancel_platform_op", action="cancel_op", op_id=op_id, user_id="default",
+        )
+
     async def workspace_audit(self, *, op_id: str, session_id: str, owner: str,
                               tool: str, args: dict, risk: str, status: str,
                               result: dict | None = None, error: str = "",
