@@ -38,17 +38,15 @@ from core.resource import paths
 from core.resource.registry.tool_registry import ToolRegistry
 
 
-def _check_shared_libs(code: str, rel: str) -> None:
-    """包内 .py 引用的平台共享库必须在目标实例存在，否则拒绝导入。
+def _extract_shared_libs(code: str) -> set[tuple[str, str | None]]:
+    """提取代码中真实导入的平台共享库（resources.tools._*）。
 
-    resources 被 code_scan 当作平台模块，check_undeclared_imports 不会告警；
-    单工具包又不携带这些库，缺库时导入「成功」、第一次执行才炸。
-    只认真实的 import 节点：注释、字符串、文档里提到模块名不该拦住合法包。
+    只认真实的 import 节点：注释、字符串、文档里提到模块名不该误判。
     """
     try:
         tree = ast.parse(code)
     except SyntaxError:
-        return
+        return set()
     refs: set[tuple[str, str | None]] = set()
     for node in ast.walk(tree):
         names: list[str] = []
@@ -60,6 +58,16 @@ def _check_shared_libs(code: str, rel: str) -> None:
             parts = name.split(".")
             if len(parts) >= 3 and parts[:2] == ["resources", "tools"] and parts[2].startswith("_"):
                 refs.add((parts[2], parts[3] if len(parts) > 3 else None))
+    return refs
+
+
+def _check_shared_libs(code: str, rel: str) -> None:
+    """包内 .py 引用的平台共享库必须在目标实例存在，否则拒绝导入。
+
+    resources 被 code_scan 当作平台模块，check_undeclared_imports 不会告警；
+    单工具包又不携带这些库，缺库时导入「成功」、第一次执行才炸。
+    """
+    refs = _extract_shared_libs(code)
     if not refs:
         return
     tools_root = Path(__file__).resolve().parents[2] / "resources" / "tools"
@@ -286,6 +294,7 @@ def _build_bundle(
 
     payload: list[tuple[str, bytes]] = []
     skipped: list[dict] = []
+    shared_lib_names: set[str] = set()
     total = 0
     max_file = MAX_FILE_MB * 1024 * 1024
     for rel, p in _collect_impl_files(impl_dir, include_tests, include_assets):
@@ -294,8 +303,24 @@ def _build_bundle(
             skipped.append({"path": rel, "size": size, "reason": f"超过单文件上限 {MAX_FILE_MB}MB"})
             continue
         data = p.read_bytes()
+        if rel.endswith(".py"):
+            text = data.decode("utf-8", errors="replace")
+            shared_lib_names.update(lib for lib, _ in _extract_shared_libs(text))
         payload.append((f"implementations/{tool_id}/{rel}", data))
         total += len(data)
+
+    shared_libs = sorted(shared_lib_names)
+    # TRADEOFF: 导出只记 shared_libs 并在摘要提示，不把 resources/tools/_* 打进包 |
+    # 降低: 跨库打包破坏私有/内置边界、引发多工具版本覆盖冲突与路由表漂移 |
+    # 增加: 跨实例迁移含共享库工具时要求目标实例具备同版本平台代码 |
+    # 触发重构条件: 平台引入共享库独立版本管理，或工具脱离 core 路由耦合需跨大版本分发
+    export_warnings = (
+        [
+            f"依赖平台共享库 {', '.join(shared_libs)}"
+            "（单工具包不含共享库，导入目标环境须为同版本平台）"
+        ]
+        if shared_libs else []
+    )
 
     if spec_bytes:
         payload.insert(0, (f"definitions/{tool_id}.md", spec_bytes))
@@ -326,6 +351,7 @@ def _build_bundle(
             "output_schema": entry.get("output_schema", {}),
         },
         "dependencies": _parse_dependencies(spec_md),
+        "shared_libs": shared_libs,
         "has_definition": bool(spec_bytes),
         "has_implementation": impl_dir is not None,
         "skipped": skipped,
@@ -359,6 +385,8 @@ def _build_bundle(
         "file_count": len(payload),
         "skipped": skipped,
         "dependencies": manifest["dependencies"],
+        "shared_libs": shared_libs,
+        "warnings": export_warnings,
     }
     return raw, file_name, info
 
@@ -667,6 +695,7 @@ def list_bundles(directory: Path | str | None = None) -> list[dict]:
                     "name": t.get("name"),
                     "version": t.get("version"),
                     "dependencies": m.get("dependencies") or [],
+                    "shared_libs": m.get("shared_libs") or [],
                 })
         except Exception:
             item["error"] = "manifest 读取失败"

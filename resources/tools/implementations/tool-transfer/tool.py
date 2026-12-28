@@ -130,9 +130,12 @@ def execute(**kwargs) -> Dict[str, Any]:
         dep_note = ""
         if r.get("dependencies"):
             dep_note = f"；依赖需在目标环境安装: {', '.join(r['dependencies'])}"
+        warn_note = ""
+        if r.get("warnings"):
+            warn_note = f"；{'；'.join(r['warnings'])}"
         return _ok(
             f"已导出工具 {r['tool_id']} → {r['bundle_path']}"
-            f"（{size_kb:.1f} KB，{r['file_count']} 个文件{skip_note}{dep_note}）",
+            f"（{size_kb:.1f} KB，{r['file_count']} 个文件{skip_note}{dep_note}{warn_note}）",
             {"action": action, **r},
         )
 
