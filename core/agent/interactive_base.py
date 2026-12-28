@@ -382,8 +382,10 @@ class InteractiveAgentBase(BaseAgent):
             pending["missing"] = missing
             if missing:
                 p = missing[0]
+                pdesc = str(p.get("desc") or "").strip()
+                plabel = f"**{pdesc}**（`{p['name']}`）" if pdesc else f"**{p['name']}**"
                 yield {"event": "content",
-                       "data": {"text": f"请提供 **{p['name']}**（{p.get('desc', '')}）的值。"}}
+                       "data": {"text": f"请提供 {plabel} 的值。"}}
                 yield {"event": "done", "data": {"messageId": ctx.session_id}}
                 return
             # 参数齐全 → 执行
@@ -410,9 +412,11 @@ class InteractiveAgentBase(BaseAgent):
         missing = await self.get_missing_params(tool_id, params)
         if missing:
             p = missing[0]
+            pdesc = str(p.get("desc") or "").strip()
+            plabel = f"**{pdesc}**（`{p['name']}`）" if pdesc else f"**{p['name']}**"
             st["pending"] = {"tool_id": tool_id, "tool": tool, "params": params, "missing": missing}
             yield {"event": "content",
-                   "data": {"text": f"要使用 **{tool.get('name', tool_id)}**，请提供 **{p['name']}**（{p.get('desc', '')}）的值。"}}
+                   "data": {"text": f"要使用 **{tool.get('name', tool_id)}**，请提供 {plabel} 的值。"}}
             yield {"event": "done", "data": {"messageId": ctx.session_id}}
             return
 

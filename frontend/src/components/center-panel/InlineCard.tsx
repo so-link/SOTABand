@@ -782,6 +782,49 @@ function AddWorkspaceToolCard({ title, summary, data }: { title: string; summary
   )
 }
 
+// ── 参数清单（纵向成块：中文说明在上、取值在下，长说明不再与值挤同一行） ──
+
+function ArgsRows({ view, labels, className }: {
+  view?: Record<string, unknown>
+  labels?: Record<string, string>
+  className?: string
+}) {
+  const entries = Object.entries(view || {})
+  if (!entries.length) return null
+  return (
+    <div className={cn('rounded border border-maia-border bg-maia-surface divide-y divide-maia-border-light', className)}>
+      {entries.map(([k, v]) => {
+        const label = (labels && labels[k]) || k
+        const text = typeof v === 'string' ? v : JSON.stringify(v ?? null)
+        const hasLabel = label !== k
+        return (
+          <div key={k} className="px-2.5 py-2 space-y-1">
+            <div className="flex items-start gap-2">
+              <span
+                className="text-[12px] font-medium leading-[18px] text-maia-text-secondary break-words flex-1 min-w-0"
+                title={hasLabel ? `${label}（${k}）` : k}
+              >
+                {label}
+              </span>
+              {hasLabel && (
+                <code
+                  className="text-[11px] leading-[18px] font-mono text-maia-text-muted shrink-0"
+                  title={`参数名：${k}`}
+                >
+                  {k}
+                </code>
+              )}
+            </div>
+            <div className="text-[12px] leading-[18px] font-mono text-maia-text bg-maia-bg/70 border border-maia-border-light rounded px-2 py-1 break-all whitespace-pre-wrap">
+              {text}
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 // ── Tool Confirm Card ──
 
 function ToolConfirmCard({ cardId, title, summary, data, messageId }: {
@@ -802,6 +845,8 @@ function ToolConfirmCard({ cardId, title, summary, data, messageId }: {
   // 确认卡在时间线上位于用户选择之前，把结果搬上来会让结果卡跑到选择前面、
   // 选择卡也被改写至不可见，结果一律留在其后轮次的结果卡原位展示。
   const execStatus = String(data.exec_status || '')
+  const argsView = (data.args_view as Record<string, unknown>) || {}
+  const argsLabels = (data.args_labels as Record<string, string>) || {}
 
   const handleSelect = (candidate: { id: string; name: string; index: number }) => {
     const label = `我选择第${candidate.index}个工具：${candidate.name}`
@@ -839,6 +884,7 @@ function ToolConfirmCard({ cardId, title, summary, data, messageId }: {
       </CardHeader>
       <CardBody>
         <p className="text-[13px] text-maia-text-secondary mb-2">{summary}</p>
+        {isWorkspaceExec && <ArgsRows view={argsView} labels={argsLabels} className="mb-2" />}
         {isWorkspaceExec ? (
           <div className="flex items-center gap-2">
             <button
@@ -1034,14 +1080,7 @@ function PlatformConfirmCard({
           <code className="text-[12px] font-mono text-maia-accent">{tool}</code>
         </div>
         {Object.keys(argsView).length > 0 && (
-          <div className="rounded border border-maia-border bg-maia-surface divide-y divide-maia-border-light mb-2">
-            {Object.entries(argsView).map(([k, v]) => (
-              <div key={k} className="flex items-start gap-2 px-2.5 py-1.5">
-                <span className="text-[12px] text-maia-text-muted shrink-0 w-24 truncate" title={k}>{k}</span>
-                <span className="text-[12px] font-mono text-maia-text break-all">{typeof v === 'string' ? v : JSON.stringify(v)}</span>
-              </div>
-            ))}
-          </div>
+          <ArgsRows view={argsView} labels={(data.args_labels as Record<string, string>) || {}} className="mb-2" />
         )}
         {isDanger && !resolved && !expired && (
           <label className="flex items-center gap-2 mb-2 cursor-pointer select-none">

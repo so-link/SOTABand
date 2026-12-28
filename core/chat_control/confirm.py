@@ -61,6 +61,7 @@ class PendingOp:
     status: str = "pending"
     result: dict | None = None
     error: str = ""
+    args_labels: dict = field(default_factory=dict)
     events: list = field(default_factory=list)
 
     def public(self) -> dict[str, Any]:
@@ -71,6 +72,7 @@ class PendingOp:
             "risk": self.risk,
             "summary": self.summary,
             "args_view": self.args_view,
+            "args_labels": self.args_labels,
             "fingerprint": self.fp,
             "token": self.token,
             "status": self.status,
@@ -88,12 +90,13 @@ RESULT_CACHE_TTL = 3600
 
 
 def create(*, tool: str, args: dict, risk: str, summary: str, args_view: dict,
-           owner: str, session_id: str) -> PendingOp:
+           owner: str, session_id: str, args_labels: dict | None = None) -> PendingOp:
     """登记一个待确认操作，并把同会话旧的 pending 置为 superseded。"""
     now = time.time()
     op = PendingOp(
         op_id=f"op_{int(now * 1000)}_{uuid.uuid4().hex[:6]}",
         tool=tool, args=args, risk=risk, summary=summary, args_view=args_view,
+        args_labels=dict(args_labels or {}),
         owner=owner, session_id=session_id,
         token=secrets.token_urlsafe(24),
         fp=fingerprint(tool, args),

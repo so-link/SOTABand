@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -174,6 +175,37 @@ def args_view_for(tool: PlatformTool, args: dict) -> dict:
         except Exception:
             pass
     return dict(args)
+
+
+def args_labels_for(tool: PlatformTool, args: dict) -> dict[str, str]:
+    """确认卡里的参数中文标签：key -> 用户可读的中文说明。
+
+    来源是参数模型的 Field（title 优先，其次 description 的首句/首个短语），
+    没有说明时回退参数名——卡上永远不出现空标签。
+    """
+    view = args_view_for(tool, args)
+    fields = getattr(tool.args_model, "model_fields", None) or {}
+    out: dict[str, str] = {}
+    for key in (view or {}):
+        f = fields.get(key)
+        label = _field_label(f) if f is not None else ""
+        out[key] = label or key
+    return out
+
+
+def _field_label(f) -> str:
+    """pydantic Field → 简短中文标签（不暴露给模型看的调用说明）。"""
+    title = (getattr(f, "title", None) or "").strip()
+    if title:
+        return title
+    desc = (getattr(f, "description", None) or "").strip()
+    if not desc:
+        return ""
+    # description 是写给 LLM 的完整约束，确认卡只需要一个短语标题：
+    # 取首个标点前的部分，再去掉结尾的 "id"（"工具 id" → "工具"）。
+    short = re.split(r"[（(。；;：:，,]", desc, maxsplit=1)[0].strip()
+    short = re.sub(r"\s*id$", "", short, flags=re.IGNORECASE).strip()
+    return short or desc.split("\n", 1)[0].strip()
 
 
 def _brief(v: Any, limit: int = 60) -> str:

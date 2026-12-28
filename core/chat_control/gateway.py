@@ -154,6 +154,7 @@ async def platform_call(
             tool=name, args=clean, risk=tool.risk,
             summary=reg.summary_for(tool, clean),
             args_view=reg.args_view_for(tool, clean),
+            args_labels=reg.args_labels_for(tool, clean),
             owner=owner, session_id=session_id,
         )
         # 待确认卡本身就是审计回执：审计落不进就撤回卡片——没有回执的
