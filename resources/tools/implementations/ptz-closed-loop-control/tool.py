@@ -586,7 +586,7 @@ def _cleanup_reason(seq, c):
             + (f"（{center.get('code')}）" if center.get("code") not in (None, "OK") else ""))
 
 
-def _run_steps(steps, mode, used):
+def _run_steps(steps, mode, used, progress_token=None):
     try:
         cfg = config.load()
     except config.ConfigError as exc:
@@ -609,10 +609,10 @@ def _run_steps(steps, mode, used):
         alert_id = f"adhoc:ptz:operate:{used_digest}"
     mission_id = db.ensure_mission(alert_id)
     out_dir = str(_out_dir("robot", "ptz-test"))
-    # 每次运行写独立进度文件（progress-<run_id>.jsonl）：run_id 优先取平台经
-    # 环境变量 SOTABAND_RUN_ID 传入的本次调用标识（前端 step 事件带同一标识并按它
-    # 轮询），缺失/非法时本工具自生成。
-    raw_run = str(_env_path("SOTABAND_RUN_ID") or "").strip()
+    # 每次运行写独立进度文件（progress-<run_id>.jsonl）：run_id 取工具自有公开
+    # 可选参数 progress_token（交互层把 step 事件的 run 同值传入，前端按它轮询），
+    # 缺失/非法时本工具自生成；不经平台环境变量透传。
+    raw_run = str(progress_token or "").strip()
     run_id = raw_run if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", raw_run) else ""
     if not run_id:
         run_id = f"run-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
@@ -795,7 +795,7 @@ def _execute_impl(kwargs):
     mode = str(kwargs.get("mode", "operate") or "operate").strip().lower()
     if mode not in ("test", "operate"):
         return _fail(f"未知 mode={mode}；可选 test（全量验收）/ operate（按参数操作）")
-    allowed = {"mode", "dry_run"}
+    allowed = {"mode", "dry_run", "progress_token"}
     if mode == "test":
         allowed |= {"channels", "include_photo"}
     else:
@@ -860,7 +860,7 @@ def _execute_impl(kwargs):
             "reasons": ["只生成计划，未下发任何控制指令"],
             "tool_audit": _audit(used, False)})
 
-    return _run_steps(steps, mode, used)
+    return _run_steps(steps, mode, used, kwargs.get("progress_token"))
 
 
 def execute(**kwargs) -> dict:

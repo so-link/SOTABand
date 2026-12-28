@@ -565,15 +565,16 @@ class InteractiveAgent(BaseAgent):
                                                args=params, status="confirmed")
 
             # 执行步骤提示：工具可能耗时较长，用 step 事件告知用户正在执行。
-            # run 是本次调用的运行标识：随 step 事件下发前端，并经平台透传给
-            # 工具子进程环境变量 SOTABAND_RUN_ID，机器人工具据此把实时进度写到
-            # 独立文件（progress-<run>.jsonl），前端按 run 过滤，避免并发串台。
+            # run 是本次调用的运行标识：随 step 事件下发前端，并以工具自有参数
+            # progress_token 传给云台工具写独立进度文件（progress-<run>.jsonl），
+            # 前端按 run 过滤，避免并发串台；不经平台环境变量透传。
             run = uuid.uuid4().hex
+            if matched_tool.get("id") == "ptz-closed-loop-control":
+                params = {**(params or {}), "progress_token": run}
             yield {"event": "step", "data": {"id": "call_tool", "text": f"正在执行工具「{_tool_name}」", "status": "running", "tool": matched_tool.get("id"), "run": run}}
             _exec_started = time.time()
             tool_result = await self._exec_via_gateway(
-                matched_tool["id"], params, ctx, session_key, confirmed=exec_confirmed,
-                run=run)
+                matched_tool["id"], params, ctx, session_key, confirmed=exec_confirmed)
             _exec_ms = int((time.time() - _exec_started) * 1000)
             await self._audit_workspace_op(
                 op_id=exec_op_id, session_key=session_key, owner=owner,
@@ -1151,29 +1152,23 @@ class InteractiveAgent(BaseAgent):
 
     async def _exec_via_gateway(self, tool_id: str, params: dict,
                                 ctx: AgentContext, session_key: str,
-                                confirmed: bool = False,
-                                run: str | None = None) -> dict:
+                                confirmed: bool = False) -> dict:
         """经平台网关 run_tool 执行工具，返回 ToolExecutor 同构结果。
 
         所有工作空间工具执行（工具匹配直执行 / 候选确认 / 参数补全 /
         LLM tool_call）最终都收敛到这里：一张确认卡、一条审计流水、
-        一个执行入口。
-
-        run 是本次调用的运行标识（可选）：随 run_tool 参数经平台透传到工具
-        子进程环境变量 SOTABAND_RUN_ID，机器人工具实时进度按运行隔离。
+        一个执行入口。进度隔离用工具自有参数 progress_token，不经平台透传。
         """
         if self._bus is None:
             # 无总线（进程内调试/单测）时退回直接执行
             try:
                 from core.executor.tool_executor import ToolExecutor
                 return await ToolExecutor.execute(tool_id=tool_id, params=params,
-                                                  timeout=None, run_id=run)
+                                                  timeout=None)
             except Exception as e:  # noqa: BLE001
                 return {"status": "failed", "message": f"工具执行异常: {str(e)[:300]}"}
         run_args = {"tool_id": tool_id, "params": params,
                     "confirmed": bool(confirmed)}
-        if run:
-            run_args["run"] = run
         receipt = await self._bus.platform_call(
             "run_tool", run_args,
             session_id=ctx.session_id or session_key,

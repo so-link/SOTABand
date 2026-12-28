@@ -210,17 +210,17 @@ def test_run_tool_confirmed_flag_bypasses_second_confirm():
         assert calls and calls[0][0] == "any-tool"
         assert calls[0][2] is None
 
-        # 内部字段 run（本次调用运行标识）原样传进 handler
+        # 进度运行标识已收归工具自有参数 progress_token，平台 run 字段不再透传
         r3 = run_coro(gateway.platform_call(
             "run_tool", {"tool_id": "any-tool", "params": {"a": 1},
                          "confirmed": True, "run": "r-abc"},
             owner="alice", session_id="u-rt", allow_pre_confirmed=True))
-        assert r3["status"] == "ok", r3
-        assert calls[-1][2] == "r-abc"
+        assert r3["status"] == "error" and "参数校验失败" in r3["error"]
+        assert calls[-1][2] is None
     finally:
         tool.handler = original_handler
 
-    # LLM 可见 schema 里不能暴露 confirmed / run
+    # LLM 可见 schema 里不能暴露 confirmed
     for s in reg.schemas():
         if s["function"]["name"] == "run_tool":
             props = s["function"]["parameters"].get("properties") or {}

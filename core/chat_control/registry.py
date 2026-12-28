@@ -154,9 +154,7 @@ def schemas(risk: str | None = None) -> list[dict]:
 
 
 # 网关内部专用、不允许模型填写的参数名（见 schemas()）
-# run 是交互层生成的本次调用运行标识（机器人工具实时进度隔离），只由
-# Agent 子进程经 run_tool 回传，不由模型填写。
-_INTERNAL_ARG_NAMES = frozenset({"confirmed", "run"})
+_INTERNAL_ARG_NAMES = frozenset({"confirmed"})
 
 
 def summary_for(tool: PlatformTool, args: dict) -> str:

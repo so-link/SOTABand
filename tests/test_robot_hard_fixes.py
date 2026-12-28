@@ -468,14 +468,12 @@ def test_store_has_migrate_hook(tmp_path):
     assert db._migrate(None) is None
 
 
-def test_tool_executor_rejects_invalid_run_id_before_spawn():
-    import asyncio
+def test_tool_executor_has_no_run_id_passthrough():
+    """进度运行标识已收归工具自有 progress_token，执行器不再透传 run_id。"""
+    import inspect
     from core.executor.tool_executor import ToolExecutor
 
-    res = asyncio.run(ToolExecutor.execute(
-        "robot-observe", {}, code="def execute(**kwargs):\n    return {}\n",
-        run_id="../evil"))
-    assert res["status"] == "failed" and res.get("code") == "INVALID_PARAMS"
+    assert "run_id" not in inspect.signature(ToolExecutor.execute).parameters
 
 
 # ── R7 下载同源 SSRF 与响应关闭 ────────────────────────────

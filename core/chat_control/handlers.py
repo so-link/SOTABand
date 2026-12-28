@@ -719,12 +719,6 @@ class RunToolArgs(StrictArgs):
     confirmed: bool = Field(
         default=False,
         description="内部字段：用户已在本轮确认卡上确认执行，网关跳过二次确认。")
-    # 内部字段：本次调用的运行标识（交互层生成，随 step 事件下发前端）。
-    # 经子进程环境变量 SOTABAND_RUN_ID 传给工具，机器人工具把实时进度写到
-    # 独立文件（progress-<run>.jsonl），避免并发运行互相覆盖/串台。
-    run: str | None = Field(
-        default=None, max_length=80, pattern=r"^[A-Za-z0-9_-]+$",
-        description="内部字段：本次工具调用的运行标识（机器人工具实时进度隔离）。")
 
 
 def _tool_label(tool_id: str) -> str:
@@ -756,8 +750,7 @@ async def run_tool(args: RunToolArgs, ctx: CallContext) -> dict:
         return {"error": f"工具不存在: {args.tool_id}"}
     if entry.get("status") != "active":
         return {"error": f"工具 {args.tool_id} 状态为 {entry.get('status')}，不可执行"}
-    result = await ToolExecutor.execute(tool_id=args.tool_id, params=args.params,
-                                        run_id=args.run)
+    result = await ToolExecutor.execute(tool_id=args.tool_id, params=args.params)
     # ToolExecutor 统一返回 {status, message, data}；失败转成 error 让 LLM 能自我修正
     if result.get("status") != "success":
         # 失败回执附上参数定义，模型无需再调 get_tool_spec 即可一次纠正

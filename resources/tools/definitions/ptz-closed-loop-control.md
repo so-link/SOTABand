@@ -83,6 +83,7 @@ updated: 2026-12-23
 | points | list | 否 | - | action=thermal 时必填：归一化坐标 0–1000 整数，point 传 `[x,y]`，region 传 `[x1,y1,x2,y2]` |
 | photo_after | bool | 否 | false | action=position 时定位后是否拍照 |
 | dry_run | bool | 否 | false | 只生成计划、不读配置、不下发任何指令 |
+| progress_token | string | 否 | 工具自生成 | 本次运行的进度标识，仅允许 1–80 位字母/数字/`_`/`-`；实时进度写 `progress-<progress_token>.jsonl`，交互层传入与 step 事件 `run` 同值以便前端按运行过滤；非法值忽略并自生成 |
 
 `action=position` 时 `pan_deg` / `tilt_deg` / `zoom` 至少填一个；`action=zoom` 仅支持通道 2；`action=thermal` 时 `type` 与 `points` 必填。
 

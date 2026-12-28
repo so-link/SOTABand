@@ -168,42 +168,31 @@ async def test_failure_detail_card_default_off_and_hook_override():
 
 
 @pytest.mark.asyncio
-async def test_run_id_passed_to_run_tool_and_direct_call(monkeypatch):
+async def test_run_tool_does_not_pass_run_to_gateway():
     bus = _Bus(receipt={"status": "ok", "result": {"status": "success"}})
     agent = _agent(bus=bus)
-    await agent.run_tool("calc-square", {"n": 5}, CTX, run="r-abc")
+    await agent.run_tool("calc-square", {"n": 5}, CTX)
     assert bus.calls[0]["args"] == {"tool_id": "calc-square", "params": {"n": 5},
-                                    "confirmed": True, "run": "r-abc"}
+                                    "confirmed": True}
 
-    from core.executor.tool_executor import ToolExecutor
-
-    seen = {}
-
-    async def fake_execute(tool_id, params=None, timeout=None, code=None, *,
-                           _ticket=None, run_id=None):
-        seen.update({"tool_id": tool_id, "run_id": run_id})
-        return {"status": "success"}
-
-    monkeypatch.setattr(ToolExecutor, "execute", fake_execute)
     agent2 = _agent(direct_result={"status": "success"})
-    out = await agent2.run_tool("t", {}, CTX, run="r-def")
+    out = await agent2.run_tool("t", {}, CTX)
     assert out == {"status": "success"}
-    assert seen == {"tool_id": "t", "run_id": "r-def"}
 
 
 @pytest.mark.asyncio
-async def test_execute_and_reply_emits_run_and_passes_to_run_tool():
+async def test_execute_and_reply_emits_run_and_injects_progress_token():
     agent = _agent()
     seen = {}
 
-    async def fake_run_tool(tool_id, params, ctx=None, run=None):
+    async def fake_run_tool(tool_id, params, ctx=None):
         seen["tool_id"] = tool_id
-        seen["run"] = run
+        seen["params"] = params
         return {"status": "success", "output_format": "file", "message": "ok", "data": {}}
 
     agent.run_tool = fake_run_tool
     tool = {"id": "ptz-closed-loop-control", "name": "云台控制"}
-    events = [e async for e in agent._execute_and_reply(CTX, tool, {}, {})]
+    events = [e async for e in agent._execute_and_reply(CTX, tool, {"action": "stop"}, {})]
     steps = [e["data"] for e in events
              if e["event"] == "step" and e["data"].get("id") == "call_tool"]
     running = next(s for s in steps if s["status"] == "running")
@@ -211,5 +200,12 @@ async def test_execute_and_reply_emits_run_and_passes_to_run_tool():
     assert isinstance(run, str) and len(run) == 32
     assert running.get("tool") == "ptz-closed-loop-control"
     assert seen["tool_id"] == "ptz-closed-loop-control"
-    assert seen["run"] == run
+    assert seen["params"]["progress_token"] == run
+    assert seen["params"]["action"] == "stop"
     assert all(s.get("run") == run for s in steps)
+
+    # 非云台工具不注入 progress_token，避免未知参数拒绝
+    seen.clear()
+    other = {"id": "calc-square", "name": "计算"}
+    [e async for e in agent._execute_and_reply(CTX, other, {"n": 5}, {})]
+    assert seen["params"] == {"n": 5}

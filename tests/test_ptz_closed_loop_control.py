@@ -255,12 +255,12 @@ def test_operate_position_records_policy_elapsed_verify_and_progress(tmp_path, m
     rt = _load_rt()
     with rt.FakeGatewayServer() as server:
         user_home, _ = rt._prepare_env(tmp_path, monkeypatch, server.base_url)
-        # 平台经 SOTABAND_RUN_ID 传本次运行标识 → 进度写到独立文件
-        monkeypatch.setenv("SOTABAND_RUN_ID", "run-progress-test")
+        # 工具自有参数 progress_token 指定本次运行标识 → 进度写到独立文件
         tool = rt._load_tool(TOOL_ID)
         tool.STEP_INTERVAL_S = 0
         body = _payload(tool.execute(mode="operate", action="position",
-                                     channel=2, pan_deg=15))
+                                     channel=2, pan_deg=15,
+                                     progress_token="run-progress-test"))
         step = body["steps"][0]
         assert step["policy"]["allowed"] is True
         checks = {c["name"]: c["status"] for c in step["policy"]["checks"]}
@@ -278,14 +278,15 @@ def test_operate_position_records_policy_elapsed_verify_and_progress(tmp_path, m
         assert not (robot_dir / "progress.jsonl").exists()
 
 
-def test_progress_file_isolated_without_platform_run_id(tmp_path, monkeypatch):
-    """无平台运行标识（或标识非法）时工具自生成标识写独立进度文件。"""
+def test_progress_file_isolated_without_progress_token(tmp_path, monkeypatch):
+    """progress_token 缺失/非法或宿主残留 SOTABAND_RUN_ID 时工具自生成安全标识。"""
     rt = _load_rt()
     with rt.FakeGatewayServer() as server:
         user_home, _ = rt._prepare_env(tmp_path, monkeypatch, server.base_url)
-        monkeypatch.setenv("SOTABAND_RUN_ID", "../evil")
+        monkeypatch.setenv("SOTABAND_RUN_ID", "evil-env")
         tool = rt._load_tool(TOOL_ID)
-        _payload(tool.execute(mode="operate", action="stop", channel=2))
+        _payload(tool.execute(mode="operate", action="stop", channel=2,
+                              progress_token="../evil"))
         robot_dir = user_home / "data" / "robot"
         files = sorted(robot_dir.glob("progress-*.jsonl"))
         assert files, "应生成独立进度文件"

@@ -202,8 +202,8 @@ def runtime_env(extra: dict | None = None) -> dict:
         SOTABAND_ONBOARD_CONFIG="",
         ROBOT_GATEWAY_URL="",
         ROBOT_TOKEN="",
-        # 本次运行标识只由 ToolExecutor.execute 在显式传 run_id 时写入；
-        # 未传时清掉宿主继承值，避免工具写错进度文件。
+        # 进度运行标识已收归工具自有参数 progress_token；清掉宿主可能残留的
+        # 同名环境变量，避免工具误读写错进度文件。
         SOTABAND_RUN_ID="",
     )
     if is_onboard_mode():

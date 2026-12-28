@@ -317,30 +317,18 @@ class InteractiveAgentBase(BaseAgent):
 
     _direct_tool_warned = False
 
-    def _uses_tool_gateway(self) -> bool:
-        """是否处于工具网关模式（onboard 或显式 use_tool_gateway）。"""
-        from core.user_paths import is_onboard_mode
-        return bool(is_onboard_mode() or self.config.get("use_tool_gateway") is True)
-
     async def run_tool(self, tool_id: str, params: dict,
-                       ctx: AgentContext | None = None,
-                       run: str | None = None) -> dict:
+                       ctx: AgentContext | None = None) -> dict:
         """统一执行工具。有总线时经平台控制网关（审计点唯一），
         无总线（进程内测试/调试）退回直连 ToolExecutor 并声明豁免。
 
         网关路径以 Agent 身份直执行（run_tool + confirmed=True），不落
         对话确认卡——基类交互 Agent 没有统一确认门，写审计照常落
         chat_ops，归属本轮 ctx.user_id。
-
-        run 是本次调用的运行标识（交互层生成，随 step 事件下发前端），
-        经平台透传给工具子进程环境变量 SOTABAND_RUN_ID，用于机器人工具
-        实时进度按运行隔离。
         """
         if getattr(self, "_bus", None) is not None:
             try:
                 payload = {"tool_id": tool_id, "params": params, "confirmed": True}
-                if run:
-                    payload["run"] = run
                 receipt = await self._bus.platform_call(
                     "run_tool", payload,
                     session_id=(ctx.session_id if ctx else None) or "default",
@@ -364,13 +352,7 @@ class InteractiveAgentBase(BaseAgent):
             print(f"[agent] {self.agent_id}: 未运行在子进程模式（无总线），"
                   f"工具执行不经平台网关、不落对话审计")
         try:
-            if run and not self._uses_tool_gateway():
-                # run 标识不经 BaseAgent.call_tool 穿透：无总线且非网关模式时
-                # 直接走 ToolExecutor 子进程，与平台 run_tool 主路径一致。
-                from core.executor.tool_executor import ToolExecutor
-                result = await ToolExecutor.execute(tool_id, params, run_id=run)
-            else:
-                result = await self.call_tool(tool_id, params)
+            result = await self.call_tool(tool_id, params)
             if (isinstance(result, dict) and result.get("status") != "success"
                     and result.get("detail") is None):
                 # 与有总线路径对齐：失败时把工具返回的 data 作为 detail 带出
@@ -501,14 +483,16 @@ class InteractiveAgentBase(BaseAgent):
         """执行工具并用 LLM 汇总结果回复。"""
         tool_id = tool.get("id")
         tool_name = tool.get('name', tool_id)
-        # 本次运行标识：随 step 事件下发前端，让实时进度按运行隔离
-        # （工具侧经 SOTABAND_RUN_ID 写独立进度文件，前端轮询带 run 过滤）。
+        # 本次运行标识：随 step 事件下发前端，并以工具自有参数 progress_token
+        # 传给需要进度隔离的工具；前端按同一 run 轮询，不经平台环境变量透传。
         run = uuid.uuid4().hex
+        if tool_id == "ptz-closed-loop-control":
+            params = {**(params or {}), "progress_token": run}
 
         # 步骤 1：准备调用工具
         yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」", "status": "running", "tool": tool_id, "run": run}}
 
-        result = await self.run_tool(tool_id, params, ctx, run=run)
+        result = await self.run_tool(tool_id, params, ctx)
 
         if not isinstance(result, dict) or result.get("status") != "success":
             msg = result.get("message") if isinstance(result, dict) else "未知错误"
