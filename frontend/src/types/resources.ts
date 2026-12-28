@@ -41,6 +41,7 @@ export interface DataResource extends BaseResource {
 
 export interface ToolResource extends BaseResource {
   governance?: ToolGovernanceMeta
+  deploymentRequiresGateway?: boolean
   type: 'tool'
   category: 'builtin' | 'local' | 'model-wrapper'
   inputSpec: {
@@ -141,6 +142,7 @@ export type Trust = 'standard' | 'trusted_boundary'
 export type Isolation = 'stateless_shared' | 'per_run' | 'stateful_resident'
 
 export interface AgentGovernanceMeta {
+  uses_llm?: boolean | null
   lifecycle: 'resident' | 'on_demand'
   access_mode: 'bus' | 'http'
   decision_mode: 'rule' | 'llm' | 'hybrid'
@@ -151,6 +153,7 @@ export interface AgentGovernanceMeta {
 }
 
 export interface ToolGovernanceMeta {
+  uses_llm?: boolean | null
   execution_mode: 'one_shot' | 'worker'
   concurrency_limit: number
   side_effect: 'none' | 'idempotent' | 'non_idempotent' | 'unknown'
@@ -161,12 +164,16 @@ export interface ToolGovernanceMeta {
   max_debug_rounds: number | null
 }
 
+export function requiresGateway(v?: ToolGovernanceMeta, deployed?: boolean) {
+  return Boolean(deployed || v?.allowed_callers.length || v?.side_effect === 'non_idempotent')
+}
+
 export const agentDefaults: AgentGovernanceMeta = {
   lifecycle: 'on_demand', access_mode: 'bus', decision_mode: 'rule',
   state_isolation: 'per_run', trust_level: 'standard',
-  capabilities_required: [], allowed_http: false,
+  capabilities_required: [], allowed_http: false, uses_llm: null,
 }
 export const toolDefaults: ToolGovernanceMeta = {
   execution_mode: 'one_shot', concurrency_limit: 1, side_effect: 'unknown', retry_policy: 'never',
-  trust_level: 'standard', allowed_callers: [], requires_capabilities: [], max_debug_rounds: null,
+  trust_level: 'standard', allowed_callers: [], requires_capabilities: [], max_debug_rounds: null, uses_llm: null,
 }

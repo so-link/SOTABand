@@ -1,4 +1,5 @@
-import { toolDefaults, type ToolGovernanceMeta } from '@/types/resources'
+import { specForEditor } from '@/lib/resource-governance'
+import { requiresGateway, toolDefaults, type ToolGovernanceMeta } from '@/types/resources'
 import { ToolGovernance } from './GovernancePanel'
 import { useState, useEffect, useRef, useCallback } from 'react'
 import {
@@ -76,6 +77,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   const onCodeTabIndent = useTabIndent('    ')
 
   const [governance, setGovernance] = useState<ToolGovernanceMeta>(toolDefaults)
+  const restricted = requiresGateway(governance, tool?.deploymentRequiresGateway)
   const [specMd, setSpecMd] = useState('')
   const [code, setCode] = useState('')
   const [editedCode, setEditedCode] = useState('')
@@ -366,7 +368,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   }
 
   const runTests = async () => {
-    if (!tool || !editedCode.trim()) return
+    if (restricted || !tool || !editedCode.trim()) return
     setIsTesting(true)
     setError(null)
     setTestResults(null)
@@ -557,9 +559,9 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
   const failed = (testResults?.failed as string[]) || []
 
   // AI 辅助修改 + 自动调试
-  const handleModify = useCallback(async () => {
+  const handleModify = async () => {
     const req = modifyRequest.trim()
-    if (!req || isDebugging || !tool) return
+    if (restricted || !req || isDebugging || !tool) return
     // 调试成功后后端会把新代码就地落盘：内置资源同样要先有我的副本
     if (!(await ensurePrivateCopy())) return
     setModifyHistory(prev => [...prev, req])
@@ -611,7 +613,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
               const payload = JSON.parse(raw)
               switch (currentEvent) {
                 case 'debug_start':
-                  // 调试开始，清空旧日志
+                  setDebugStream(`本次最多调试 ${payload.max_rounds} 轮\n`)
                   break
                 case 'round_start':
                   setDebugRounds(prev => [...prev, {
@@ -671,7 +673,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
       if ((e as Error).name !== 'AbortError') setError(String(e))
       setIsDebugging(false)
     }
-  }, [modifyRequest, isDebugging, tool, editedCode, specMd, formValues, modifyHistory])
+  }
 
   const handleStopDebug = useCallback(() => {
     abortRef.current?.abort()
@@ -909,7 +911,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
         </div>
       </div>
 
-      <ToolGovernance value={governance} />
+      <ToolGovernance value={governance} restricted={restricted} />
       <div className="flex-1 min-h-0 overflow-auto p-4 relative">
         {activeTab === 'versions' && hasCode ? (
           <div className="h-full">
@@ -971,7 +973,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
                     </div>
                   )}
                   <div className="flex items-center gap-2 mt-3 shrink-0">
-                    <Button size="sm" variant="outline" onClick={runTests} disabled={isTesting || !editedCode.trim()}>
+                    <Button size="sm" variant="outline" onClick={runTests} disabled={restricted || isTesting || !editedCode.trim()}>
                       {isTesting ? <><Loader2 className="h-3 w-3 animate-spin" />测试中</> : <><Play className="h-3 w-3" />沙箱测试</>}</Button>
                     <Button size="sm" onClick={updateCode} disabled={isUpdating || !codeModified || failed.length > 0}>
                       {isUpdating ? <><Loader2 className="h-3 w-3 animate-spin" />更新中</> : <><Save className="h-3 w-3" />更新代码</>}</Button>
@@ -1050,6 +1052,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
                   {isDebugging && <Loader2 className="h-3 w-3 animate-spin text-maia-accent" />}
                 </div>
                 <div className="flex flex-col gap-1.5">
+                  {restricted && <p className="text-xs text-maia-warning">此工具需要走已授权的工具网关，工作台不能直接测试或自动调试。</p>}
                   <textarea
                     value={modifyRequest}
                     onChange={e => {
@@ -1063,7 +1066,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
                       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleModify() }
                     }}
                     placeholder={modifyHistory.length > 0 ? '继续修改建议... (Enter提交，Shift+Enter换行)' : '描述修改需求，Enter提交，Shift+Enter换行'}
-                    disabled={isDebugging}
+                    disabled={restricted || isDebugging}
                     rows={2}
                     className="w-full rounded border border-maia-border bg-maia-surface px-2 py-1.5 text-[12px] text-maia-text outline-none focus:border-maia-accent/40 disabled:opacity-50 resize-none"
                   />
@@ -1072,7 +1075,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
                       <Square className="h-3 w-3" />停止调试
                     </Button>
                   ) : (
-                    <Button size="sm" className="bg-maia-accent hover:bg-maia-accent-hover text-white h-7 text-[12px] w-full" onClick={handleModify} disabled={!modifyRequest.trim()}>
+                    <Button size="sm" className="bg-maia-accent hover:bg-maia-accent-hover text-white h-7 text-[12px] w-full" onClick={handleModify} disabled={restricted || !modifyRequest.trim()}>
                       修改
                     </Button>
                   )}
@@ -1141,7 +1144,7 @@ export function ToolDetailView({ toolId }: { toolId?: string } = {}) {
           </div>
           {activeTab === 'spec' && (<Card className="border-maia-border"><CardBody>
             <div className="flex items-center justify-between mb-2"><span className="text-[13px] font-medium text-maia-text-secondary">MD 规范文档</span><button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button></div>
-            <pre className="text-[13px] font-mono leading-[22px] text-maia-text whitespace-pre-wrap bg-maia-bg rounded p-3">{specMd || '加载中...'}</pre>
+            <pre className="text-[13px] font-mono leading-[22px] text-maia-text whitespace-pre-wrap bg-maia-bg rounded p-3">{specForEditor(specMd) || '加载中...'}</pre>
           </CardBody></Card>)}
           {activeTab === 'demand' && demandText && (<Card className="border-maia-border"><CardBody>
             <div className="flex items-center justify-between mb-2"><span className="text-[13px] font-medium text-maia-text-secondary">用户需求描述</span><button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button></div>

@@ -25,11 +25,18 @@ def _debug_exec_timeout() -> float:
     return get_debug_exec_timeout()
 
 
-def debug_round_limit(entry: dict | None, requested: int) -> int:
+def debug_round_limit(entry: dict | None, requested: int, *, draft=None) -> int:
+    """新工具可以提交草稿限制。已有条目取两者更严的值，草稿不提供任何权限。"""
     from core.resource.governance import ToolGovernanceMeta
 
-    meta = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
-    return min(requested, meta.max_debug_rounds or requested, 1 if meta.side_effect != "none" else requested)
+    limits = [draft] if draft is not None else []
+    if entry is not None or not limits:
+        limits.append(ToolGovernanceMeta.model_validate((entry or {}).get("governance", {})))
+    for meta in limits:
+        if meta.side_effect != "none":
+            return 1
+        requested = min(requested, meta.max_debug_rounds or requested)
+    return requested
 
 
 def _debug_max_rounds() -> int:
@@ -1306,7 +1313,7 @@ FINAL CHECKLIST (verify before output):
 
     # ── 自动调试 ──
 
-    async def auto_debug_stream(self, spec_md: str, code: str, test_input: dict, tool_id: str, max_rounds: int | None = None, stop_event=None):
+    async def auto_debug_stream(self, spec_md: str, code: str, test_input: dict, tool_id: str, max_rounds: int | None = None, stop_event=None, *, draft=None):
         """自动调试生成器：执行→LLM分析→改代码→再执行。
         stop_event: asyncio.Event，设置时中断调试。
         CancelledError: producer_task.cancel() 时抛出，立即退出。
@@ -1318,7 +1325,7 @@ FINAL CHECKLIST (verify before output):
 
         if max_rounds is None:
             max_rounds = _debug_max_rounds()
-        max_rounds = debug_round_limit(find_tool_entry(tool_id), max_rounds)
+        max_rounds = debug_round_limit(find_tool_entry(tool_id), max_rounds, draft=draft)
 
         current_code = code
         set_debug_running(tool_id)

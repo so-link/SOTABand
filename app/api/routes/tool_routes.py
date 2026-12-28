@@ -29,11 +29,17 @@ from app.api.schemas.tool_schemas import (
     RegisterToolRequest,
 )
 from core import user_files
+from core.executor.tool_executor import ToolExecutor
 from core.llm import providers as provider_catalog
 from core.llm.client import create_gen_llm_client
 from core.resource.builder.tool_builder import ToolCodeBuilder, stop_debug
 from core.resource.discoverer.tool_discoverer import ToolDiscoverer
-from core.resource.governance import ToolGovernanceMeta, registration, spec_updates
+from core.resource.governance import (
+    ToolGovernanceMeta,
+    ToolGovernancePatch,
+    registration,
+    spec_updates,
+)
 from core.resource.registry.tool_registry import ToolRegistry
 from core.resource.spec_outline import (
     outline_context_for_prompt,
@@ -1690,7 +1696,6 @@ async def test_tool(
             }, ensure_ascii=False)}
         return EventSourceResponse(_denied_stream())
 
-    from core.executor.tool_executor import ToolExecutor
     from core.resource.builder.tool_builder import _debug_exec_timeout
 
     queue: _asyncio.Queue = _asyncio.Queue()
@@ -1774,7 +1779,6 @@ async def check_deps(tool_id: str):
 
     import subprocess as _sp
 
-    from core.executor.tool_executor import ToolExecutor
     from core.resource import deps as _deps
 
     python_exe = ToolExecutor._get_python_exe(tool_id)
@@ -1834,6 +1838,17 @@ async def install_deps(tool_id: str, req: dict):
 
 # ── 自动调试 v2 ──
 
+def _check_direct_debug(tool_id, entry, draft=None):
+    """在生成代码或调用模型前拒绝只能由网关执行的工具。"""
+    saved = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
+    try:
+        blocked = (draft and draft.restricted) or ToolExecutor.requires_gateway(tool_id, saved)
+    except (OSError, TypeError, ValueError) as exc:
+        raise HTTPException(422, "无法核实部署或签审授权，请检查发布目录") from exc
+    if blocked:
+        raise HTTPException(403, "受限工具需要经部署授权和工具网关执行，不能直接自动调试")
+
+
 @router.post("/auto-debug")
 async def auto_debug(
     spec_md: str = Form(""),
@@ -1842,15 +1857,23 @@ async def auto_debug(
     code: str = Form(""),
     test_input_json: str = Form("{}"),
     files: Annotated[list[UploadFile] | None, File()] = None,
+    governance_json: Annotated[str | None, Form()] = None,
 ):
     """v2 自动调试：SSE 流式返回每轮执行结果和 LLM 分析。
     用户关闭 SSE 连接（前端 AbortController.abort()）时自动停止。
     """
 
+    draft = None
+    if governance_json is not None:
+        try:
+            draft = ToolGovernanceMeta.model_validate_json(governance_json)
+        except ValueError as exc:
+            raise HTTPException(422, "请检查工具副作用和调试轮次等配置") from exc
     test_input = _parse_test_input(test_input_json)
     from core.resource import paths as _paths
     if tool_id and not _paths.is_valid_resource_id(tool_id):
         raise HTTPException(400, "tool_id 非法：只允许小写字母/数字开头，及小写字母、数字、-、_")
+    _check_direct_debug(tool_id, await registry.get(tool_id) if tool_id else None, draft)
     for f in files or ():
         if f.filename:
             # 只取文件名部分，防止 ../ 穿越出上传目录
@@ -1872,7 +1895,9 @@ async def auto_debug(
 
     async def _producer():
         try:
-            async for event in builder.auto_debug_stream(spec_md, code, test_input, tool_id, stop_event=stop_event):
+            async for event in builder.auto_debug_stream(
+                spec_md, code, test_input, tool_id, stop_event=stop_event, draft=draft
+            ):
                 await queue.put(event)
         except _asyncio.CancelledError:
             stop_event.set()
@@ -2186,6 +2211,8 @@ async def remove_workspace_tool(tool_id: str):
 
 @router.get("/list")
 async def list_tools():
+    from config.settings import get_debug_max_rounds
+
     tools = await registry.list_all()
     # is_user_generated：是否为使用者在本地生成的工具。
     # registry 中的内置示例工具没有 owner 字段；用户通过编辑器生成/注册的
@@ -2193,9 +2220,16 @@ async def list_tools():
     # 「⭐ 用户本地工具」标记，而不是把所有工具都当作本地工具。
     from core.user_context import get_current_user_id
     me = get_current_user_id()
+    try:
+        gateway_tools = ToolExecutor.deployed_gateway_tools()
+    except (OSError, TypeError, ValueError):
+        logger.warning("无法读取部署或签审授权，工具列表无法预判网关限制")
+        gateway_tools = set()
     for t in tools:
         t["is_user_generated"] = bool(t.get("owner"))
-    return {"tools": tools, "current_user": me}
+        t["deployment_requires_gateway"] = t["id"] in gateway_tools
+
+    return {"tools": tools, "current_user": me, "debug_max_rounds": get_debug_max_rounds()}
 
 
 @router.get("/repository")
@@ -2942,8 +2976,10 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
     """AI 辅助修改 + 自动调试（SSE 流式）"""
     from sse_starlette.sse import EventSourceResponse
 
+    from config.settings import get_debug_max_rounds
     from core.resource.builder.tool_builder import (
         _debug_exec_timeout,
+        debug_round_limit,
         is_debug_running,
         set_debug_running,
         set_debug_stopped,
@@ -2952,6 +2988,7 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
+    _check_direct_debug(tool_id, entry)
     current_code = req.current_code or ""
     if not current_code.strip():
         current_code = registry.read_code_text(tool_id)
@@ -2960,9 +2997,7 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
 
     spec_md = req.spec_md or ""
     test_params = req.test_params or {}
-    from core.resource.builder.tool_builder import debug_round_limit
-
-    max_rounds = debug_round_limit(entry, 50)
+    max_rounds = debug_round_limit(entry, min(50, get_debug_max_rounds()))
 
     builder = ToolCodeBuilder()
     project_root = str(_Path(__file__).resolve().parent.parent.parent.parent)
@@ -3731,7 +3766,7 @@ async def pin_tool_version(tool_id: str, seq: int, req: dict):
 
 class SaveSpecRequest(BaseModel):
     """保存工具 MD 规范文档请求"""
-    governance: ToolGovernanceMeta | None = None
+    governance: ToolGovernancePatch | None = None
     spec_md: str
     # 是否随文档重算 param_meta/modes。
     # 默认 true 保持原行为；只改了说明性段落（不动输入规范表格）时传
@@ -3753,7 +3788,8 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
     if not req.spec_md.strip():
         # 旧资源可能只有注册表条目。仅更新治理元数据，保留磁盘上的文档。
         if req.governance is not None:
-            updates = spec_updates(entry.get("raw_md"), req.governance, ToolGovernanceMeta)
+            updates = spec_updates(entry.get("raw_md"), req.governance, ToolGovernanceMeta,
+                                   previous=entry.get("governance"))
             await registry.update(tool_id, updates)
             return {"saved": tool_id}
         raise HTTPException(400, "文档内容不能为空")
@@ -3766,7 +3802,8 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
     # 解析策略：确定性解析优先（界面手工编辑是高频操作，LLM 提取既慢
     # 又可能改写参数语义），仅当确定性解析拿不到参数时才走 LLM 兜底；
     # 同名参数继承旧条目的 hints，避免编辑一次默认值就把候选值弄丢。
-    updates = spec_updates(req.spec_md, req.governance or entry.get("governance"), ToolGovernanceMeta)
+    updates = spec_updates(req.spec_md, req.governance, ToolGovernanceMeta,
+                           previous=entry.get("governance"))
     param_meta: list = []
     if req.resync_params:
         param_meta, modes = await _parse_params_from_spec_async(
@@ -4084,7 +4121,6 @@ async def execute_tool(tool_id: str, req: ExecuteToolRequest):
     entry = await registry.get(tool_id)
     if not entry: raise HTTPException(404, f"Tool '{tool_id}' not found")
 
-    from core.executor.tool_executor import ToolExecutor
     result = await ToolExecutor.execute(
         tool_id=tool_id,
         params=req.params,

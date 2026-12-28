@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-19T05:38:50+00:00",
+  "generated_at": "2026-12-26T17:17:08+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 184,
+  "count": 185,
   "routes": [
     {
       "key": "GET /",
@@ -1245,6 +1245,16 @@
       ],
       "summary": "Create Scheme",
       "operation_id": "create_scheme_api_schemes_post"
+    },
+    {
+      "key": "POST /api/schemes/deployment/preview",
+      "method": "POST",
+      "path": "/api/schemes/deployment/preview",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Preview Deployment",
+      "operation_id": "preview_deployment_api_schemes_deployment_preview_post"
     },
     {
       "key": "DELETE /api/schemes/{scheme_id}",

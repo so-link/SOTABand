@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardHeader, CardBody } from '@/components/ui/card'
 import { configApi, type LLMConfig, type SupportedModel } from '@/services/api/config'
+import { useResourceStore } from '@/stores/resource-store'
 import { useAuthStore } from '@/stores/auth-store'
 
 /** 数字输入 → 提交值：空/非法返回 undefined（本次不改动），其余原样返回（含 0） */
@@ -99,7 +100,7 @@ export function SettingsView() {
     setSaveError('')
     try {
       // api_key 为空表示保留现有 key（后端会跳过 key 更新）
-      await configApi.updateLLM({
+      const savedConfig = await configApi.updateLLM({
         model,
         api_key: apiKey.trim(),
         timeout: Number(llmTimeout) || undefined,
@@ -120,6 +121,7 @@ export function SettingsView() {
         gen_model: genModel,
         gen_api_key: genApiKey.trim(),
       })
+      useResourceStore.setState({ debugMaxRounds: savedConfig.debug_max_rounds })
       setSaved(true)
       setConfig((prev) => prev ? { ...prev, model, has_api_key: true } : prev)
       setGenApiKey('')
@@ -391,15 +393,20 @@ export function SettingsView() {
                     </p>
                   </div>
                   <div>
-                    <label className="block text-[12px] text-maia-text-muted mb-1">调试最大轮数</label>
+                    <label htmlFor="debug-max-rounds" className="block text-[12px] text-maia-text-muted mb-1"
+                      title="智能体和工具自动调试的系统上限。工具还会受副作用和单独上限约束。">
+                      自动调试系统上限（轮）
+                    </label>
                     <Input
+                      id="debug-max-rounds"
                       type="number" min={1} max={100}
                       value={debugMaxRounds}
                       onChange={(e) => setDebugMaxRounds(e.target.value)}
                       className="font-mono"
                     />
                     <p className="text-[11px] text-maia-text-muted mt-1">
-                      超过即停止；环境变量 <span className="font-mono">DEBUG_MAX_ROUNDS</span>
+                      工具可单独调低。只有确认只读或计算的工具才能多轮调试。
+                      <span className="font-mono">DEBUG_MAX_ROUNDS</span>
                     </p>
                   </div>
                   <div>

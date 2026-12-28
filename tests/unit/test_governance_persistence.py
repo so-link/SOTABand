@@ -71,6 +71,37 @@ RESOURCES = [
     ("agent", agent_routes, AgentGovernanceMeta),
     ("tool", tool_routes, ToolGovernanceMeta),
 ]
+
+
+@pytest.mark.parametrize(
+    "model,old",
+    [
+        (AgentGovernanceMeta, {"decision_mode": "hybrid", "state_isolation": "stateful_resident"}),
+        (ToolGovernanceMeta, {"allowed_callers": ["a"], "max_debug_rounds": 3,
+                              "side_effect": "none", "retry_policy": "before_dispatch"}),
+    ],
+)
+def test_partial_updates_preserve_latent_controls(model, old):
+    prior = model(**old, trust_level="trusted_boundary").model_dump()
+    assert prior["uses_llm"] is None
+    patch = model(uses_llm=False)
+    expected = {**prior, "uses_llm": False}
+    updates = governance.spec_updates(STALE, patch, model, previous=prior)
+    assert updates["governance"] == expected
+    assert yaml.safe_load(updates["raw_md"].split("---")[1])["governance"] == expected
+    assert governance.registration(STALE, patch, model, {"governance": prior}) == updates
+    assert governance.registration(STALE, None, model, updates)["governance"] == expected
+    cleared = governance.spec_updates(STALE, model(uses_llm=None), model, previous=expected)
+    assert cleared["governance"] == prior
+
+
+def test_partial_retry_policy_uses_existing_side_effect():
+    patch = tool_routes.SaveSpecRequest(spec_md="", governance={"retry_policy": "before_dispatch"})
+    for effect, expected in [("none", "before_dispatch"), ("unknown", "never")]:
+        saved = governance.spec_updates("", patch.governance, ToolGovernanceMeta, previous={"side_effect": effect})
+        assert saved["governance"]["retry_policy"] == expected
+
+
 BROKEN = "---\ntitle: sample\ngovernance: [\n---\n# original"
 OBSOLETE = "---\ntitle: sample\ngovernance:\n  obsolete_field: true\n---\n# original"
 

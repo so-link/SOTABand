@@ -162,7 +162,9 @@ export function AgentEditorView() {
         )}
       </div>
 
-      {store.step !== 4 && <AgentGovernance key={store.editingAgentId ?? "new"} value={store.governance} onChange={store.setGovernance} />}
+      {store.step !== 4 && <AgentGovernance key={store.editingAgentId ?? "new"} value={store.governance}
+        webService={(store.generatedMd ? parseAgentMeta(store.generatedMd).role : store.agentRole) === 'web-service'}
+        onChange={store.setGovernance} />}
       {/* Step content */}
       <div className="flex-1 min-h-0 overflow-auto p-4 flex flex-col">
         {store.step === 1 && <Step1Description />}
@@ -625,7 +627,7 @@ function Step2Review() {
       {/* 编辑态的「正在编辑 xxx」提示与标题栏「编辑中：」重复，已去掉；
           编辑/新建统一用这句中性文案。 */}
       <p className="text-sm text-maia-text-secondary mb-4">
-        以下是 Agent 规范文档，你可以直接编辑修改。
+        在此编辑智能体规范。运行配置请在上方修改，保存时自动写入文档头。
       </p>
 
       <ReasoningPanel text={reasoningStream} active={isGenerating && !generatedMd.trim()} />

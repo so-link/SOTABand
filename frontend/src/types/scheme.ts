@@ -34,6 +34,30 @@ export interface Validation {
   errors: string[]
   warnings: string[]
 }
+export interface ServiceDeclaration {
+  service_id: string
+  agent_id: string
+  critical: boolean
+  allowed_http: boolean
+}
+export interface DeploymentView {
+  deployment_id: string
+  revision: string | null
+  configured: boolean
+  path: string | null
+  services: ServiceDeclaration[]
+}
+export interface DeploymentDraft {
+  revision: string
+  services: ServiceDeclaration[]
+  capabilities: string[]
+  scheme?: TaskScheme
+}
+export interface DeploymentReport {
+  document: Record<string, unknown>
+  errors: string[]
+  warnings: string[]
+}
 export interface SchemeRow extends Pick<
   TaskScheme,
   'scheme_id' | 'name' | 'version' | 'enabled' | 'trigger_types'

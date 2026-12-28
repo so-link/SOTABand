@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -64,6 +65,36 @@ def _cleanup_scheme(api, scheme_id: str) -> None:
     if detail.json().get("enabled"):
         api.post(f"/api/schemes/{scheme_id}/disable")
     api.delete(f"/api/schemes/{scheme_id}")
+
+
+def test_deployment_export_leaves_release_unchanged(page_factory, admin_token, admin_api):
+    page = page_factory(admin_token)
+    before = admin_api.get("/api/schemes").json()
+    page.get_by_test_id(S.open_orchestration).click()
+    page.get_by_role("button", name="部署配置", exact=True).click()
+    dialog = page.get_by_role("dialog", name="部署配置")
+    field = dialog.get_by_label("设备具备的能力")
+    dialog.get_by_text("设备具备的能力", exact=True).hover()
+    page.get_by_role("tooltip").filter(has_text="只填写设备实际具备").wait_for(timeout=3000)
+    marker = "e2e_" + uuid4().hex
+    field.fill(", ".join([*before["capabilities"], marker]))
+    export = dialog.get_by_role("button", name="导出配置")
+    assert export.is_disabled()
+    with page.expect_response(lambda r: r.url.endswith("/api/schemes/deployment/preview")) as response:
+        dialog.get_by_role("button", name="部署预检").click()
+    report = response.value.json()
+    assert response.value.status == 200 and marker in report["document"]["capabilities"]
+    if report["errors"]:
+        dialog.get_by_text("方案与草稿不匹配").wait_for()
+        assert export.is_disabled()
+    else:
+        with page.expect_download() as downloaded:
+            export.click()
+        assert downloaded.value.suggested_filename == "deployment.json"
+        assert json.loads(downloaded.value.path().read_text(encoding="utf8")) == report["document"]
+    field.fill("")
+    assert export.is_disabled()
+    assert admin_api.get("/api/schemes").json()["deployment"] == before["deployment"]
 
 
 def test_orchestration_scheme_ui_flow(page, api):

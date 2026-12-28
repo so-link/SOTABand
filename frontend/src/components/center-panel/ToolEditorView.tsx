@@ -1,4 +1,5 @@
-import { ToolGovernance } from './GovernancePanel'
+import { requiresGateway } from '@/types/resources'
+import { DebugSettings, ToolGovernance } from './GovernancePanel'
 import { useState, useEffect, useRef, useCallback, type KeyboardEvent } from 'react'
 import { Highlight, themes } from 'prism-react-renderer'
 import { createPortal } from 'react-dom'
@@ -129,6 +130,7 @@ function PartSaveButton({ part, label = '保存本步' }: { part: 'step1' | 'spe
 
 export function ToolEditorView() {
   const store = useToolEditorStore()
+  const gateway = useResourceStore(s => s.toolResources.find(t => t.id === store.editingToolId)?.deploymentRequiresGateway)
   const setActiveView = useUIStore((s) => s.setActiveView)
   const selectedResource = useResourceStore((s) => s.selectedResource)
   // 代码相对基线是否被手工改动：决定「同步代码改动到文档」是否可用
@@ -238,6 +240,7 @@ export function ToolEditorView() {
 
       {store.step !== 4 && <ToolGovernance
         value={store.governance}
+        restricted={requiresGateway(store.governance, gateway)}
         onChange={store.setGovernance}
       />}
       <div className="flex-1 min-h-0 overflow-auto p-4">
@@ -1120,7 +1123,7 @@ function Step2() {
       {/* 编辑态的「正在编辑 xxx」提示与标题栏「编辑中：」重复，已去掉；
           编辑/新建统一用这句中性文案。 */}
       <p className="text-sm text-maia-text-secondary mb-3">
-        以下是工具规范文档，你可以直接编辑修改。
+        在此编辑工具规范。执行配置请在上方修改，保存时自动写入文档头。
       </p>
 
       <ReasoningPanel text={reasoningStream} active={isGenerating && !genStatus} />
@@ -1220,7 +1223,11 @@ function Step2() {
 function Step3() {
   const { generatedCode, params, modes, selectedMode, setSelectedMode, testInputs, testOutput, registerTool, runTest, stopTest, autoDebug, stopAutoDebug,
           setStep, isGenerating, isTesting, isAutoDebugging, error, debugRounds, debugStream, setTestInput,
-          setGeneratedCode, baselineCode, stopGeneration, reasoningStream, governanceDirty, editingToolId } = useToolEditorStore()
+          setGeneratedCode, baselineCode, stopGeneration, reasoningStream, governanceDirty, editingToolId,
+          governance, setGovernance } = useToolEditorStore()
+  const systemLimit = useResourceStore(s => s.debugMaxRounds)
+  const gateway = useResourceStore(s => s.toolResources.find(t => t.id === editingToolId)?.deploymentRequiresGateway)
+  const restricted = requiresGateway(governance, gateway)
   const pendingConfig = Boolean(editingToolId && governanceDirty)
   const logEndRef = useRef<HTMLDivElement>(null)
   const fileInputRefs = useRef<Map<string, HTMLInputElement>>(new Map())
@@ -1447,19 +1454,22 @@ function Step3() {
               {!testOutput && !isTesting && !isAutoDebugging && <div className="text-[12px] text-maia-text-muted mt-2">填写测试参数后运行</div>}
               {isTesting && <div className="flex items-center gap-1.5 mt-2 text-[13px] text-maia-accent"><Loader2 className="h-3 w-3 animate-spin" />测试中...</div>}
 
+              <fieldset disabled={isTesting || isAutoDebugging}>
+                <DebugSettings blocked={restricted} value={governance} onChange={setGovernance} systemLimit={systemLimit} pending={pendingConfig} />
+              </fieldset>
               {/* 按钮 */}
               <div className="flex gap-1.5 mt-2">
                 {isTesting ? (
                   <Button variant="danger" size="sm" className="flex-1" onClick={stopTest}><XCircle className="h-3.5 w-3.5" /> 停止测试</Button>
                 ) : (
-                  <Button variant="outline" size="sm" className="flex-1" onClick={handleRunTest} disabled={isTesting || isAutoDebugging}>
+                  <Button variant="outline" size="sm" className="flex-1" onClick={handleRunTest} disabled={isTesting || isAutoDebugging || restricted}>
                     <Play className="h-3.5 w-3.5" /> 运行测试
                   </Button>
                 )}
                 {isAutoDebugging ? (
                   <Button variant="danger" size="sm" onClick={stopAutoDebug}><XCircle className="h-3.5 w-3.5" /> 停止调试</Button>
                 ) : (
-                  <Button size="sm" onClick={handleAutoDebug} disabled={isTesting || isAutoDebugging || pendingConfig}
+                  <Button size="sm" onClick={handleAutoDebug} disabled={isTesting || isAutoDebugging || pendingConfig || restricted}
                     title={pendingConfig ? '请先保存执行配置' : undefined}
                     className="bg-amber-600 hover:bg-amber-700"><Rocket className="h-3.5 w-3.5" /> 自动调试
                   </Button>
@@ -1565,44 +1575,6 @@ function Step4() {
         </Button>
         <Button onClick={() => reset()}><Wrench className="h-3.5 w-3.5" />创建新工具</Button>
       </div>
-    </div>
-  )
-}
-
-
-// ─ 测试输入/输出详情 ─
-
-// @ts-expect-error - reserved for future use
-function TestDetail({ detail }: { detail?: Record<string, unknown> }) {
-  if (!detail) return null
-  const input = detail.input as Record<string, unknown> | undefined
-  const output = detail.output as Record<string, unknown> | undefined
-  const error = detail.error as string | undefined
-
-  return (
-    <div className="mt-3 space-y-2">
-      {input && (
-        <div>
-          <div className="text-[12px] text-maia-text-muted mb-0.5 uppercase">测试输入</div>
-          <pre className="rounded border border-maia-border bg-maia-bg px-2 py-1.5 text-[13px] font-mono leading-[22px] max-h-[80px] overflow-auto whitespace-pre-wrap">
-            {JSON.stringify(input, null, 2)}
-          </pre>
-        </div>
-      )}
-      {output && (
-        <div>
-          <div className="text-[12px] text-maia-success mb-0.5 uppercase">执行输出</div>
-          <pre className="rounded border border-emerald-200 bg-emerald-50/50 px-2 py-1.5 text-[13px] font-mono leading-[22px] max-h-[120px] overflow-auto whitespace-pre-wrap">
-            {typeof output === 'string' ? output : JSON.stringify(output, null, 2)}
-          </pre>
-        </div>
-      )}
-      {error && (
-        <div>
-          <div className="text-[12px] text-maia-danger mb-0.5 uppercase">错误</div>
-          <pre className="rounded border border-maia-danger/30 bg-maia-danger-bg px-2 py-1.5 text-[12px] font-mono max-h-[80px] overflow-auto whitespace-pre-wrap">{error}</pre>
-        </div>
-      )}
     </div>
   )
 }

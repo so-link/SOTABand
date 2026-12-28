@@ -36,6 +36,22 @@ def test_scheme_management(api):
         assert api.delete(path).ok
 
 
+def test_deployment_preview(admin_api):
+    listing = admin_api.get("/api/schemes").json()
+    deployment = listing["deployment"]
+    assert deployment["revision"]
+    response = admin_api.post("/api/schemes/deployment/preview", json_body={
+        "revision": deployment["revision"],
+        "capabilities": listing["capabilities"],
+        "services": deployment["services"],
+    })
+    assert response.ok, response.text
+    report = response.json()
+    assert report["document"]["capabilities"] == listing["capabilities"]
+    assert isinstance(report["warnings"], list) and isinstance(report["errors"], list)
+    assert admin_api.get("/api/schemes").json()["deployment"] == deployment
+
+
 def test_run_monitor(admin_api):
     base = "/api/runs"
     missing = base + "/e2e_" + uuid4().hex

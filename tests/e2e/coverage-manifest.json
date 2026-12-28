@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-19T05:38:50+00:00",
+  "generated_at": "2026-12-26T17:17:08+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -1411,6 +1411,16 @@
       "reason": "",
       "method": "POST",
       "path": "/api/schemes",
+      "tags": [
+        "schemes"
+      ]
+    },
+    "POST /api/schemes/deployment/preview": {
+      "mode": "ui-action",
+      "spec": "test_21_workbench_ui.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/schemes/deployment/preview",
       "tags": [
         "schemes"
       ]

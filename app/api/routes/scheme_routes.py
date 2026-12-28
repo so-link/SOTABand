@@ -1,19 +1,23 @@
 """研发台的方案目录按身份隔离。草稿可不完整，所有启用途径共用校验。"""
 
+import hashlib
 from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, HTTPException
 from filelock import FileLock, Timeout
+from pydantic import BaseModel, ConfigDict, StrictBool
 
-from app.api.deps import require_login
+from app.api.deps import current_role, require_login, require_superuser
 from config.settings import settings
 from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta
 from core.resource.registry.agent_registry import AgentRegistry
 from core.resource.registry.tool_registry import ToolRegistry
-from core.runtime.deployment import load_deployment
+from core.runtime.deployment import Deployment, Identifier, load_deployment
+from core.runtime.release import valid_release_resource_id
+from core.scheme.deployment_check import WorkbenchValidator
 from core.scheme.models import TaskScheme
 from core.scheme.store import SchemeStore
-from core.scheme.validator import SchemeValidator
+from core.security.trusted_boundary import load_manifests
 from core.user_paths import current_uid, user_home
 
 router = APIRouter(dependencies=[Depends(require_login)])
@@ -41,14 +45,23 @@ def lookup(items, sid):
     return items[sid]
 
 
-async def validator():
+def current_deployment():
     try:
-        deployment = load_deployment(settings.runtime.release_root)
+        return load_deployment(settings.runtime.release_root)
     except (ValueError, OSError) as exc:
         raise HTTPException(422, "部署配置无效") from exc
+
+
+async def validator(deployment=None):
+    deployment = deployment or current_deployment()
+    try:
+        manifests = load_manifests(settings.runtime.release_root)
+    except (ValueError, OSError, TypeError):
+        # 无效签审由发布加载器拒绝，工作台仍可查看和修正方案。
+        manifests = None
     agents = await AgentRegistry().list_all(current_uid())
     tools = await ToolRegistry().list_all()
-    return SchemeValidator(
+    return WorkbenchValidator(
         {
             r["id"]: AgentGovernanceMeta.model_validate(r["governance"])
             for r in agents
@@ -59,8 +72,9 @@ async def validator():
             for r in tools
             if r.get("status", "active") == "active"
         },
-        deployment.capabilities,
-        deployment.services,
+        deployment,
+        {r["id"] for r in agents if r.get("role") == "web-service"},
+        manifests,
     )
 
 
@@ -68,7 +82,7 @@ def check(item, items, guard):
     candidate = item.model_copy(update={"enabled": True})
     others = [s for _, s in items.values() if s.enabled and s.scheme_id != item.scheme_id]
     errors = list(guard.issues([*others, candidate]))
-    warnings = []
+    warnings = list(dict.fromkeys(guard.notes(candidate)))
     return {"valid": not errors, "errors": errors, "warnings": warnings}
 
 
@@ -94,6 +108,91 @@ def persist(item, items, guard, existing=None):
     return item
 
 
+class ServiceDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    service_id: Identifier
+    agent_id: Identifier
+    critical: StrictBool
+    allowed_http: StrictBool
+
+
+class DeploymentDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: str
+    capabilities: list[Identifier]
+    services: list[ServiceDraft]
+    scheme: TaskScheme | None = None
+
+
+def revision(deployment):
+    return hashlib.sha256(deployment.model_dump_json(exclude_unset=True).encode()).hexdigest()
+
+
+def deployment_view(guard):
+    deployment = guard.deployment
+    admin = current_role() == "admin"
+    return {
+        "deployment_id": deployment.deployment_id,
+        "revision": revision(deployment) if admin else None,
+        "configured": (settings.runtime.release_root / "deployment.json").is_file(),
+        "path": str(settings.runtime.release_root / "deployment.json") if admin else None,
+        "services": [
+            s.model_dump(exclude={"allowed_tools"})
+            for s in deployment.services
+            if admin or s.agent_id in guard.agents
+        ],
+    }
+
+
+@router.post("/deployment/preview", dependencies=[Depends(require_superuser)])
+async def preview_deployment(draft: DeploymentDraft):
+    """预检并生成部署文件，原有权限由服务器合并，不写发布目录。"""
+    base = current_deployment()
+    if revision(base) != draft.revision:
+        raise HTTPException(409, "部署文件已变化，请刷新方案后重新编辑")
+    if len({s.service_id for s in draft.services}) != len(draft.services):
+        raise HTTPException(422, "常驻服务 ID 不能重复")
+    if len({s.agent_id for s in draft.services}) != len(draft.services):
+        raise HTTPException(422, "同一个智能体只能登记一次常驻服务")
+    previous = {s.service_id: s for s in base.services}
+    removed = previous.keys() - {s.service_id for s in draft.services}
+    if any(previous[sid].allowed_tools for sid in removed):
+        raise HTTPException(422, "被移除的服务仍有后台工具权限，请先由部署方核对并清理")
+    services = []
+    for row in draft.services:
+        if not valid_release_resource_id(row.agent_id):
+            raise HTTPException(422, f"智能体 {row.agent_id} 不能作为板端服务发布")
+        old = previous.get(row.service_id)
+        if old and old.agent_id != row.agent_id:
+            raise HTTPException(422, "已有服务 ID 不能转给其他智能体，请使用新 ID")
+        # 编辑可见字段时保留后台工具权限。删除带独立授权的服务需先处理依赖。
+        service = old.model_dump(exclude_unset=True) if old else {}
+        services.append({**service, **row.model_dump()})
+    try:
+        deployment = Deployment.model_validate(
+            {
+                **base.model_dump(exclude_unset=True),
+                "services": services,
+                "capabilities": draft.capabilities,
+            }
+        )
+    except ValueError as exc:
+        raise HTTPException(422, "设备能力重复或被移除的服务仍被授权规则引用") from exc
+
+    guard = await validator(deployment)
+    schemes = {s.scheme_id: s for _, s in catalog().values() if s.enabled}
+    if draft.scheme:
+        schemes[draft.scheme.scheme_id] = draft.scheme.model_copy(update={"enabled": True})
+    notes = list(guard.service_notes(schemes))
+    for scheme in schemes.values():
+        notes.extend(f"{scheme.scheme_id} · {note}" for note in guard.notes(scheme))
+    return {
+        "document": deployment.model_dump(exclude_unset=True),
+        "errors": list(guard.issues(schemes.values())),
+        "warnings": list(dict.fromkeys(notes)),
+    }
+
+
 @router.get("")
 async def list_schemes():
     items = catalog()
@@ -113,6 +212,7 @@ async def list_schemes():
             for _, s in items.values()
         ],
         "capabilities": sorted(guard.capabilities),
+        "deployment": deployment_view(guard),
     }
 
 

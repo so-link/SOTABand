@@ -183,6 +183,20 @@ def test_auto_debug_stream_has_round_events(client, monkeypatch, fake_llm):
     assert flow[-1] in ("done", "error"), f"事件流未收敛: {flow}"
 
 
+def test_auto_debug_applies_unregistered_tool_limits(client, monkeypatch, fake_llm):
+    routes = _tool_routes()
+    S.patch_llm(monkeypatch, routes, fake_llm)
+    S.patch_sandbox(monkeypatch, routes)
+    monkeypatch.setenv("DEBUG_MAX_ROUNDS", "7")
+    events = S.read_sse(client, "POST", "/api/tool/auto-debug", data={
+        "tool_id": "unregistered-compute",
+        "spec_md": S.TOOL_SPEC_MD,
+        "code": S.TOOL_CODE,
+        "governance_json": '{"side_effect":"none","max_debug_rounds":3}',
+    })
+    assert events[0][0] == "debug_start" and events[0][1]["max_rounds"] == 3
+
+
 def test_auto_debug_stop_requires_tool_id(client):
     resp = client.post("/api/tool/auto-debug/stop", json={})
     assert resp.status_code == 400, resp.text

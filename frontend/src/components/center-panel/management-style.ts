@@ -7,4 +7,3 @@ export const primary =
 export const chip =
   'inline-flex items-center rounded border border-current/15 bg-current/5 px-1.5 py-0.5 text-[11px] leading-tight'
 export const grid = 'grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(155px,100%),1fr))]'
-export const isolation = ['per_run', 'stateless_shared', 'stateful_resident'] as const

@@ -361,12 +361,13 @@ export const toolApi = {
     return res.json() as Promise<{ file_path: string; file_name: string }>
   },
 
-  async autoDebug(specMd: string, code: string, testInputs: Record<string, string>, files: File[] | undefined, onEvent: (type: string, data: Record<string, unknown>) => void, signal?: AbortSignal, editingToolId?: string | null) {
+  async autoDebug(specMd: string, code: string, testInputs: Record<string, string>, files: File[] | undefined, onEvent: (type: string, data: Record<string, unknown>) => void, signal?: AbortSignal, editingToolId?: string | null, governance?: ToolGovernanceMeta) {
     const { toolId: parsedId, toolName } = extractIdName(specMd)
     const toolId = editingToolId || parsedId
     const form = new FormData()
     form.append('spec_md', specMd); form.append('tool_id', toolId); form.append('tool_name', toolName)
     form.append('code', code); form.append('test_input_json', JSON.stringify(testInputs))
+    if (governance) form.append('governance_json', JSON.stringify(governance))
     if (files) files.forEach((f) => form.append('files', f))
 
     const res = await fetch(`${BASE_URL}/api/tool/auto-debug`, { method: 'POST', body: form, signal })
@@ -423,7 +424,7 @@ export const toolApi = {
   async list() {
     const res = await fetch(`${BASE_URL}/api/tool/list`)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    return res.json() as Promise<{ tools: Array<Record<string, unknown>> }>
+    return res.json() as Promise<{ tools: Array<Record<string, unknown>>; debug_max_rounds?: number }>
   },
 
   /** 导出工具的下载地址（配合 <a download> 使用；多用户模式追加 auth_token） */
@@ -582,7 +583,7 @@ export const toolApi = {
    * @param resyncParams 是否让后端随文档重算 param_meta/modes。
    *   改了输入规范表格时传 true（默认）；只动说明性段落传 false，
    *   避免后端把参数元数据重算一遍（解析不到时会走 LLM 提取，等于偷改语义）。 */
-  async saveSpec(toolId: string, specMd: string, resyncParams = true, governance?: ToolGovernanceMeta): Promise<{ saved: string }> {
+  async saveSpec(toolId: string, specMd: string, resyncParams = true, governance?: Partial<ToolGovernanceMeta>): Promise<{ saved: string }> {
     const res = await fetch(`${BASE_URL}/api/tool/${encodeURIComponent(toolId)}/save-spec`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ spec_md: specMd, resync_params: resyncParams, governance }),

@@ -5,7 +5,7 @@ import re
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +15,8 @@ Isolation = Literal["stateless_shared", "per_run", "stateful_resident"]
 class Governance(BaseModel):
     model_config = ConfigDict(extra="forbid")
     trust_level: Literal["standard", "trusted_boundary"] = "standard"
+    # 作者备注。旧版 decision_mode 可能来自默认值，不能据此推断是否调用模型。
+    uses_llm: StrictBool | None = None
 
 
 class AgentGovernanceMeta(Governance):
@@ -26,7 +28,9 @@ class AgentGovernanceMeta(Governance):
     allowed_http: bool = False
 
 
-class ToolGovernanceMeta(Governance):
+class ToolGovernancePatch(Governance):
+    """请求可以只提交部分属性。跨字段限制在合并历史值后执行。"""
+
     execution_mode: Literal["one_shot", "worker"] = "one_shot"
     concurrency_limit: int = Field(default=1, ge=1, strict=True)
     side_effect: Literal["none", "idempotent", "non_idempotent", "unknown"] = "unknown"
@@ -35,11 +39,17 @@ class ToolGovernanceMeta(Governance):
     requires_capabilities: list[str] = []
     max_debug_rounds: int | None = Field(default=None, ge=1, strict=True)
 
+
+class ToolGovernanceMeta(ToolGovernancePatch):
     @model_validator(mode="after")
     def enforce(self):
-        if self.side_effect not in ("none", "idempotent"):
+        if self.side_effect not in ("none", "idempotent") and self.retry_policy != "never":
             self.retry_policy = "never"
         return self
+
+    @property
+    def restricted(self) -> bool:
+        return bool(self.allowed_callers) or self.side_effect == "non_idempotent"
 
 
 _HEADER = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", re.MULTILINE | re.DOTALL)
@@ -58,20 +68,20 @@ def _render_spec(md, meta):
     return md[: header.start(1)] + body + md[header.end(1) :]
 
 
-def normalize(resource, model, *, partial=False):
+def normalize(resource, model, *, partial=False, previous=None):
     """两处声明都须合法，同时存在时以显式字段为准。"""
     resource = dict(resource)
     md = resource.get("raw_md") or ""
     header = _HEADER.match(md)
     value = resource.pop("governance", None)
-    meta = model.model_validate(value) if value is not None else None
+    meta = merge_governance(previous, value, model) if value is not None else None
     if header:
         for field in _FIELD.finditer(header[1]):
             data = yaml.safe_load(field[0])
             if not isinstance(data, dict) or "governance" not in data:
                 raise ValueError("invalid governance declaration")
             if data["governance"] is not None:
-                declared = model.model_validate(data["governance"])
+                declared = merge_governance(previous, data["governance"], model)
                 if meta is None:
                     meta = declared
     if meta is None:
@@ -84,8 +94,19 @@ def normalize(resource, model, *, partial=False):
     return resource
 
 
-def spec_updates(raw_md, governance, model):
+def merge_governance(previous, patch, model):
+    """按实际提交的键更新，避免旧客户端或精简表单清掉已有权限限制。"""
+    if patch is None:
+        return previous
+    fields = patch.model_dump(exclude_unset=True) if isinstance(patch, BaseModel) else patch
+    if previous and isinstance(fields, dict):
+        fields = {**previous, **fields}
+    return model.model_validate(fields)
+
+
+def spec_updates(raw_md, governance, model, *, previous=None):
     """编辑正文时用已验证的治理值覆盖旧文档中的声明。"""
+    governance = merge_governance(previous, governance, model)
     if governance is None:
         return normalize({"raw_md": raw_md}, model, partial=True)
     meta = model.model_validate(governance)
@@ -150,7 +171,10 @@ def visible_entries(entries, model):
 
 def registration(raw_md, explicit, model, previous=None):
     """旧版编辑器未提交治理字段时，保留已有治理约束。"""
-    data = normalize({"raw_md": raw_md, "governance": explicit}, model, partial=True)
-    if "governance" not in data and previous and previous.get("governance") != model().model_dump():
-        data = normalize({"raw_md": raw_md, "governance": previous.get("governance")}, model)
+    prior = (previous or {}).get("governance")
+    data = normalize(
+        {"raw_md": raw_md, "governance": explicit}, model, partial=True, previous=prior
+    )
+    if "governance" not in data and prior and prior != model().model_dump():
+        data = normalize({"raw_md": raw_md, "governance": prior}, model)
     return data

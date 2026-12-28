@@ -1,9 +1,18 @@
-import type { SchemeRow, TaskScheme, Validation } from '@/types/scheme'
+import type {
+  DeploymentDraft,
+  DeploymentReport,
+  DeploymentView,
+  SchemeRow,
+  TaskScheme,
+  Validation,
+} from '@/types/scheme'
 import { request } from './management'
 
 const path = (id: string) => 'schemes/' + encodeURIComponent(id)
 export const schemeApi = {
-  list: () => request<{ schemes: SchemeRow[]; capabilities: string[] }>('schemes'),
+  list: () =>
+    request<{ schemes: SchemeRow[]; capabilities: string[]; deployment: DeploymentView }>('schemes'),
+  preview: (draft: DeploymentDraft) => request<DeploymentReport>('schemes/deployment/preview', 'POST', draft),
   get: (id: string) => request<TaskScheme>(path(id)),
   save: (s: TaskScheme, create: boolean) =>
     request<TaskScheme>(create ? 'schemes' : path(s.scheme_id), create ? 'POST' : 'PUT', s),

@@ -18,6 +18,12 @@ from core.security.review import block_violations, review_code
 from core.security.trusted_boundary import load_manifests
 
 
+def valid_release_resource_id(rid: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]+", rid)) and rid not in {
+        "interactive-agent", "interactive_agent"
+    }
+
+
 @dataclass(frozen=True)
 class Release:
     release_id: str
@@ -49,7 +55,7 @@ class Release:
             protected_tools={
                 tid
                 for tid, t in self.tools.items()
-                if t.allowed_callers or t.side_effect == "non_idempotent"
+                if t.restricted
             },
         )
 
@@ -113,11 +119,7 @@ class LocalWorkspaceReleaseLoader:
                 rid = row.get("id")
                 if rid not in allowed or row.get("status", "active") != "active":
                     continue
-                if (
-                    rid in result
-                    or not re.fullmatch(r"[A-Za-z0-9_-]+", rid)
-                    or rid in {"interactive-agent", "interactive_agent"}
-                ):
+                if rid in result or not valid_release_resource_id(rid):
                     raise ValueError(f"invalid or duplicate resource {rid}")
                 folder = directory / "implementations" / rid
                 path = folder / f"{kind}.py"
@@ -150,7 +152,8 @@ class LocalWorkspaceReleaseLoader:
                 hashes[kind, rid] = hashlib.sha256(data).hexdigest()
                 content[f"{kind}:{rid}"] = [
                     row,
-                    meta.model_dump(),
+                    # 未填写的新备注不改变既有发布的内容摘要。
+                    meta.model_dump(exclude={"uses_llm"} if meta.uses_llm is None else set()),
                     hashes[kind, rid],
                     manifest.model_dump() if manifest else None,
                 ]

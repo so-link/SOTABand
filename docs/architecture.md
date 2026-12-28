@@ -166,7 +166,7 @@
 
 ### 4.11 方案、Run 与常驻服务
 
-工作台使用 `/api/schemes` 装配和校验方案。无头宿主由 `python -m app.onboard` 启动，加载启用方案与部署声明的服务。旧任务包、领域策略包和内置边界实现已经移除。特定业务规则由平台外的应用维护。
+工作台使用 `/api/schemes` 装配和校验方案。管理员可在“方案装配 → 部署配置”中预检并导出部署草稿，工作台不会写入发布目录。字段说明和生效条件见[工具与智能体配置优化记录](运行与治理配置优化记录.md)。无头宿主由 `python -m app.onboard` 启动，加载启用方案与部署声明的服务。旧任务包、领域策略包和内置边界实现已经移除。特定业务规则由平台外的应用维护。
 
 | 模块 | 职责 |
 |---|---|
@@ -181,7 +181,7 @@
 
 - 宿主公开 `GET /onboard/health` 与 `GET /onboard/ready` 探针。带 `X-Onboard-Ops-Token` 可调用 `GET /onboard/status`、`POST /onboard/trigger`（`event_id`、`event_type`、`payload`）与 `POST /onboard/runs/{run_id}/cancel`。状态包含 `active_runs` 列表和 `max_active_runs`。可用 `--no-ops-http` 关闭 HTTP。
 - 工作台在 `/api/runs` 下提供总览、列表、详情和审计四个 GET 接口。默认只读当前用户的库。管理员显式配置运行目录后可查看宿主数据，经超级用户验证的 `POST /api/runs/{run_id}/cancel` 由后端携令牌转发给在线宿主。
-- 取消先禁止派发，再清理进程。重启后未完成的 Run 标为 `INTERRUPTED`，未确认操作按未知处理。新库独立建表，不读取、迁移或删除旧库。工作台的 184 个 OpenAPI 操作中有 136 个应覆盖，独立宿主的运维接口由平台集成测试验证。
+- 取消先禁止派发，再清理进程。重启后未完成的 Run 标为 `INTERRUPTED`，未确认操作按未知处理。新库独立建表，不读取、迁移或删除旧库。工作台的 185 个 OpenAPI 操作中有 137 个应覆盖，独立宿主的运维接口由平台集成测试验证。
 
 ## 五、资源层六空间
 

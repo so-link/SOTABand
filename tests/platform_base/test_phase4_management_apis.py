@@ -67,11 +67,9 @@ async def test_scheme_lifecycle(client):
     assert (await client.post(url, json=s)).json() == s
     assert (await client.post(url, json=s)).status_code == 409
     assert (await client.get(url + "/s")).json() == s
-    assert (await client.post(url + "/s/validate")).json() == {
-        "valid": True,
-        "errors": [],
-        "warnings": [],
-    }
+    report = (await client.post(url + "/s/validate")).json()
+    assert report["valid"] and not report["errors"]
+    assert any("compute" in v and "tool_acl" in v for v in report["warnings"])
     s["version"] = "2"
     assert (await client.put(url + "/s", json=s)).json() == s
     assert (await client.post(url + "/s/enable")).json()["enabled"]
@@ -131,10 +129,107 @@ async def test_auth_and_isolation(client, monkeypatch):
         assert (await client.post(path, json={})).status_code == 401
     user = create_user("member4", "testPass-12345")
     client.headers["Authorization"] = "Bearer " + issue_token(user)
-    assert (await client.get("/api/schemes")).json()["schemes"] == []
+    listing = (await client.get("/api/schemes")).json()
+    assert listing["schemes"] == [] and listing["deployment"]["revision"] is None
+    assert listing["deployment"]["path"] is None
+    assert (await client.post("/api/schemes/deployment/preview", json={})).status_code == 403
     assert (await client.delete("/api/schemes/s")).status_code == 404
     assert (await client.post("/api/schemes", json=draft())).is_success
     assert (await client.post("/api/runs/m/cancel")).status_code == 403
+
+
+async def test_deployment_preview_preserves_authorizations(client):
+    path = settings.runtime.release_root / "deployment.json"
+    service = {"service_id": "permanent", "agent_id": "worker"}
+    base = {
+        "services": [{**service, "allowed_tools": ["compute"]}],
+        "tool_acl": [{"tool_id": "compute", "allowed_services": ["permanent"], "scope": "service"}],
+        "runtime_permissions": [
+            {"service_id": "permanent", "operations": ["run.start"], "schemes": ["s"]}
+        ],
+        "api_permissions": {"services": {"permanent": ["recognize"]}},
+    }
+    path.write_text(json.dumps(base))
+    view = (await client.get("/api/schemes")).json()["deployment"]
+    assert "allowed_tools" not in view["services"][0]
+    assert view["path"] == str(path)
+    row = {**view["services"][0], "critical": True}
+    payload = {"revision": view["revision"], "capabilities": ["cpu"], "services": [row]}
+    url = "/api/schemes/deployment/preview"
+    result = (await client.post(url, json=payload)).json()
+    assert not result["errors"]
+    doc = result["document"]
+    assert doc["services"] == [{**row, "allowed_tools": ["compute"]}]
+    for key in ("api_permissions", "runtime_permissions", "tool_acl"):
+        assert base[key] == doc[key]
+        assert (await client.post(url, json={**payload, key: []})).status_code == 422
+    for services in (
+        [],
+        [row, row],
+        [row, {**row, "service_id": "another"}],
+        [{**row, "agent_id": "entry"}],
+        [{**row, "allowed_tools": []}],
+        [{**row, "agent_id": "interactive-agent", "service_id": "other"}, row],
+    ):
+        assert (await client.post(url, json={**payload, "services": services})).status_code == 422
+    assert path.read_text() == json.dumps(base)
+    path.write_text("{}")
+    assert (await client.post(url, json=payload)).status_code == 409
+
+
+async def test_deployment_preview_effective_services_and_devices(client):
+    url = "/api/schemes"
+    meta = {"lifecycle": "resident", "access_mode": "http", "allowed_http": True}
+    saved = await client.post(
+        "/api/agent/worker/save-spec", json={"spec_md": "", "governance": meta}
+    )
+    assert saved.is_success
+    s = draft()
+    assert (await client.post(url, json=s)).is_success
+    assert (await client.post(url + "/s/enable")).is_success
+    view = (await client.get(url)).json()["deployment"]
+    payload = {"revision": view["revision"], "capabilities": [], "services": []}
+    preview = url + "/deployment/preview"
+    result = (await client.post(preview, json=payload)).json()
+    assert "ACTION_UNSUPPORTED" in str(result["errors"])
+    assert "要求常驻" in str(result["warnings"]) and "不一致" in str(result["warnings"])
+    row = {"service_id": "svc", "agent_id": "worker", "critical": False, "allowed_http": True}
+    payload.update(capabilities=["cpu"], services=[row], scheme={**s, "infra_deps": ["svc"]})
+    result = (await client.post(preview, json=payload)).json()
+    assert not result["errors"]
+    assert "要求常驻" not in str(result["warnings"])
+    assert "HTTP 服务签审" in str(result["warnings"])
+    assert (await client.get(url + "/s")).json()["infra_deps"] == []
+    assert (await client.get(url)).json()["deployment"] == view
+
+
+async def test_restricted_debug_refused_before_generation(client):
+    url = "/api/tool/auto-debug"
+    for policy, expected in [
+        ({"max_debug_rounds": 0}, 422),
+        ({"side_effect": "non_idempotent"}, 403),
+        ({"allowed_callers": ["worker"]}, 403),
+    ]:
+        assert (
+            await client.post(url, data={"governance_json": json.dumps(policy)})
+        ).status_code == expected
+    override = {"tool_id": "compute", "governance_json": '{"side_effect":"none"}'}
+    assert (await client.post(url, data=override)).status_code == 403
+    assert (
+        await client.post("/api/tool/compute/modify-and-debug", json={"request": "test"})
+    ).status_code == 403
+    manifest = [
+        {
+            "resource_kind": "tool",
+            "resource_id": "compute",
+            "sha256": "0" * 64,
+            "approved_permissions": ["restricted"],
+        }
+    ]
+    (settings.runtime.release_root / "trusted_boundaries.json").write_text(json.dumps(manifest))
+    listing = (await client.get("/api/tool/list")).json()
+    assert listing["debug_max_rounds"] >= 1
+    assert next(t for t in listing["tools"] if t["id"] == "compute")["deployment_requires_gateway"]
 
 
 async def test_empty_runtime(client):

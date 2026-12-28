@@ -12,6 +12,7 @@ from core.agent.base import AgentSpec, BaseAgent
 from core.agent.tool_runtime import ToolRuntime
 from core.executor.tool_executor import ToolExecutor
 from core.resource.builder.tool_builder import ToolCodeBuilder, debug_round_limit
+from core.resource.governance import ToolGovernanceMeta
 from core.resource.registry import tool_registry
 
 
@@ -116,6 +117,17 @@ async def test_debug_limit(debug, monkeypatch, meta, limit):
 
     monkeypatch.setattr(builder, "_auto_debug_loop", rounds)
     assert [n async for n in builder.auto_debug_stream("", "", {}, "dev", 10)] == [limit]
+
+
+def test_draft_debug_cannot_raise_existing_limit():
+    draft = ToolGovernanceMeta(side_effect="none", max_debug_rounds=5)
+    assert debug_round_limit(None, 9) == 1
+    assert debug_round_limit(None, 9, draft=draft) == 5
+    assert debug_round_limit(None, 3, draft=draft) == 3
+    assert debug_round_limit({"governance": {}}, 9, draft=draft) == 1
+    entry = {"governance": {"side_effect": "none", "max_debug_rounds": 2}}
+    assert debug_round_limit(entry, 9, draft=draft) == 2
+    assert debug_round_limit(entry, 9, draft=ToolGovernanceMeta(side_effect="idempotent")) == 1
 
 
 @pytest.mark.parametrize("stage", ["before_write", "drain", "bad_result"])

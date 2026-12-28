@@ -93,6 +93,7 @@ UI_ROUTES: dict[str, tuple[str, str]] = {
     "GET /api/runs/{run_id}/audit": ("ui-consume", "test_21_workbench_ui.py"),
     "GET /api/schemes": ("ui-consume", "test_21_workbench_ui.py"),
     "POST /api/schemes": ("ui-action", "test_21_workbench_ui.py"),
+    "POST /api/schemes/deployment/preview": ("ui-action", "test_21_workbench_ui.py"),
     "DELETE /api/schemes/{scheme_id}": ("ui-action", "test_21_workbench_ui.py"),
     "GET /api/schemes/{scheme_id}": ("ui-consume", "test_21_workbench_ui.py"),
     "PUT /api/schemes/{scheme_id}": ("ui-action", "test_21_workbench_ui.py"),

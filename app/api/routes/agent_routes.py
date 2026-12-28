@@ -876,12 +876,14 @@ async def save_agent_spec(agent_id: str, req: SaveSpecRequest):
     if not req.spec_md.strip():
         # 旧资源可能只有注册表条目。仅更新治理元数据，保留磁盘上的文档。
         if req.governance is not None:
-            updates = spec_updates(entry.get("raw_md"), req.governance, AgentGovernanceMeta)
+            updates = spec_updates(entry.get("raw_md"), req.governance, AgentGovernanceMeta,
+                                   previous=entry.get("governance"))
             await registry.update(agent_id, updates)
             return {"saved": agent_id}
         raise HTTPException(400, "文档内容不能为空")
 
-    updates = spec_updates(req.spec_md, req.governance or entry.get("governance"), AgentGovernanceMeta)
+    updates = spec_updates(req.spec_md, req.governance, AgentGovernanceMeta,
+                           previous=entry.get("governance"))
     await registry.update(agent_id, updates)
     # 优先写回原位置（内置资源就地更新）；不存在则写私有目录
     spec_path = _locate_agent_spec_path(agent_id) or (registry._get_spec_dir() / f"{agent_id}.md")

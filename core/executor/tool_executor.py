@@ -76,17 +76,22 @@ class ToolExecutor:
         }
 
     @staticmethod
-    def requires_gateway(tool_id, meta):
+    def deployed_gateway_tools() -> set[str]:
+        """只包含发布方的约束，与工具作者的声明分开。"""
         from core.runtime.deployment import load_deployment
         from core.security.trusted_boundary import load_manifests
 
         root = _settings.runtime.release_root
-        if meta.allowed_callers or meta.side_effect == "non_idempotent":
-            return True
-        if any(acl.tool_id == tool_id for acl in load_deployment(root).tool_acl):
-            return True
-        approval = load_manifests(root).get(("tool", tool_id))
-        return bool(approval and "restricted" in approval.approved_permissions)
+        ids = {acl.tool_id for acl in load_deployment(root).tool_acl}
+        ids.update(
+            m.resource_id for m in load_manifests(root).values()
+            if m.resource_kind == "tool" and "restricted" in m.approved_permissions
+        )
+        return ids
+
+    @classmethod
+    def requires_gateway(cls, tool_id, meta):
+        return meta.restricted or tool_id in cls.deployed_gateway_tools()
 
     @classmethod
     def _registry_gate(cls, tool_id, code):
