@@ -134,8 +134,8 @@ def _capability_need(capability: str, params: dict):
     参数合法性不是门的职责：这里只看能明确对应到哪个通道 / 扩展的字段，
     识别不了就跳过能力预检，交给后面的参数校验给出参数类错误。
     """
-    # None 与动作适配 actions.py 的默认值语义保持一致（channel 默认 2、camera_channel 默认 1），
-    # 避免「actions 按默认 2 放行而 policy 因 None 跳过能力预检」的缝隙；显式非法值（如 0）仍跳过交参数校验。
+    # None 与 actions.py 的默认值语义保持一致（channel 默认 2、camera_channel 默认 1），
+    # 避免「actions 按默认 2 放行而 policy 因 None 跳过能力预检」；显式非法值仍交参数校验。
     if capability == "channel":
         raw_ch = params.get("channel")
         ch = 2 if raw_ch is None else _as_int(raw_ch)
@@ -323,8 +323,10 @@ def guard(tool_id: str, params: dict | None, ctx: dict | None) -> Decision:
             checks.append({"name": "capability", "status": "pass",
                            "detail": "设备已声明所需能力"})
     else:
-        checks.append({"name": "capability", "status": "not_applicable",
-                       "detail": "该级别不预检能力" if spec.risk != "SAFE" else "安全停止不预检能力"})
+        cap_detail = (
+            "该级别不预检能力" if spec.risk != "SAFE" else "安全停止不预检能力"
+        )
+        checks.append({"name": "capability", "status": "not_applicable", "detail": cap_detail})
 
     if spec.risk == "R1":
         estop = _estop_state(ctx)
@@ -342,7 +344,9 @@ def guard(tool_id: str, params: dict | None, ctx: dict | None) -> Decision:
             checks.append({"name": "estop", "status": "unknown",
                            "detail": "当前无急停状态数据源，按未知处理，不阻塞"})
     else:
-        checks.append({"name": "estop", "status": "not_applicable",
-                       "detail": "只读查询不检查" if spec.risk == "R0" else "安全停止不受急停状态限制"})
+        estop_detail = (
+            "只读查询不检查" if spec.risk == "R0" else "安全停止不受急停状态限制"
+        )
+        checks.append({"name": "estop", "status": "not_applicable", "detail": estop_detail})
 
     return Decision(True, checks, None)

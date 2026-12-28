@@ -275,11 +275,13 @@ class LocalGateway:
         def _port(p):
             return p.port or (443 if p.scheme.lower() == "https" else 80)
 
+        def _origin(p):
+            return (p.scheme.lower(), (p.hostname or "").lower(), _port(p))
+
         same_origin = (
             parsed.scheme.lower() in ("http", "https")
             and not parsed.username and not parsed.password
-            and (parsed.scheme.lower(), (parsed.hostname or "").lower(), _port(parsed))
-            == (base_parsed.scheme.lower(), (base_parsed.hostname or "").lower(), _port(base_parsed))
+            and _origin(parsed) == _origin(base_parsed)
         )
         if not same_origin:
             raise GatewayError("下载地址不是网关同源地址，已拒绝", retryable=False)

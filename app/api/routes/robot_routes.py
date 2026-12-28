@@ -1,7 +1,8 @@
 """机器人动作适配：只读调试接口（运行进度、按请求编号查结果与审计）。
 
 数据来源：
-- 进度：<用户目录>/data/robot/progress-<run>.jsonl（每次运行独立文件，工具运行期间追加，只含动作/阶段/数值）
+- 进度：<用户目录>/data/robot/progress-<run>.jsonl（每次运行独立文件，工具运行期间追加，
+  只含动作/阶段/数值）
 - 历史与审计：<用户目录>/data/robot/adapter.db（requests / tool_results / audit），只读查询
 路径统一由 core/user_paths.py 的 robot_data_dir / robot_db_path 提供；
 数据库表结构出处为 resources/tools/_robot/store.py（tests/test_robot_routes.py 校验一致）。

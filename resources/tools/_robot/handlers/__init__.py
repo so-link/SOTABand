@@ -8,8 +8,10 @@
 """
 from __future__ import annotations
 
-from .. import actions, caps as caps_mod, envelope, policy, result
+from .. import actions, envelope, policy, result
+from .. import caps as caps_mod
 from . import observe, ptz
+
 HANDLERS = {
     "robot_capabilities_get": observe.capabilities,
     "video_streams_get": observe.streams,

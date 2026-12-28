@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+
 # TRADEOFF: 保持标准库 sqlite3 直连，不 import core.user_db 连接池 |
 # 降低: _robot 工具独立 venv 零平台依赖、可单独加载 | 增加: 无 pysqlite3 回退，依赖宿主 sqlite3 |
 # 触发重构条件: 目标发行版缺标准库 sqlite3 扩展或平台把驱动统一变成硬门禁时
@@ -94,7 +95,7 @@ class Store:
         当前为首版 schema，无需迁移；后续新增列必须在这里按 PRAGMA table_info
         检查缺列后 ALTER TABLE 补列。
         """
-        return None
+        return
 
     # ── 请求与结果 ──────────────────────────────────────
 

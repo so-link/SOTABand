@@ -18,7 +18,9 @@ RULES = {
     "photo_capture": {"evidence": ("gateway", "server"), "poll_ms": 1000, "budget_ms": 25000},
     # HM §10.2：单次测温最终 command_result 的 evidence=gateway，温度值由
     # request_id 关联的 vendor_event / 遥测测量项携带，不把最终回执冒充 telemetry。
-    "thermal_measure_once": {"evidence": ("gateway", "server"), "poll_ms": 1000, "budget_ms": 25000},
+    "thermal_measure_once": {
+        "evidence": ("gateway", "server"), "poll_ms": 1000, "budget_ms": 25000,
+    },
 }
 DEFAULT_RULE = {"evidence": ("gateway",), "poll_ms": 1000, "budget_ms": 25000}
 
@@ -30,7 +32,7 @@ class CompletionRule:
     budget_ms: int
 
     @classmethod
-    def for_tool(cls, tool: str) -> "CompletionRule":
+    def for_tool(cls, tool: str) -> CompletionRule:
         raw = RULES.get(tool, DEFAULT_RULE)
         return cls(frozenset(raw["evidence"]), raw["poll_ms"], raw["budget_ms"])
 

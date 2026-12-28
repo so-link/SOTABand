@@ -25,9 +25,7 @@ def build(*, tool: str, request_id: str, mission_id: str, step_id: str,
     missing_code = not outcome.get("code")
     if outcome.get("code"):
         code = outcome.get("code")
-    elif receipt is None:
-        code = "TIMEOUT"
-    elif phase == "TIMEOUT":
+    elif receipt is None or phase == "TIMEOUT":
         code = "TIMEOUT"
     else:
         # 缺 code 不冒充 OK（包括 phase=SUCCEEDED 的异常回执）：按 INTERNAL_ERROR 处理，

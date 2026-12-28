@@ -304,7 +304,11 @@ def pose_from_status(snapshot: dict) -> dict:
         if isinstance(source_time, (int, float)) and not isinstance(source_time, bool) \
                 and 0 < source_time < 10 ** 11:
             source_time = source_time * 1000
-    if isinstance(source_time, bool) or not isinstance(source_time, (int, float)) or not math.isfinite(source_time):
+    if (
+        isinstance(source_time, bool)
+        or not isinstance(source_time, (int, float))
+        or not math.isfinite(source_time)
+    ):
         source_time = None
 
     return {
@@ -336,7 +340,11 @@ def normalize_pose(raw) -> dict | None:
         x = y = z = yaw = 0.0
     map_id = raw.get("map_id", raw.get("mapId"))
     source_time = raw.get("source_time")
-    if isinstance(source_time, bool) or not isinstance(source_time, (int, float)) or not math.isfinite(source_time):
+    if (
+        isinstance(source_time, bool)
+        or not isinstance(source_time, (int, float))
+        or not math.isfinite(source_time)
+    ):
         source_time = None
     return {
         "x": 0.0 if x is None else x,

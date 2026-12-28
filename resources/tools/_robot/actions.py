@@ -169,7 +169,7 @@ def _to_int(value, name: str, default: int | None = None) -> int:
         return value
     if isinstance(value, str):
         text = value.strip()
-        body = text[1:] if text.startswith("-") else text
+        body = text.removeprefix("-")
         if body.isascii() and body.isdigit():
             return int(text)
     raise ParamError(f"参数 {name} 必须是整数", field=name, value=value,

@@ -125,7 +125,7 @@ def _to_int(value, name: str, default: int | None = None) -> int:
         return value
     if isinstance(value, str):
         text = value.strip()
-        body = text[1:] if text.startswith("-") else text
+        body = text.removeprefix("-")
         if body.isascii() and body.isdigit():
             return int(text)
     raise ValueError(f"参数 {name} 必须是整数")
@@ -164,7 +164,8 @@ def _delta(target: dict, actual: dict | None) -> dict:
         if want is None or got is None:
             out[axis] = None
         elif axis == "p":
-            # p 为 0–360 圆周角：与 caps.within_tolerance 一致输出最短有符号角差（如 359.9→0 为 +0.1）
+            # p 为 0–360 圆周角：与 caps.within_tolerance 一致输出最短有符号角差
+            # （如 359.9→0 为 +0.1）
             out[axis] = round(((float(got) - float(want) + 180.0) % 360.0) - 180.0, 4)
         else:
             out[axis] = round(float(got) - float(want), 4)
@@ -580,11 +581,12 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
             return {"request_id": rid, "reused": False, "receipt": norm,
                     "warnings": warnings, "thermal_stats": stats,
                     "thermal_stats_source": "vendor_event"}
-        if norm and _is_final(norm):
-            if tool != "thermal_measure_once" or stats is not None or _is_failure(norm):
-                _emit_receipt_phase(ctx, norm)
-                return {"request_id": rid, "reused": False, "receipt": norm,
-                        "warnings": warnings, "thermal_stats": stats}
+        if norm and _is_final(norm) and (
+            tool != "thermal_measure_once" or stats is not None or _is_failure(norm)
+        ):
+            _emit_receipt_phase(ctx, norm)
+            return {"request_id": rid, "reused": False, "receipt": norm,
+                    "warnings": warnings, "thermal_stats": stats}
         receipt, late_stats = _poll_terminal(
             gw, rid, rule, ctx, deadline=deadline,
             thermal=(tool == "thermal_measure_once"),
@@ -836,10 +838,11 @@ def position(params: dict, ctx: dict) -> dict:
                 samples.append(sample)
             settled = bool(quality.get("status") == "LIVE" and fresh
                            and caps_mod.within_tolerance(reported, target_view))
+            cur_txt = _xyz_text(reported) if reported else "未读到"
             progress.emit(
                 ctx,
                 f"第 {polls} 次读遥测：{'已到位' if settled else '等待到位'}"
-                f"（当前 {_xyz_text(reported) if reported else '未读到'}，目标 {_xyz_text(target_view)}）",
+                f"（当前 {cur_txt}，目标 {_xyz_text(target_view)}）",
             )
             if settled:
                 break
@@ -1237,7 +1240,10 @@ def center(params: dict, ctx: dict) -> dict:
                 first_sample = reported
                 first_recv = recv if recv is not None else "sample-1"
             elif recv != first_recv and caps_mod.within_tolerance(reported, first_sample):
-                matches_home = home_target is None or caps_mod.within_tolerance(reported, home_target)
+                matches_home = (
+                    home_target is None
+                    or caps_mod.within_tolerance(reported, home_target)
+                )
                 if matches_home:
                     settled = True
                     progress.emit(
