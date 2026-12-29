@@ -1,3 +1,8 @@
+import type { ResourceContract } from '@/types/graph'
+import { InputFields } from './SchemeRunDialog'
+import { initialValues, readFields } from '@/types/graph'
+import { ContractSummary } from './ContractSummary'
+import { useContract } from '@/hooks/use-contract'
 import { requiresGateway } from '@/types/resources'
 import { DebugSettings, ToolGovernance } from './GovernancePanel'
 import { useState, useEffect, useRef, useCallback, type KeyboardEvent } from 'react'
@@ -130,6 +135,7 @@ function PartSaveButton({ part, label = '保存本步' }: { part: 'step1' | 'spe
 
 export function ToolEditorView() {
   const store = useToolEditorStore()
+  const preview = useContract('tool', store.generatedMd)
   const gateway = useResourceStore(s => s.toolResources.find(t => t.id === store.editingToolId)?.deploymentRequiresGateway)
   const setActiveView = useUIStore((s) => s.setActiveView)
   const selectedResource = useResourceStore((s) => s.selectedResource)
@@ -238,6 +244,7 @@ export function ToolEditorView() {
         )}
       </div>
 
+      {store.step !== 4 && <ContractSummary {...preview} />}
       {store.step !== 4 && <ToolGovernance
         value={store.governance}
         restricted={requiresGateway(store.governance, gateway)}
@@ -246,7 +253,7 @@ export function ToolEditorView() {
       <div className="flex-1 min-h-0 overflow-auto p-4">
         {store.step === 1 && <Step1 />}
         {store.step === 2 && <Step2 />}
-        {store.step === 3 && <Step3 />}
+        {store.step === 3 && <Step3 contract={preview.contract} />}
         {store.step === 4 && <Step4 />}
       </div>
     </div>
@@ -1220,7 +1227,14 @@ function Step2() {
   )
 }
 
-function Step3() {
+function Step3({ contract }: { contract: ResourceContract | null }) {
+  const [selectedEntry, setEntry] = useState('')
+  const [portValues, setPortValues] = useState<Record<string,string>>({})
+  const [inputError, setInputError] = useState('')
+  const entries = contract?.protocol_mode === 'ports' ? contract.entries : undefined
+  const entry = entries?.[selectedEntry] ? selectedEntry : Object.keys(entries ?? {})[0]
+  const fields = entries?.[entry]?.fields ?? {}
+  const values = { ...initialValues(fields), ...portValues }
   const { generatedCode, params, modes, selectedMode, setSelectedMode, testInputs, testOutput, registerTool, runTest, stopTest, autoDebug, stopAutoDebug,
           setStep, isGenerating, isTesting, isAutoDebugging, error, debugRounds, debugStream, setTestInput,
           setGeneratedCode, baselineCode, stopGeneration, reasoningStream, governanceDirty, editingToolId,
@@ -1278,7 +1292,12 @@ function Step3() {
 
   const handleRunTest = () => {
     const files = uploadedFiles.size > 0 ? Array.from(uploadedFiles.values()) : undefined
-    runTest(files)
+    if (entries) {
+      try {
+        setInputError('')
+        void runTest(undefined, entry, readFields(fields, values))
+      } catch (err) { setInputError(String(err)) }
+    } else void runTest(files)
   }
 
   const handleAutoDebug = () => {
@@ -1375,7 +1394,17 @@ function Step3() {
             </div>
             <div className="flex-1 min-h-0 overflow-auto">
               {/* 模式选择（多模式工具） */}
-              {modes.length > 0 && (
+              {entries && <div className="space-y-2 mb-3 text-xs">
+                <label>入口端口
+                  <select className="block w-full border border-maia-border bg-maia-surface p-1" value={entry}
+                    onChange={e => { setEntry(e.target.value); setPortValues({}); setInputError('') }}>
+                    {Object.keys(entries).map(key => <option key={key}>{key}</option>)}
+                  </select>
+                </label>
+                <InputFields fields={fields} values={values} change={setPortValues} />
+                {inputError && <p className="text-maia-danger">{inputError}</p>}
+              </div>}
+              {!entries && modes.length > 0 && (
                 <div className="mb-2">
                   <div className="text-[12px] text-maia-text-muted uppercase font-semibold mb-1">模式</div>
                   <div className="relative">
@@ -1394,7 +1423,7 @@ function Step3() {
               )}
 
               {/* 测试输入表单 */}
-              {params.length > 0 && (
+              {!entries && params.length > 0 && (
                 <div className="mb-2 space-y-2">
                   <div className="text-[12px] text-maia-text-muted uppercase font-semibold">测试参数</div>
                   {params.filter((p) => !selectedMode || !p.mode || p.mode === selectedMode).map((p) => (

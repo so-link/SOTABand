@@ -58,6 +58,10 @@ class RunContext(TypedDict, total=False):
     request_id: str
     parent_call_id: str
     deadline_ms: int
+    execution_profile: str
+    activation_id: str
+    node_id: str
+    execution_output_dir: str
 
 
     req_id: str
@@ -65,6 +69,8 @@ class RunContext(TypedDict, total=False):
 
 
 PROTOCOL_VERSION = 1
+FRAME_NODE_EXECUTE = "node_execute"
+FRAME_NODE_REPLY = "node_reply"
 FRAME_AGENT_READY = "agent_ready"
 FRAME_CANCEL_SCOPE = "cancel_scope"
 FRAME_CANCEL_ACK = "cancel_ack"
@@ -96,7 +102,7 @@ BUS_FRAME_TYPES = frozenset({
     FRAME_PLATFORM_CALL, FRAME_PLATFORM_CALL_RESPONSE,
     FRAME_API_DENIED, FRAME_WORKSPACE_AUDIT, FRAME_AGENT_READY, FRAME_CANCEL_SCOPE, FRAME_CANCEL_ACK,
     FRAME_RUN_RESET, FRAME_RUN_RESET_ACK, FRAME_TOOL_GATEWAY_CALL,
-    FRAME_TOOL_GATEWAY_RESPONSE,
+    FRAME_TOOL_GATEWAY_RESPONSE, FRAME_NODE_EXECUTE, FRAME_NODE_REPLY,
 })
 
 

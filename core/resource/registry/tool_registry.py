@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 from core.resource import paths
-from core.resource.governance import ToolGovernanceMeta, normalize, visible_entries
+from core.resource.governance import ToolGovernanceMeta, normalize, synced_spec, visible_entries
 from core.resource.json_store import write_json_atomic
 from core.resource.registry.registry_base import BaseRegistry
 from core.user_context import VISIBILITY_PUBLIC, get_current_user_id, is_visible_to
@@ -267,6 +267,8 @@ class ToolRegistry(BaseRegistry):
 
     async def register(self, resource: dict) -> str:
         tool_id = resource.get("id", f"tool-{int(time.time())}")
+        if resource.get("contract") is not None and "raw_md" not in resource:
+            resource = {**resource, "raw_md": ""}
         resource = normalize(resource, ToolGovernanceMeta)
         entry = {
             "governance": resource["governance"],
@@ -293,6 +295,9 @@ class ToolRegistry(BaseRegistry):
             "visibility": VISIBILITY_PUBLIC,
         }
 
+        if resource.get("contract"):
+            entry["contract"] = resource["contract"]
+        impl_dir = self._get_impl_dir() / tool_id
         with _WRITE_LOCK:
             data = self._read_private()
             existing = [i for i, e in enumerate(data) if e["id"] == tool_id]
@@ -300,21 +305,14 @@ class ToolRegistry(BaseRegistry):
                 data[existing[0]] = entry
             else:
                 data.append(entry)
-            self._write(data)
-
-        # 保存 MD 规范文档（中文内容，Windows 默认 GBK，必须显式 utf-8）
-        if "raw_md" in resource:
-            spec_path = self._get_def_dir() / f"{tool_id}.md"
-            spec_path.parent.mkdir(parents=True, exist_ok=True)
-            spec_path.write_text(resource["raw_md"], encoding="utf-8")
+            with synced_spec(impl_dir, entry, resource):
+                self._write(data)
 
         # 保存代码
         if resource.get("code", "").strip():
             impl_dir = self._get_impl_dir() / tool_id
             impl_dir.mkdir(parents=True, exist_ok=True)
             (impl_dir / "tool.py").write_text(resource["code"], encoding="utf-8")
-            if "raw_md" in resource:
-                (impl_dir / "spec.md").write_text(resource["raw_md"], encoding="utf-8")
             # 保存测试数据
             if resource.get("test_data"):
                 tests_dir = impl_dir / "tests"
@@ -398,19 +396,17 @@ class ToolRegistry(BaseRegistry):
         updates = normalize(updates, ToolGovernanceMeta, partial=True)
         with _WRITE_LOCK:
             data = self._read_private()
-            for e in data:
-                if e["id"] == tool_id:
-                    e.update(updates)
-                    self._write(data)
+            entry = next((e for e in data if e["id"] == tool_id), None)
+            if entry is None:
+                entry = next((e for e in self._read() if e["id"] == tool_id), None)
+                if entry is None:
                     return
-            base = next((e for e in self._read() if e["id"] == tool_id), None)
-            if base is None:
-                return  # 工具不存在，不创建空条目
-            forked = dict(base)
-            forked.pop("source", None)  # 派生字段不落盘（命中的根是运行时算出的）
-            forked.update(updates)
-            data.append(forked)
-            self._write(data)
+                entry.pop("source", None)
+                data.append(entry)
+            impl_dir = self._get_impl_dir() / tool_id
+            with synced_spec(impl_dir, entry, updates):
+                entry.update(updates)
+                self._write(data)
 
     def bump_usage_count(self, tool_id: str) -> None:
         """工具被使用一次：计数 +1（同步方法，供执行器调用）。

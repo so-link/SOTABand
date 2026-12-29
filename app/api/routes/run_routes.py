@@ -13,9 +13,11 @@ from app.api.routes.scheme_routes import store
 from config.settings import settings
 from core.auth import superuser_password_configured
 from core.observability.run_audit import RunAuditStore
+from core.run.store import RunStore
+from core.runtime.workbench_manager import workbench_runtime
 from core.scheme.store import SchemeStore
 from core.user_db import sqlite3
-from core.user_paths import user_home
+from core.user_paths import current_uid, user_home
 
 router = APIRouter(dependencies=[Depends(require_login)])
 Page = Annotated[int, Query(ge=1)]
@@ -93,7 +95,11 @@ async def ops(method, path, **options):
 
 @router.get("/runtime-overview")
 async def runtime_overview():
-    live = await ops("GET", "status") or {}
+    live = (
+        (await ops("GET", "status") or {})
+        if board_mode()
+        else await workbench_runtime.status(current_uid())
+    )
     enabled = live.get("enabled_scheme_count")
     if enabled is None:
         schemes = (
@@ -108,6 +114,7 @@ async def runtime_overview():
         "max_active_runs": live.get("max_active_runs", 1),
         "enabled_scheme_count": enabled,
         "source": "onboard" if board_mode() else "workbench",
+        "can_stop": not board_mode() and bool(live.get("active_runs")),
         "can_cancel": bool(
             board_mode()
             and host.get("alive")
@@ -143,19 +150,19 @@ async def list_runs(
             page,
             page_size,
         )
+        for row in rows:
+            if "graph" in row.get("metadata", {}):
+                row["metadata"].pop("graph")
+                row["metadata"]["schema_version"] = 2
+                row.pop("result", None)
         return {"runs": rows, "total": total, "page": page, "page_size": page_size}
 
 
 @router.get("/{run_id}")
 async def run_detail(run_id: str):
     with snapshot() as db:
-        row = (
-            db.execute("SELECT body FROM runs WHERE run_id=?", (run_id,)).fetchone() if db else None
-        )
-        if not row:
-            raise HTTPException(404, "任务不存在")
         return {
-            "run": json.loads(row[0]),
+            "run": read_run(db, run_id),
             **{
                 table: [
                     json.loads(r[0])
@@ -209,3 +216,42 @@ async def cancel_run(run_id: str):
     if not result or not result.get("dispatch_blocked"):
         return {"accepted": False, "code": (result or {}).get("code", "CANCEL_UNCONFIRMED")}
     return result
+
+
+def read_run(db, run_id):
+    row = db.execute("SELECT body FROM runs WHERE run_id=?", (run_id,)).fetchone() if db else None
+    if not row:
+        raise HTTPException(404, "任务不存在")
+    return json.loads(row[0])
+
+
+@router.get("/{run_id}/graph")
+async def run_graph(run_id: str):
+    with snapshot() as db:
+        run = read_run(db, run_id)
+        graph = run["metadata"].get("graph")
+        if graph is None:
+            raise HTTPException(404, "任务无图快照")
+        return {
+            "run_id": run_id,
+            "graph": graph,
+            "phase": run["phase"],
+            **RunStore.read_graph(db, run_id),
+        }
+
+
+@router.get("/{run_id}/result")
+async def run_result(run_id: str):
+    with snapshot() as db:
+        run = read_run(db, run_id)
+        return {
+            k: run.get(k)
+            for k in ("run_id", "phase", "result", "termination_reason", "result_summary")
+        }
+
+
+@router.post("/{run_id}/stop")
+async def stop_run(run_id: str):
+    if board_mode():
+        raise HTTPException(403, "无头任务请使用运维取消接口")
+    return await workbench_runtime.stop(current_uid(), run_id)

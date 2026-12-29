@@ -14,19 +14,22 @@ from core.resource.governance import set_active_release
 from core.run.manager import RunManager
 from core.run.store import RunStore
 from core.runtime.access_control import Principal, RunBinding
+from core.runtime.graph_executor import GraphNodeExecutor
+from core.runtime.graph_scheduler import GraphScheduler
 from core.runtime.release import LocalWorkspaceReleaseLoader
 from core.runtime.supervisor import RuntimeSupervisor
 from core.scheme.matcher import SchemeMatcher
-from core.scheme.models import TaskScheme
+from core.scheme.models import AnyScheme, GraphScheme
 
 
 @dataclass
 class Participants:
-    scheme: TaskScheme
+    scheme: AnyScheme
     dependencies: dict[str, Principal]
     bindings: dict[str, RunBinding] = field(default_factory=dict)
     requests: dict[str, str] = field(default_factory=dict)
     job: asyncio.Task | None = None
+    graph: GraphNodeExecutor | None = None
 
 
 class DefaultOnboardRuntimeHost:
@@ -37,6 +40,7 @@ class DefaultOnboardRuntimeHost:
         self.supervisor = RuntimeSupervisor(runtime.runtime_dir, factory)
         self.manager = self.audit = self.store = self.release = self.monitor = None
         self.participants: dict[str, Participants] = {}
+        self.graph_jobs = set()
         self.services = {}
         self.accepting = False
 
@@ -93,6 +97,12 @@ class DefaultOnboardRuntimeHost:
             return False
 
     def _live(self, group):
+        if group.graph and any(
+            self.factory._instances.get(rec.instance_id) is not rec
+            or not self.factory.is_running(rec.instance_id)
+            for rec in group.graph.instances.values()
+        ):
+            return False
         return all(self._current(p) for p in group.dependencies.values()) and all(
             self._current(b.principal) for b in group.bindings.values()
         )
@@ -189,6 +199,20 @@ class DefaultOnboardRuntimeHost:
             return await self.cancel(rid, params.get("reason", "CANCELLED"))
         return (self.manager.active_runs.get(rid) or self.store.get(rid)).model_dump()
 
+    def result(self, run_id):
+        run = self.store.get(run_id)
+        if run is None:
+            return None
+        return run.model_dump(
+            include={
+                "run_id",
+                "phase",
+                "result",
+                "termination_reason",
+                "result_summary",
+            }
+        )
+
     async def cancel(self, run_id, reason="CANCELLED"):
         return self.manager.cancel_run(run_id, reason)
 
@@ -203,6 +227,8 @@ class DefaultOnboardRuntimeHost:
         if not match.allowed:
             return {"accepted": False, "code": match.code}
         s = match.scheme
+        if isinstance(s, GraphScheme):
+            return self._trigger_graph(s, event, source)
         deps = {
             aid: self._principal(aid)
             for aid, service in self.services.items()
@@ -225,6 +251,74 @@ class DefaultOnboardRuntimeHost:
             group = self.participants[rid] = Participants(s, deps)
             group.job = asyncio.create_task(self._run(rid, group, event))
         return result
+
+    def _trigger_graph(self, scheme, event, source):
+        plan = self.release.plans[scheme.scheme_id]
+        deps = {
+            aid: self._principal(aid)
+            for aid, service in self.services.items()
+            if service.critical
+            or service.service_id in scheme.infra_deps
+            or source == "service:" + service.service_id
+            or aid in plan.required_agents
+        }
+        executor = GraphNodeExecutor(
+            plan,
+            self.factory,
+            self.gateway,
+            tool_contracts=self.release.tool_contracts,
+        )
+        result = self.manager.start_run(
+            **event,
+            trigger_source=source,
+            initiator=source,
+            release_id=self.release.release_id,
+            scheme_id=scheme.scheme_id,
+            scheme_version=scheme.version,
+            timeout_ms=scheme.execution_limits.timeout_ms,
+            metadata={"graph": scheme.model_dump(mode="json")},
+        )
+        if result["code"] != "CREATED":
+            return result
+        rid = result["run_id"]
+        group = self.participants[rid] = Participants(scheme, deps, graph=executor)
+
+        async def execute(activation):
+            if not self._valid(rid):
+                self.manager.cancel_run(rid, "PROCESS_EXIT")
+                raise RuntimeError("PROCESS_EXIT")
+            return await executor(activation)
+
+        async def cleanup(run_id):
+            # A restarted service must never receive a reset for the old generation.
+            async def reset(rec):
+                aid = rec.agent_id
+                if self.factory._instances.get(aid) is not rec or not self._current(deps[aid]):
+                    return
+                try:
+                    if (await self.factory.run_reset(aid, run_id, timeout=2)).get("ok"):
+                        self.audit.record("run_reset", run_id, actor=aid)
+                        return
+                except Exception:
+                    logging.getLogger(__name__).exception("Reset failed: %s", aid)
+                self.audit.record("instance_isolated", run_id, actor=aid)
+                if self.factory._instances.get(aid) is rec:
+                    await self.factory.stop(aid, graceful_timeout=1, expected=rec)
+
+            await executor.close(run_id, reset_resident=reset)
+
+        scheduler = GraphScheduler(plan, self.manager, execute, cleanup=cleanup)
+        group.job = asyncio.create_task(self._run_graph(scheduler, rid, event["payload"]))
+        self.graph_jobs.add(group.job)
+        group.job.add_done_callback(self.graph_jobs.discard)
+        return result
+
+    async def _run_graph(self, scheduler, rid, payload):
+        try:
+            await scheduler.run(rid, payload)
+        except Exception:
+            logging.getLogger(__name__).exception("Graph run failed %s", rid)
+            self.manager.finish(rid, succeeded=False, summary="GRAPH_FAILED")
 
     async def _run(self, rid, g, event):
         s = g.scheme
@@ -372,6 +466,11 @@ class DefaultOnboardRuntimeHost:
 
     async def _cleanup(self, rid):
         g = self.participants[rid]
+        if g.graph:
+            # GraphScheduler already drained its tasks and process adapter. Its
+            # own job awaits this manager transition and cannot be joined here.
+            self.participants.pop(rid)
+            return
         if g.job and not g.job.done():
             g.job.cancel()
             # The job can itself be waiting for a child cancellation acknowledgement.
@@ -411,6 +510,7 @@ class DefaultOnboardRuntimeHost:
             for rid in list(self.manager.active_runs):
                 self.manager.cancel_run(rid, "HOST_STOP")
                 await self.manager.wait_stopped(rid)
+        await asyncio.gather(*self.graph_jobs, return_exceptions=True)
         await self.supervisor.stop()
         self.factory.set_rpc_interceptor(None)
         self.factory.set_publish_interceptor(None)

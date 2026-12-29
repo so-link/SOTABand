@@ -1,3 +1,4 @@
+import { GraphRunView } from './GraphRunView'
 import { useEffect, useState, type ReactNode } from 'react'
 import {
   Activity,
@@ -17,6 +18,7 @@ import { phases, type RunRow } from '@/types/run'
 import { action, chip, field } from './management-style'
 
 const tabs = [
+  ['graph', '图与结果', Radio],
   ['audit', '审计时间轴', Activity],
   ['operations', '工具调用', Archive],
   ['files', '产物', FileText],
@@ -112,7 +114,10 @@ async function confirmCancel(m: RunRow) {
 export function TaskMonitorView() {
   const st = useRunMonitor()
   const { auto, refresh, overview: o, filter, detail, selected } = st
-  const [tab, setTab] = useState<(typeof tabs)[number][0]>('audit')
+  const [requestedTab, setTab] = useState<(typeof tabs)[number][0]>('audit')
+  const hasGraph = Boolean(detail?.run.metadata?.graph)
+  const tab = !hasGraph && requestedTab === 'graph' ? 'audit' : requestedTab
+
   const [scheme, setScheme] = useState(st.scheme)
   useEffect(() => {
     void refresh()
@@ -172,10 +177,10 @@ export function TaskMonitorView() {
       )}
       {!o?.host.alive && !st.busy && (
         <div className="px-4 py-2 text-maia-text-muted border-b border-maia-border">
-          宿主离线 · 仅显示已落盘的状态，无法取消任务
+          {o?.source === 'workbench' ? '工作台宿主将在首次运行时启动' : '宿主离线 · 仅显示已落盘的状态，无法取消任务'}
         </div>
       )}
-      {o?.host.alive && !o.can_cancel && (
+      {o?.source === "onboard" && o.host.alive && !o.can_cancel && (
         <div className="px-4 py-2 text-maia-warning">只读监控 · 取消任务需超级用户登录并配置宿主运维令牌</div>
       )}
       <div className="grid min-h-[360px] flex-1 grid-cols-1 @min-[630px]:grid-cols-[minmax(230px,35%)_1fr]">
@@ -244,7 +249,7 @@ export function TaskMonitorView() {
                   <button
                     disabled={
                       st.cancelling ||
-                      !o?.can_cancel ||
+                      !(o?.can_cancel || o?.can_stop) ||
                       !o.active_runs.some(r => r.run_id === m.run_id)
                     }
                     className={action + ' text-maia-danger mt-1'}
@@ -287,7 +292,7 @@ export function TaskMonitorView() {
                 </div>
               </div>
               <div className="sticky top-0 z-10 flex items-center overflow-auto bg-maia-bg border-b border-maia-border px-3">
-                {tabs.map(([id, title, Icon]) => (
+                {tabs.filter(([id]) => id !== 'graph' || hasGraph).map(([id, title, Icon]) => (
                   <button
                     key={id}
                     onClick={() => setTab(id)}
@@ -308,6 +313,7 @@ export function TaskMonitorView() {
                 ))}
               </div>
               <div className="space-y-3 p-4">
+                {tab === 'graph' && <GraphRunView key={selected} runId={selected} canStop={o?.source === 'workbench' && !!o.can_stop} />}
                 {tab === 'audit' && (
                   <>
                     <select

@@ -4,7 +4,8 @@ from tempfile import NamedTemporaryFile
 
 import yaml
 
-from core.scheme.models import TaskScheme
+from core.resource.contract import SpecLoader
+from core.scheme.models import AnyScheme, GraphScheme, parse_scheme
 
 
 class SchemeStore:
@@ -19,15 +20,17 @@ class SchemeStore:
                 text = file.read_text(encoding="utf8")
                 yield (
                     file,
-                    TaskScheme.model_validate(
-                        json.loads(text) if file.suffix == ".json" else yaml.safe_load(text)
+                    parse_scheme(
+                        json.loads(text)
+                        if file.suffix == ".json"
+                        else yaml.load(text, Loader=SpecLoader)
                     ),
                 )
 
     def load(self):
         return [scheme for _, scheme in self.entries()]
 
-    def save(self, scheme: TaskScheme, fmt="json", *, existing=None):
+    def save(self, scheme: AnyScheme, fmt="json", *, existing=None):
         if fmt not in ("json", "yaml", "yml"):
             raise ValueError(fmt)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -46,12 +49,21 @@ class SchemeStore:
         return path
 
 
-def resource_whitelist(schemes, services=()):
+def resource_whitelist(schemes, services=(), *, agent_tools=None):
     agents = {s.agent_id for s in services}
     tools = {tool for s in services for tool in s.allowed_tools}
     for scheme in schemes:
-        if scheme.enabled:
-            for binding in scheme.roles.values():
-                agents.add(binding.agent_id)
-                tools.update(binding.allowed_tools)
+        if not scheme.enabled:
+            continue
+        if isinstance(scheme, GraphScheme):
+            for node in scheme.nodes:
+                if node.kind == "agent":
+                    agents.add(node.agent_id)
+                    tools.update((agent_tools or {}).get(node.agent_id, ()))
+                elif node.kind == "tool":
+                    tools.add(node.tool_id)
+            continue
+        for binding in scheme.roles.values():
+            agents.add(binding.agent_id)
+            tools.update(binding.allowed_tools)
     return frozenset(agents), frozenset(tools)

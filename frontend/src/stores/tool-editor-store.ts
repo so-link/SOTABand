@@ -230,7 +230,7 @@ interface ToolEditorState {
   undoSpecChange: () => void
   generateCode: () => Promise<void>
   stopGeneration: () => void
-  runTest: (files?: File[]) => Promise<void>
+  runTest: (files?: File[], entryPort?: string, portInputs?: Record<string, unknown>) => Promise<void>
   stopTest: () => void
   autoDebug: (files?: File[]) => Promise<void>
   stopAutoDebug: () => void
@@ -969,7 +969,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     }
   },
 
-  runTest: async (files?: File[]) => {
+  runTest: async (files, entryPort, portInputs) => {
     const { generatedMd, generatedCode, testInputs, selectedMode, editingToolId } = get()
     if (!generatedCode.trim()) return
     const controller = new AbortController()
@@ -977,7 +977,7 @@ export const useToolEditorStore = create<ToolEditorState>((set, get) => ({
     try {
       // 多模式：把选中的 mode 合并进测试参数
       const inputs = selectedMode ? { ...testInputs, mode: selectedMode } : testInputs
-      const result = await toolApi.testWithInput(generatedMd, generatedCode, inputs, files, controller.signal, editingToolId)
+      const result = await toolApi.testWithInput(generatedMd, generatedCode, portInputs ?? inputs, files, controller.signal, editingToolId, entryPort)
       set({ testOutput: result, isTesting: false, testAbortController: null })
     } catch (e) {
       if ((e as Error).name === 'AbortError') {

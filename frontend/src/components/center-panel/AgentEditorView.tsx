@@ -1,3 +1,5 @@
+import { ContractSummary } from './ContractSummary'
+import { useContract } from '@/hooks/use-contract'
 import { AgentGovernance } from './GovernancePanel'
 import { useState, useRef, useEffect, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
@@ -49,6 +51,7 @@ function AgentSaveIndicator() {
 
 export function AgentEditorView() {
   const store = useAgentEditorStore()
+  const preview = useContract('agent', store.generatedMd)
   const setActiveView = useUIStore((s) => s.setActiveView)
   // 代码相对基线是否被手工改动：决定「同步代码改动到文档」是否可用
   const codeDirty = store.generatedCode.trim() !== store.baselineCode.trim()
@@ -162,6 +165,7 @@ export function AgentEditorView() {
         )}
       </div>
 
+      {store.step !== 4 && <ContractSummary {...preview} />}
       {store.step !== 4 && <AgentGovernance key={store.editingAgentId ?? "new"} value={store.governance}
         webService={(store.generatedMd ? parseAgentMeta(store.generatedMd).role : store.agentRole) === 'web-service'}
         onChange={store.setGovernance} />}

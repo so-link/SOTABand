@@ -1,5 +1,6 @@
 """Host-owned durable records. Never hold a transaction across an await."""
 
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
@@ -81,6 +82,43 @@ class RunStore:
                 "UPDATE runs SET phase=?,body=? WHERE run_id=?",
                 (run.phase, run.model_dump_json(), run.run_id),
             )
+
+    trace_capacity = 512
+
+    def graph_event(self, run_id, seq, body):
+        """Upsert the same activation at start and finish. Late finishes never evict newer slots."""
+        with self.transaction() as db:
+            # Leave a V1-only database unchanged until the first graph activation.
+            db.execute("""
+            CREATE TABLE IF NOT EXISTS graph_trace(
+                run_id TEXT REFERENCES runs, slot INTEGER, seq INTEGER, body TEXT NOT NULL,
+                PRIMARY KEY(run_id,slot));
+            """)
+            db.execute(
+                "INSERT INTO graph_trace VALUES(?,?,?,?) ON CONFLICT(run_id,slot) DO UPDATE "
+                "SET seq=excluded.seq,body=excluded.body WHERE excluded.seq>=graph_trace.seq",
+                (run_id, seq % self.trace_capacity, seq, json.dumps(body, ensure_ascii=False)),
+            )
+
+    def graph(self, run_id):
+        with self.lock:
+            return self.read_graph(self.db, run_id)
+
+    @staticmethod
+    def read_graph(db, run_id):
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_trace'"
+        ).fetchone():
+            return {"total": 0, "omitted": 0, "activations": []}
+        rows = db.execute(
+            "SELECT seq,body FROM graph_trace WHERE run_id=? ORDER BY seq", (run_id,)
+        ).fetchall()
+        total = rows[-1][0] if rows else 0
+        return {
+            "total": total,
+            "omitted": total - len(rows),
+            "activations": [json.loads(body) for _, body in rows],
+        }
 
     def operation(self, operation_id):
         with self.lock:

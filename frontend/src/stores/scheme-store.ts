@@ -4,7 +4,7 @@ import {
   newScheme,
   type DeploymentView,
   type SchemeRow,
-  type TaskScheme,
+  type AnyScheme,
   type Validation,
 } from '@/types/scheme'
 
@@ -13,7 +13,7 @@ interface SchemeState {
   rows: SchemeRow[]
   capabilities: string[]
   deployment: DeploymentView | null
-  draft: TaskScheme | null
+  draft: AnyScheme | null
   creating: boolean
   dirty: boolean
   busy: boolean
@@ -24,7 +24,7 @@ interface SchemeState {
   load: () => Promise<void>
   open: (id: string) => Promise<void>
   begin: (copy: boolean) => void
-  edit: (patch: Partial<TaskScheme>) => void
+  edit: (patch: Partial<AnyScheme>) => void
   run: (command: Command) => Promise<void>
   toggleRow: (row: Pick<SchemeRow, 'scheme_id' | 'enabled'>) => Promise<void>
   reset: () => void
@@ -57,7 +57,7 @@ export const useSchemeStore = create<SchemeState>((set, get) => {
       if (key === seq) set({ busy: false })
     }
   }
-  const select = (draft: TaskScheme | null, rows: SchemeRow[]) => ({
+  const select = (draft: AnyScheme | null, rows: SchemeRow[]) => ({
     draft,
     dirty: false,
     creating: false,
@@ -89,7 +89,7 @@ export const useSchemeStore = create<SchemeState>((set, get) => {
     },
     edit: (patch) => {
       const draft = get().draft
-      if (draft) set({ draft: { ...draft, ...patch }, dirty: true, report: null, notice: '', error: '' })
+      if (draft) set({ draft: { ...draft, ...patch } as AnyScheme, dirty: true, report: null, notice: '', error: '' })
     },
     toggleRow: (row) =>
       perform(async () => {
@@ -100,7 +100,7 @@ export const useSchemeStore = create<SchemeState>((set, get) => {
           rows,
           ...environment,
           ...select(next, rows),
-          notice: next.enabled ? '方案已启用 · 需发布后在板端加载' : '方案已停用 · 未更改运行中的板端',
+          notice: next.enabled ? '方案已启用' : '方案已停用',
         }
       }),
     run: (command) =>
@@ -110,7 +110,7 @@ export const useSchemeStore = create<SchemeState>((set, get) => {
         const id = draft.scheme_id
         if (!/^[\p{L}\p{N}_-]+$/u.test(id)) throw new Error('方案 ID 仅可使用文字、数字、下划线或短横线')
         if (command === 'validate') return { report: await schemeApi.validate(draft) }
-        let next: TaskScheme | null = null
+        let next: AnyScheme | null = null
         if (command === 'delete') await schemeApi.remove(id)
         else next = await schemeApi.save(draft, creating)
         const { schemes: rows, ...environment } = await schemeApi.list()

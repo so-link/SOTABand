@@ -1,3 +1,5 @@
+import type { ResourceContract } from '@/types/graph'
+import { request } from './management'
 import type { AgentGovernanceMeta } from '@/types/resources'
 /** Agent CRUD API 服务 */
 const BASE_URL = ''
@@ -47,6 +49,8 @@ async function _consumeSse(
 }
 
 export const agentApi = {
+  contract: (spec_md: string) =>
+    request<{contract: ResourceContract | null}>('schemes/graph/contract', 'POST', {kind: 'agent', spec_md}),
   async generateSpec(
     description: string,
     role?: string,

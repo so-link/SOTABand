@@ -23,6 +23,7 @@ export interface Overview {
   active_runs: RunRow[]
   max_active_runs: number
   enabled_scheme_count: number
+  can_stop?: boolean
   can_cancel: boolean
 }
 export interface AuditEvent {

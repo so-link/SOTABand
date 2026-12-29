@@ -39,6 +39,7 @@ class RunState(Record):
     deadline_ms: int
     termination_reason: str = ""
     result_summary: str = ""
+    result: dict[str, JsonValue] | None = None
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
 

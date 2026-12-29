@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-26T17:17:08+00:00",
+  "generated_at": "2026-12-29T06:38:31+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 185,
+  "count": 192,
   "routes": [
     {
       "key": "GET /",
@@ -1227,6 +1227,36 @@
       "operation_id": "cancel_run_api_runs__run_id__cancel_post"
     },
     {
+      "key": "GET /api/runs/{run_id}/graph",
+      "method": "GET",
+      "path": "/api/runs/{run_id}/graph",
+      "tags": [
+        "runs"
+      ],
+      "summary": "Run Graph",
+      "operation_id": "run_graph_api_runs__run_id__graph_get"
+    },
+    {
+      "key": "GET /api/runs/{run_id}/result",
+      "method": "GET",
+      "path": "/api/runs/{run_id}/result",
+      "tags": [
+        "runs"
+      ],
+      "summary": "Run Result",
+      "operation_id": "run_result_api_runs__run_id__result_get"
+    },
+    {
+      "key": "POST /api/runs/{run_id}/stop",
+      "method": "POST",
+      "path": "/api/runs/{run_id}/stop",
+      "tags": [
+        "runs"
+      ],
+      "summary": "Stop Run",
+      "operation_id": "stop_run_api_runs__run_id__stop_post"
+    },
+    {
       "key": "GET /api/schemes",
       "method": "GET",
       "path": "/api/schemes",
@@ -1255,6 +1285,26 @@
       ],
       "summary": "Preview Deployment",
       "operation_id": "preview_deployment_api_schemes_deployment_preview_post"
+    },
+    {
+      "key": "POST /api/schemes/graph/contract",
+      "method": "POST",
+      "path": "/api/schemes/graph/contract",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Preview Contract",
+      "operation_id": "preview_contract_api_schemes_graph_contract_post"
+    },
+    {
+      "key": "GET /api/schemes/graph/resources",
+      "method": "GET",
+      "path": "/api/schemes/graph/resources",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Graph Resources",
+      "operation_id": "graph_resources_api_schemes_graph_resources_get"
     },
     {
       "key": "DELETE /api/schemes/{scheme_id}",
@@ -1287,6 +1337,16 @@
       "operation_id": "update_scheme_api_schemes__scheme_id__put"
     },
     {
+      "key": "POST /api/schemes/{scheme_id}/debug-runs",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/debug-runs",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Debug Run",
+      "operation_id": "debug_run_api_schemes__scheme_id__debug_runs_post"
+    },
+    {
       "key": "POST /api/schemes/{scheme_id}/disable",
       "method": "POST",
       "path": "/api/schemes/{scheme_id}/disable",
@@ -1305,6 +1365,16 @@
       ],
       "summary": "Enable Scheme",
       "operation_id": "enable_scheme_api_schemes__scheme_id__enable_post"
+    },
+    {
+      "key": "POST /api/schemes/{scheme_id}/runs",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/runs",
+      "tags": [
+        "schemes"
+      ],
+      "summary": "Start Run",
+      "operation_id": "start_run_api_schemes__scheme_id__runs_post"
     },
     {
       "key": "POST /api/schemes/{scheme_id}/validate",

@@ -998,19 +998,19 @@ def _cron_ownership(job_id: str, ctx: CallContext) -> dict | str:
 
 class CreateCronJobArgs(StrictArgs):
     name: str = Field(description="任务名称")
-    kind: str = Field(description="目标类型：tool 或 agent")
-    target_id: str = Field(description="要周期执行的工具/Agent id")
+    kind: str = Field(description="目标类型：tool、agent 或 scheme")
+    target_id: str = Field(description="要周期执行的工具、Agent 或方案 ID")
     cron: str = Field(description="5 字段 cron 表达式，如 '0 17 * * 1-5'（工作日 17 点）")
     params: dict = Field(default_factory=dict, description="传给目标的参数（可选）")
     timezone: str = Field(default="Asia/Shanghai", description="时区")
     enabled: bool = Field(default=True, description="创建后是否立即启用")
-    timeout: int = Field(default=600, ge=5, le=7200, description="单次执行超时秒数")
+    timeout: int = Field(default=600, ge=1, description="单次执行超时秒数，方案默认沿用自身设置")
     misfire: str = Field(default="skip", description="错过触发的策略：skip / fire_once")
 
 
 @platform_tool(
     "create_cron_job",
-    "创建一个定时任务（按 cron 计划周期执行某个工具或 Agent）。cron 表达式与目标都会先校验。",
+    "创建一个定时任务（按 cron 计划周期执行工具、Agent 或已启用的 V2 方案）。cron 表达式与目标都会先校验。",
     CreateCronJobArgs, RISK_WRITE,
     summary_fn=lambda a: f"新建定时任务「{a.get('name', '')}」: {a.get('kind', '')}={a.get('target_id', '')} @ {a.get('cron', '')}",
 )
@@ -1019,8 +1019,10 @@ async def create_cron_job(args: CreateCronJobArgs, ctx: CallContext) -> dict:
     from core.cron.cron_parse import CronError
     from core.cron.scheduler import cron_scheduler
 
-    if args.kind not in ("tool", "agent"):
-        return {"error": f"kind 必须是 tool 或 agent，收到 {args.kind}"}
+    if args.kind not in ("tool", "agent", "scheme"):
+        return {"error": f"kind 必须是 tool、agent 或 scheme，收到 {args.kind}"}
+    if args.kind != "scheme" and not 5 <= args.timeout <= 7200:
+        return {"error": "工具和 Agent 的超时范围为 5–7200 秒"}
     payload = args.model_dump()
     try:
         cron, tz, ts = runner.validate_job_payload(payload)
@@ -1033,7 +1035,8 @@ async def create_cron_job(args: CreateCronJobArgs, ctx: CallContext) -> dict:
         "name": args.name, "kind": args.kind, "target_id": args.target_id,
         "params": args.params, "cron": cron, "timezone": tz,
         "enabled": args.enabled, "owner": ctx.owner,
-        "timeout": args.timeout, "misfire": args.misfire, "next_run_at": ts,
+        "timeout": 0 if args.kind == "scheme" and "timeout" not in args.model_fields_set else args.timeout,
+        "misfire": args.misfire, "next_run_at": ts,
     })
     cron_scheduler.upsert(job["id"])
     return {"job_id": job["id"], "name": job["name"], "cron": job["cron"],
@@ -1077,6 +1080,8 @@ async def update_cron_job(args: UpdateCronJobArgs, ctx: CallContext) -> dict:
     if not updates:
         return {"error": "没有需要修改的字段"}
 
+    if "kind" in updates and updates["kind"] != job["kind"]:
+        updates["timeout"] = 0 if updates["kind"] == "scheme" else 600
     merged = {**job, **updates}
     try:
         cron, tz, ts = runner.validate_job_payload(merged)

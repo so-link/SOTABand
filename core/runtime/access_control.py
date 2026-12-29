@@ -34,6 +34,7 @@ class RunBinding:
     principal: Principal
     role_id: str
     allowed_tools: frozenset[str]
+    scheme_id: str | None = None  # Populated only by the V2 executor.
 
 
 class AccessControl:
@@ -105,7 +106,7 @@ class AccessControl:
             for api in apis:
                 self._require(sid, "api:" + api)
         for tool, acl in self.tool_acl.items():
-            if "restricted" not in self.grants.get(("tool",tool),()):
+            if "restricted" not in self.grants.get(("tool", tool), ()):
                 raise PermissionError("missing typed tool approval")
             for sid in acl.allowed_services:
                 self._require(sid, "tool:" + tool)
@@ -137,12 +138,22 @@ class AccessControl:
             return ALLOW
         return DENY
 
+    def authorize_tool_node(self, plan, node_id, tool_id, run_id):
+        if (
+            not self.run_valid(run_id)
+            or plan.tool_nodes.get(node_id) != tool_id
+            or ("tool", tool_id) not in self.resources
+        ):
+            return DENY
+        acl = self.tool_acl.get(tool_id)
+        if acl and not acl.permits_run(scheme_id=plan.scheme.scheme_id):
+            return DENY
+        return ALLOW
+
     def authorize_tool_call(self, principal, tool_id, *, run_id=None, binding=None):
         if not self._live(principal) or ("tool", tool_id) not in self.resources:
             return DENY
         acl = self.tool_acl.get(tool_id)
-        if acl and principal.service_id not in acl.allowed_services:
-            return DENY
         if run_id is not None:
             if (
                 not binding
@@ -150,7 +161,12 @@ class AccessControl:
                 or binding.principal != principal
                 or not self.run_valid(run_id)
                 or tool_id not in binding.allowed_tools
-                or (acl and acl.scope != "run")
+                or (
+                    acl
+                    and not acl.permits_run(
+                        service_id=principal.service_id, scheme_id=binding.scheme_id
+                    )
+                )
             ):
                 return DENY
         else:
@@ -159,7 +175,10 @@ class AccessControl:
                 binding
                 or not service
                 or tool_id not in service.allowed_tools
-                or (acl and acl.scope != "service")
+                or (
+                    acl
+                    and (acl.scope != "service" or principal.service_id not in acl.allowed_services)
+                )
             ):
                 return DENY
         return ALLOW

@@ -86,6 +86,13 @@ UI_ROUTES: dict[str, tuple[str, str]] = {
     "GET /api/cron/jobs/{job_id}/runs": ("ui-consume", "test_07_settings_users_cron.py"),
     "GET /api/cron/runs/recent": ("ui-consume", "test_07_settings_users_cron.py"),
     # 方案装配与 Run 监控（test_21 驱动浏览器，取消由 API 用例覆盖）
+    "GET /api/runs/{run_id}/graph": ("api", "test_workbench_p3.py"),
+    "GET /api/runs/{run_id}/result": ("api", "test_workbench_p3.py"),
+    "GET /api/schemes/graph/resources": ("api", "test_workbench_p3.py"),
+    "POST /api/runs/{run_id}/stop": ("api", "test_workbench_p3.py"),
+    "POST /api/schemes/graph/contract": ("api", "test_workbench_p3.py"),
+    "POST /api/schemes/{scheme_id}/debug-runs": ("api", "test_workbench_p3.py"),
+    "POST /api/schemes/{scheme_id}/runs": ("api", "test_workbench_p3.py"),
     "GET /api/runs": ("ui-consume", "test_21_workbench_ui.py"),
     "GET /api/runs/runtime-overview": ("ui-consume", "test_21_workbench_ui.py"),
     "GET /api/runs/{run_id}": ("ui-consume", "test_21_workbench_ui.py"),

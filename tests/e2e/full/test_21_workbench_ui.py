@@ -153,8 +153,9 @@ def test_orchestration_scheme_ui_flow(page, api):
             description="方案装配页应渲染列表并自动打开首个方案",
         )
 
-        # 新建方案草稿
-        root.get_by_role("button", name="新建方案").first.click()
+        # 新建默认走图编辑器。复制历史方案，继续验证 V1 表单与保存路径。
+        root.get_by_role("button", name="复制", exact=True).click()
+        root.get_by_title("删除角色及关联边").click()
         root.get_by_label("方案 ID").fill(sid)
         root.get_by_label("名称", exact=True).fill(name)
         root.get_by_label("触发类型").fill(trigger)

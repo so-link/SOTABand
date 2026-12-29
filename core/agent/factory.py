@@ -17,7 +17,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from config.settings import settings
-from core.agent.protocol import FRAME_RUNTIME_CALL, FRAME_RUNTIME_CALL_RESPONSE, make_frame
+from core.agent.protocol import (
+    FRAME_NODE_EXECUTE,
+    FRAME_NODE_REPLY,
+    FRAME_RUNTIME_CALL,
+    FRAME_RUNTIME_CALL_RESPONSE,
+    make_frame,
+)
 from core.user_paths import current_uid, is_onboard_mode
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -150,6 +156,8 @@ class AgentInstanceRecord:
     error: str = ""
     execute_req: str | None = None
     dropped: int = 0
+    graph_node: bool = False
+    node_handlers: dict = field(default_factory=dict)
 
     @property
     def key(self):
@@ -330,10 +338,16 @@ class AgentFactory:
     async def _route_frame(self, src: str, frame: dict):
         rec = self._instances.get(src)
         kind, req = frame.get("type"), frame.get("req")
+        if (rec and kind in ("bus_subscribe", "bus_publish", "agent_call")
+                and (rec.graph_node or (frame.get("run") or {}).get("req_id") in rec.node_handlers)):
+            if kind == "agent_call":
+                await self._deliver(src, make_frame("i", "agent_call_response", req=req,
+                                                   ok=False, error="V2_BUS_DISABLED"))
+            return
         if kind == "agent_ready" and rec and rec.state == "starting" and not rec.error:
             rec.state = "ready"
             rec.ready_event.set()
-        elif kind in ("cancel_ack", "run_reset_ack") and rec:
+        elif kind in ("cancel_ack", "run_reset_ack", FRAME_NODE_REPLY) and rec:
             if queue := rec.controls.get(req):
                 queue.put_nowait(frame)
         elif kind == "agent_reply":
@@ -542,8 +556,12 @@ class AgentFactory:
     async def _gateway_call(self, rec, frame):
         req = frame.get("req")
         try:
-            if not self._tool_handler:
-                raise PermissionError("ToolGateway 未挂载")
+            run = frame.get("run") or {}
+            handler = rec.node_handlers.get(run.get("req_id"))
+            if not rec.graph_node and run.get("execution_profile") != "v2_graph":
+                handler = self._tool_handler
+            if not handler:
+                raise PermissionError("ToolGateway 未挂载或激活已结束")
             env = self._envelope(rec.instance_id, frame.get("run"), rec, self._next_req())
             step = frame.get("operation_id")
             if step is not None and (not isinstance(step, str) or not 1 <= len(step) <= 128):
@@ -558,7 +576,9 @@ class AgentFactory:
                 params=frame.get("params") or {},
             )
             request["from"] = rec.agent_id
-            result = await self._invoke(self._tool_handler, request)
+            if "entry_port" in frame:
+                request["entry_port"] = frame["entry_port"]
+            result = await self._invoke(handler, request)
             reply = {"ok": True, "result": result}
         except Exception as exc:
             logger.debug("Tool gateway failed", exc_info=True)
@@ -700,9 +720,48 @@ class AgentFactory:
             (delivered if ok else failed).append(aid)
         return {"channel": channel, "delivered": delivered, "failed": failed}
 
-    async def _control(self, rec, kind, timeout, fields, on_ack=None):
+    async def execute_node(self, instance_id, *, run, entry_port, params, exit_ports,
+                           tool_handler=None, expected=None):
+        """Use a dedicated request channel. Regular output_queue is deliberately lossy."""
+        from core.run.models import now_ms
+
+        rec = self._instances.get(instance_id)
+        if not rec or rec.state != "ready" or (expected and expected is not rec):
+            raise RuntimeError("AGENT_NOT_READY")
+        budget = (run["deadline_ms"] - now_ms()) / 1000
+        if budget <= 0:
+            raise TimeoutError("DEADLINE")
+        fields = {
+            "params": params, "exit_ports": list(exit_ports),
+            "run": {**run, "execution_profile": "v2_graph"},
+            "context": {"user_id": current_uid(), "instance_id": instance_id,
+                        "entry_port": entry_port, "session_id": run["run_id"]},
+        }
+        async with asyncio.timeout(budget), rec.exec_lock:
+            if not self._current(rec):
+                raise RuntimeError("AGENT_NOT_READY")
+            reply = await self._control(rec, FRAME_NODE_EXECUTE, budget, fields,
+                                        node_handler=tool_handler)
+            if not reply.get("ok"):
+                raise RuntimeError(reply.get("error") or "NODE_FAILED")
+            return reply["port_outputs"]
+
+    async def stop_graph_node(self, instance_id):
+        # Graph IDs are unique per Run and never re-used after the scheduler drains.
+        rec = self._instances.get(instance_id)
+        if rec and not rec.graph_node:
+            raise RuntimeError("NOT_GRAPH_NODE")
+        await self.stop(instance_id, graceful_timeout=1, expected=rec)
+        if instance_id not in self._instances:
+            self._generations.pop(instance_id, None)
+            self._lifecycle.pop(instance_id, None)
+
+    async def _control(self, rec, kind, timeout, fields, on_ack=None, *, node_handler=None):
         req = self._next_req()
         queue = rec.controls[req] = asyncio.Queue()
+        if kind == FRAME_NODE_EXECUTE:
+            fields["run"]["req_id"] = req
+            rec.node_handlers[req] = node_handler
         try:
             async with asyncio.timeout(timeout):
                 if not await self._deliver(rec.instance_id, make_frame("i", kind, req, **fields)):
@@ -715,6 +774,7 @@ class AgentFactory:
                         return reply
         finally:
             rec.controls.pop(req, None)
+            rec.node_handlers.pop(req, None)
 
     async def cancel_scope(self, agent_id, *, run_id=None, req_id=None, timeout=10,
                            on_ack=None, expected=None):
@@ -828,20 +888,20 @@ class AgentFactory:
 
     async def start(self, agent_id: str, impl_path: str | None = None, *,
                     instance_id: str | None = None, role_id: str = "",
-                    ready_timeout: float = 30, allowed_http: bool = False) -> dict:
+                    ready_timeout: float = 30, allowed_http: bool = False, graph_node=False) -> dict:
         loop = asyncio.get_running_loop()
         if self._instances and self.owner_loop is not loop:
             raise RuntimeError("Agent 生命周期必须在宿主事件循环内执行")
         self.owner_loop = loop
         aid = instance_id or agent_id
         async with self._lifecycle.setdefault(aid, asyncio.Lock()):
-            return await self._start(agent_id, impl_path, aid, role_id, ready_timeout, allowed_http)
+            return await self._start(agent_id, impl_path, aid, role_id, ready_timeout, allowed_http, graph_node)
 
-    async def _start(self, agent_id, impl_path, aid, role_id, ready_timeout, allowed_http):
+    async def _start(self, agent_id, impl_path, aid, role_id, ready_timeout, allowed_http, graph_node=False):
         result = {"agent_id": agent_id, "instance_id": aid, "status": "failed", "running": False}
         if rec := self._instances.get(aid):
             if self.is_running(aid):
-                if rec.agent_id != agent_id or rec.role_id != role_id:
+                if rec.agent_id != agent_id or rec.role_id != role_id or rec.graph_node != graph_node:
                     return {**result, "error": "instance_id 已被占用"}
                 return {
                     **result,
@@ -869,7 +929,7 @@ class AgentFactory:
             impl_path = impl_path or f"resources/agents/implementations/{agent_id}"
             path = PROJECT_ROOT / impl_path / "agent.py"
             if not path.exists():
-                if not runtime.allow_auto_rebuild or not await self._try_rebuild(agent_id):
+                if graph_node or not runtime.allow_auto_rebuild or not await self._try_rebuild(agent_id):
                     return {**result, "error": f"Agent 代码不存在: {path}"}
                 impl_path = self._resolve_impl_path(agent_id) or impl_path
                 path = PROJECT_ROOT / impl_path / "agent.py"
@@ -887,8 +947,8 @@ class AgentFactory:
                 if not scan.ok:
                     return {**result, "error": "; ".join(scan.errors)}
                 approved_hash = hashlib.sha256(code.encode("utf8")).hexdigest()
-            issues = [] if approved_hash else self._check_agent_code(code)
-            if issues and runtime.allow_auto_rebuild:
+            issues = [] if approved_hash else self._check_agent_code(code, handwritten=graph_node)
+            if issues and not graph_node and runtime.allow_auto_rebuild:
                 fixed = self._auto_fix_code(code)
                 if fixed != code:
                     path.write_text(fixed, encoding="utf-8")
@@ -898,7 +958,7 @@ class AgentFactory:
 
         from core.user_paths import runtime_env, user_home
 
-        owner = self._agent_owner_uid(agent_id)
+        owner = current_uid() if graph_node else self._agent_owner_uid(agent_id)
         home = user_home(owner)
         home.mkdir(parents=True, exist_ok=True)
         env = {
@@ -912,6 +972,8 @@ class AgentFactory:
                 }
             ),
         }
+        if graph_node:
+            env["SOTABAND_GRAPH_NODE"] = "1"
         env.pop("SOTABAND_AGENT_HASH", None)
         if approved_hash:
             env["SOTABAND_AGENT_HASH"] = approved_hash
@@ -951,6 +1013,7 @@ class AgentFactory:
         gen = self._generations[aid] = self._generations.get(aid, 0) + 1
         rec = AgentInstanceRecord(aid, agent_id, role_id, gen, proc, str(impl_path), allowed_http, owner)
         self.owner_loop = asyncio.get_running_loop()
+        rec.graph_node = graph_node
         self._instances[aid] = rec
         self._processes[aid] = proc
         self._outputs[aid] = rec.output_queue
@@ -1095,18 +1158,18 @@ class AgentFactory:
         return self._services.get(agent_id)
 
     @staticmethod
-    def _check_agent_code(code: str) -> list[str]:
+    def _check_agent_code(code: str, *, handwritten=False) -> list[str]:
         """启动前验证 agent 代码的常见错误"""
         issues = []
         # 错误的 import
         if re.search(r'from base_agent import|import base_agent', code):
             issues.append("错误的导入: 应使用 'from core.agent.base import BaseAgent, AgentContext'")
         # 缺失必需的 import
-        if 'from pathlib import Path' not in code:
+        if not handwritten and 'from pathlib import Path' not in code:
             issues.append("缺少 'from pathlib import Path'")
-        if 'import json' not in code:
+        if not handwritten and 'import json' not in code:
             issues.append("缺少 'import json'")
-        if 'import sys' not in code:
+        if not handwritten and 'import sys' not in code:
             issues.append("缺少 'import sys'")
         # 错误的方法调用
         if 'ctx.get_input(' in code:

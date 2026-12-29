@@ -1,3 +1,4 @@
+import { SchemeCanvas } from './SchemeCanvas'
 import { useCallback, useEffect, useState } from 'react'
 import { requiresGateway } from '@/types/resources'
 import {
@@ -109,7 +110,7 @@ export function OrchestrationView() {
               </button>
               <div className="flex gap-2 justify-between items-center mt-2 text-maia-text-muted">
                 <span>
-                  {s.role_count} 个角色 · {s.edge_count} 条边
+                  {s.schema_version === 2 ? s.node_count + " 个节点" : s.role_count + " 个角色"} · {s.edge_count} 条边
                 </span>
                 <button
                   type="button"
@@ -134,12 +135,12 @@ export function OrchestrationView() {
           {!rows.length && !busy && <p className="p-2 text-maia-text-muted">暂无已保存的方案</p>}
         </aside>
         {draft ? (
-          <Assembly key={revision} s={draft} />
+          'nodes' in draft ? <SchemeCanvas key={revision} scheme={draft} /> : <Assembly key={revision} s={draft} />
         ) : (
           <div className="col-span-full @min-[740px]:col-span-2 flex flex-col items-center justify-center gap-3 py-12">
             <Network className="text-maia-accent" size={32} />
-            <h2 className="text-sm font-medium">从触发类型开始装配方案</h2>
-            <p className="text-maia-text-muted">绑定已注册的 Agent 和工具，再配置允许的协作方向。</p>
+            <h2 className="text-sm font-medium">从开始节点创建方案</h2>
+            <p className="text-maia-text-muted">添加智能体和工具，连接端口并映射字段。</p>
             <button className={primary} disabled={busy} onClick={() => store.begin(false)}>
               新建方案
             </button>

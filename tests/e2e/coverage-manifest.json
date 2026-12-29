@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-26T17:17:08+00:00",
+  "generated_at": "2026-12-29T06:38:31+00:00",
   "source": "FastAPI app.openapi()",
   "routes": {
     "DELETE /api/agent/{agent_id}": {
@@ -712,12 +712,42 @@
         "runs"
       ]
     },
+    "GET /api/runs/{run_id}/graph": {
+      "mode": "api",
+      "spec": "test_workbench_p3.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/runs/{run_id}/graph",
+      "tags": [
+        "runs"
+      ]
+    },
+    "GET /api/runs/{run_id}/result": {
+      "mode": "api",
+      "spec": "test_workbench_p3.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/runs/{run_id}/result",
+      "tags": [
+        "runs"
+      ]
+    },
     "GET /api/schemes": {
       "mode": "ui-consume",
       "spec": "test_21_workbench_ui.py",
       "reason": "",
       "method": "GET",
       "path": "/api/schemes",
+      "tags": [
+        "schemes"
+      ]
+    },
+    "GET /api/schemes/graph/resources": {
+      "mode": "api",
+      "spec": "test_workbench_p3.py",
+      "reason": "",
+      "method": "GET",
+      "path": "/api/schemes/graph/resources",
       "tags": [
         "schemes"
       ]
@@ -1405,6 +1435,16 @@
         "runs"
       ]
     },
+    "POST /api/runs/{run_id}/stop": {
+      "mode": "api",
+      "spec": "test_workbench_p3.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/runs/{run_id}/stop",
+      "tags": [
+        "runs"
+      ]
+    },
     "POST /api/schemes": {
       "mode": "ui-action",
       "spec": "test_21_workbench_ui.py",
@@ -1425,6 +1465,26 @@
         "schemes"
       ]
     },
+    "POST /api/schemes/graph/contract": {
+      "mode": "api",
+      "spec": "test_workbench_p3.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/schemes/graph/contract",
+      "tags": [
+        "schemes"
+      ]
+    },
+    "POST /api/schemes/{scheme_id}/debug-runs": {
+      "mode": "api",
+      "spec": "test_workbench_p3.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/debug-runs",
+      "tags": [
+        "schemes"
+      ]
+    },
     "POST /api/schemes/{scheme_id}/disable": {
       "mode": "ui-action",
       "spec": "test_21_workbench_ui.py",
@@ -1441,6 +1501,16 @@
       "reason": "",
       "method": "POST",
       "path": "/api/schemes/{scheme_id}/enable",
+      "tags": [
+        "schemes"
+      ]
+    },
+    "POST /api/schemes/{scheme_id}/runs": {
+      "mode": "api",
+      "spec": "test_workbench_p3.py",
+      "reason": "",
+      "method": "POST",
+      "path": "/api/schemes/{scheme_id}/runs",
       "tags": [
         "schemes"
       ]

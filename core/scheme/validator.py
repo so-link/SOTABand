@@ -1,18 +1,54 @@
+from core.scheme.compiler import GraphCompileError, GraphCompiler
+from core.scheme.models import GraphScheme
+
+
 class SchemeValidator:
     """接收已经定位到实现文件的 Agent / Tool 元数据映射。"""
 
-    def __init__(self, agents, tools, capabilities=(), services=()):
-        self.services = {s.service_id for s in services}
+    def __init__(
+        self,
+        agents,
+        tools,
+        capabilities=(),
+        services=(),
+        *,
+        agent_contracts=None,
+        tool_contracts=None,
+        agent_roles=None,
+    ):
+        self.services = {s if isinstance(s, str) else s.service_id for s in services}
         self.agents = agents
         self.tools = tools
         self.capabilities = set(capabilities)
 
+        self.compiler = GraphCompiler(
+            agents,
+            tools,
+            self.capabilities,
+            self.services,
+            agent_contracts=agent_contracts,
+            tool_contracts=tool_contracts,
+            agent_roles=agent_roles,
+        )
+
+    def notes(self, scheme):
+        if isinstance(scheme, GraphScheme) and scheme.enabled:
+            for d in self.compiler.diagnostics(scheme):
+                if d.severity == "warning":
+                    yield f"{d.code} {d.message}"
+
     def validate(self, schemes):
-        errors = list(self.issues(schemes))
+        self.validate_and_compile(schemes)
+
+    def validate_and_compile(self, schemes):
+        """Only return plans from a successful validation of the whole release."""
+        plans = {}
+        errors = list(self.issues(schemes, plans=plans))
         if errors:
             raise ValueError(" / ".join(errors))
+        return plans
 
-    def issues(self, schemes):
+    def issues(self, schemes, *, plans=None):
         """按方案、角色汇总所有错误，启用与板端加载共用同一套检查。"""
         triggers, ids = set(), set()
         for s in schemes:
@@ -21,13 +57,24 @@ class SchemeValidator:
             if (
                 not all(t.strip() for t in s.trigger_types)
                 or len(set(s.trigger_types)) != len(s.trigger_types)
-                or not s.trigger_types
+                or (not s.trigger_types and not isinstance(s, GraphScheme))
                 or triggers.intersection(s.trigger_types)
                 or s.scheme_id in ids
             ):
                 yield f"方案或触发类型冲突 {s.scheme_id} {s.trigger_types}"
             triggers.update(s.trigger_types)
             ids.add(s.scheme_id)
+            if isinstance(s, GraphScheme):
+                try:
+                    plan = self.compiler.compile(s)
+                except GraphCompileError as exc:
+                    for d in exc.diagnostics:
+                        if d.severity == "error":
+                            yield f"{s.scheme_id} {d.code} {d.message}"
+                else:
+                    if plans is not None:
+                        plans[s.scheme_id] = plan
+                continue
             if s.entry_role not in s.roles or len({b.agent_id for b in s.roles.values()}) != len(
                 s.roles
             ):

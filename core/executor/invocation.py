@@ -28,6 +28,7 @@ class InvocationResult(BaseModel):
     code: str
     message: str = ""
     data: Any = None
+    port_outputs: Any = None
     artifacts: list[dict] = Field(default_factory=list)
     timing: dict[str, int] = Field(default_factory=dict)
 

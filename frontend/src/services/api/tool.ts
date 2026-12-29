@@ -1,3 +1,5 @@
+import type { ResourceContract } from '@/types/graph'
+import { request } from './management'
 import type { ToolGovernanceMeta } from '@/types/resources'
 import type {
   SpecOutline, RefineResult, SpecTable, TableCellUpdateResult,
@@ -166,6 +168,8 @@ function _mapClarifyResult(raw: ClarifyRawResult, round: number): ClarifyResult 
 }
 
 export const toolApi = {
+  contract: (spec_md: string) =>
+    request<{contract: ResourceContract | null}>('schemes/graph/contract', 'POST', {kind: 'tool', spec_md}),
   async generateSpec(
     description: string,
     referenceCode: string = '',
@@ -311,10 +315,11 @@ export const toolApi = {
     return data as { code: string; params: Array<Record<string, unknown>>; modes?: Array<{ id: string; name: string; desc?: string }> }
   },
 
-  async testWithInput(specMd: string, code: string, testInputs: Record<string, string>, files?: File[], signal?: AbortSignal, editingToolId?: string | null) {
+  async testWithInput(specMd: string, code: string, testInputs: Record<string, unknown>, files?: File[], signal?: AbortSignal, editingToolId?: string | null, entryPort?: string) {
     const { toolId: parsedId, toolName } = extractIdName(specMd)
     const toolId = editingToolId || parsedId
     const form = new FormData()
+    if (entryPort) form.append('entry_port', entryPort)
     form.append('spec_md', specMd); form.append('tool_id', toolId); form.append('tool_name', toolName)
     form.append('code', code); form.append('test_input_json', JSON.stringify(testInputs))
     if (files) files.forEach((f) => form.append('files', f))

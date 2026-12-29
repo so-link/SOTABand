@@ -18,6 +18,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
+from app.api.deps import spec_validation
 from app.api.schemas.tool_schemas import (
     ClarifyToolSpecRequest,
     ExecuteToolRequest,
@@ -33,12 +34,16 @@ from core.executor.tool_executor import ToolExecutor
 from core.llm import providers as provider_catalog
 from core.llm.client import create_gen_llm_client
 from core.resource.builder.tool_builder import ToolCodeBuilder, stop_debug
+from core.resource.contract import ResourceContract
 from core.resource.discoverer.tool_discoverer import ToolDiscoverer
 from core.resource.governance import (
     ToolGovernanceMeta,
     ToolGovernancePatch,
+    frontmatter,
     registration,
+    spec_text,
     spec_updates,
+    with_contract,
 )
 from core.resource.registry.tool_registry import ToolRegistry
 from core.resource.spec_outline import (
@@ -1642,14 +1647,31 @@ async def generate_code(req: GenerateToolCodeRequest):
 
 # ── 沙箱测试 v2 — 用户输入测试数据 ──
 
+def _ports_contract(header: dict) -> ResourceContract | None:
+    if "contract" not in header:
+        return None
+    contract = ResourceContract.parse(header["contract"], "tool")
+    return contract if contract.protocol_mode == "ports" else None
+
+
+def _checked_tool_result(contract: ResourceContract | None, params: dict, result: dict) -> dict:
+    if contract and result.get("status") == "success":
+        try:
+            contract.validate_outputs(params["entry_port"], result.get("port_outputs"))
+        except ValueError as exc:
+            return {"status": "failed", "code": "OUTPUT_CONTRACT_VIOLATION", "message": str(exc)}
+    return result
+
+
 @router.post("/test")
 async def test_tool(
-    spec_md: str = Form(""),
-    tool_id: str = Form(""),
-    tool_name: str = Form(""),
-    code: str = Form(""),
-    test_input_json: str = Form("{}"),
+    spec_md: Annotated[str, Form()] = "",
+    tool_id: Annotated[str, Form()] = "",
+    tool_name: Annotated[str, Form()] = "",
+    code: Annotated[str, Form()] = "",
+    test_input_json: Annotated[str, Form()] = "{}",
     files: Annotated[list[UploadFile] | None, File()] = None,
+    entry_port: Annotated[str | None, Form()] = None,
 ):
     """沙箱测试：SSE 流式返回执行过程，支持客户端断开时强行终止子进程"""
     import asyncio as _asyncio
@@ -1665,6 +1687,20 @@ async def test_tool(
             for key in test_input:
                 if key == f.filename or test_input[key] == f.filename or not test_input.get(key):
                     test_input[key] = str(save_path)
+
+    with spec_validation():
+        header = frontmatter(spec_md) if spec_md else {}
+        if not spec_md.strip() and tool_id:
+            saved = await registry.get(tool_id)
+            if saved and saved.get("contract") is not None:
+                header = saved
+        contract = _ports_contract(header)
+        if contract:
+            test_input = contract.tool_params(entry_port, test_input)
+            if not code.strip():
+                code = registry.read_code_text(tool_id) if tool_id else ""
+                if not code.strip():
+                    raise ValueError("ports 工具需要提供手写代码")
 
     # 如果没有代码，先生成
     if not code.strip():
@@ -1710,6 +1746,7 @@ async def test_tool(
                 # 单次执行超时（可在系统设置调整），避免工具死循环把测试无限挂起
                 timeout=_debug_exec_timeout(),
             )
+            result = _checked_tool_result(contract, test_input, result)
             await queue.put({
                 "exit_code": 0 if result.get("status") == "success" else 1,
                 "stdout": _json.dumps(result, ensure_ascii=False),
@@ -1961,12 +1998,13 @@ async def register_tool(req: RegisterToolRequest):
         from app.api.deps import ensure_can_touch_builtin
         ensure_can_touch_builtin(_prev.get("source"), action="覆盖")
 
-    spec = {"raw_md": req.spec_md, "id": req.tool_id, "name": req.tool_name}
+    with spec_validation():
+        data = registration(with_contract(req.spec_md, req.contract), req.governance, ToolGovernanceMeta, _prev)
+    spec = {"raw_md": data["raw_md"], "id": req.tool_id, "name": req.tool_name}
     code = req.code or (await builder.build(spec))
 
     from core.security.trusted_boundary import scan_registered
 
-    data = registration(req.spec_md, req.governance, ToolGovernanceMeta, _prev)
     scan = scan_registered(code, req.tool_id, data.get("governance"), resource_kind="tool")
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
@@ -1990,7 +2028,8 @@ async def register_tool(req: RegisterToolRequest):
 
     param_meta = []
     try:
-        param_meta = await builder.extract_param_metadata(req.spec_md)
+        if not data.get("contract"):
+            param_meta = await builder.extract_param_metadata(req.spec_md)
     except Exception:
         logger.debug("register_tool 捕获异常", exc_info=True)
     if not param_meta:
@@ -2036,7 +2075,7 @@ async def register_tool(req: RegisterToolRequest):
     entry = await registry.get(tool_id)
 
     # 异步 LLM 自动生成标签（不阻塞注册响应）
-    if not req.tags:
+    if not req.tags and not data.get("contract"):
         import asyncio
         asyncio.create_task(_auto_generate_tags(tool_id, req.tool_name, req.spec_md))
 
@@ -2552,12 +2591,6 @@ class UpdateTableCellRequest(BaseModel):
     save: bool = False
 
 
-def _write_spec_files(tool_id: str, md: str) -> None:
-    _write_def_text(tool_id, ".md", md)
-    if impl := registry.find_impl_dir(tool_id):
-        (impl / "spec.md").write_text(md, encoding="utf8")
-
-
 async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> str:
     """落盘规范文档，并确定性重算 param_meta/modes（不调 LLM）。
 
@@ -2572,17 +2605,16 @@ async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> str:
     # 统一 choke point：raw_md 落盘走「命中层就地写」，内置文档仅超级管理员可改
     from app.api.deps import ensure_can_touch_builtin
     ensure_can_touch_builtin((entry or {}).get("source"), action="修改")
-    updates = spec_updates(md, entry.get("governance"), ToolGovernanceMeta)
+    with spec_validation():
+        if entry.get("contract") and "contract" not in frontmatter(md):
+            md = with_contract(md, entry["contract"])
+        updates = spec_updates(md, entry.get("governance"), ToolGovernanceMeta)
     md = updates["raw_md"]
     param_meta, modes = _parse_params_from_spec(md, entry.get("param_meta") or [])
     if param_meta:
         updates["param_meta"] = param_meta
         updates["modes"] = modes
     await registry.update(tool_id, updates)
-    try:
-        _write_spec_files(tool_id, md)
-    except Exception:
-        logger.debug("_save_spec_deterministic 捕获异常", exc_info=True)
     return md
 
 
@@ -3642,6 +3674,10 @@ async def save_code(tool_id: str, req: dict):
         impl_dir, "tool.py",
         based_on=str((entry.get("forked_from") or {}).get("builtin_hash") or ""),
     ).snapshot("save-code", get_current_user_id())
+    with spec_validation():
+        md = spec_text(impl_dir)
+        if md is not None and (entry.get("contract") or "contract" in frontmatter(md)):
+            await registry.update(tool_id, {"raw_md": md})
     (impl_dir / "tool.py").write_text(code, encoding="utf-8")
     return {"saved": tool_id}
 
@@ -3744,7 +3780,12 @@ async def rollback_tool_version(tool_id: str, seq: int):
             f"- {v.message}（第 {v.line} 行）" for v in _blocks))
 
     from core.user_context import get_current_user_id
+    # Read both parts before snapshot pruning can remove the selected version.
+    md = store.read_spec(seq)
     store.snapshot("pre-rollback", get_current_user_id())
+    if md is not None:
+        with spec_validation():
+            await registry.update(tool_id, {"raw_md": md})
     store.code_path.write_text(code, encoding="utf-8")
     return {"saved": tool_id, "rolled_back_to": seq}
 
@@ -3766,8 +3807,9 @@ async def pin_tool_version(tool_id: str, seq: int, req: dict):
 
 class SaveSpecRequest(BaseModel):
     """保存工具 MD 规范文档请求"""
+    contract: dict | None = None
     governance: ToolGovernancePatch | None = None
-    spec_md: str
+    spec_md: str = ""
     # 是否随文档重算 param_meta/modes。
     # 默认 true 保持原行为；只改了说明性段落（不动输入规范表格）时传
     # false，可避免「改一句描述却把参数元数据重算一遍」——确定性解析
@@ -3785,38 +3827,31 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
     # 是就地写 definitions/<id>.md——内置文档仅超级管理员可改，普通用户先 fork
     from app.api.deps import ensure_can_touch_builtin
     ensure_can_touch_builtin(entry.get("source"), action="修改")
-    if not req.spec_md.strip():
-        # 旧资源可能只有注册表条目。仅更新治理元数据，保留磁盘上的文档。
-        if req.governance is not None:
-            updates = spec_updates(entry.get("raw_md"), req.governance, ToolGovernanceMeta,
-                                   previous=entry.get("governance"))
-            await registry.update(tool_id, updates)
-            return {"saved": tool_id}
-        raise HTTPException(400, "文档内容不能为空")
-
-    # 从新文档重新解析 param_meta / modes 一并写回 registry。
-    # 此前只更新 raw_md：界面上改了输入规范表格（如 mode 默认值）或
-    # 新增模式定义章节后，registry 里的 param_meta/modes 仍是旧值，
-    # 执行参数表单与多模式选择都不生效（表现为"改了但没改"）。
-    #
-    # 解析策略：确定性解析优先（界面手工编辑是高频操作，LLM 提取既慢
-    # 又可能改写参数语义），仅当确定性解析拿不到参数时才走 LLM 兜底；
-    # 同名参数继承旧条目的 hints，避免编辑一次默认值就把候选值弄丢。
-    updates = spec_updates(req.spec_md, req.governance, ToolGovernanceMeta,
-                           previous=entry.get("governance"))
-    param_meta: list = []
-    if req.resync_params:
-        param_meta, modes = await _parse_params_from_spec_async(
-            updates["raw_md"], entry.get("param_meta") or [])
-        if param_meta:
-            updates["param_meta"] = param_meta
-        updates["modes"] = modes
-
-    await registry.update(tool_id, updates)
-    try:
-        _write_spec_files(tool_id, updates["raw_md"])
-    except Exception:
-        logger.debug("save_spec 捕获异常", exc_info=True)
+    with spec_validation():
+        md = req.spec_md
+        if not md.strip():
+            if req.governance is None and req.contract is None:
+                raise HTTPException(400, "文档内容不能为空")
+            # Legacy governance-only updates leave disk documents untouched.
+            if not entry.get("contract") and req.contract is None:
+                updates = spec_updates(entry.get("raw_md"), req.governance, ToolGovernanceMeta,
+                                       previous=entry.get("governance"))
+                await registry.update(tool_id, updates)
+                return {"saved": tool_id}
+            md = spec_text(registry._get_impl_dir() / tool_id) or entry.get("raw_md", "")
+        md = with_contract(md, req.contract, replace=not req.spec_md.strip())
+        updates = spec_updates(md, req.governance, ToolGovernanceMeta,
+                               previous=entry.get("governance"))
+        if req.resync_params:
+            args = (updates["raw_md"], entry.get("param_meta") or [])
+            if updates.get("contract"):
+                param_meta, modes = _parse_params_from_spec(*args)
+            else:
+                param_meta, modes = await _parse_params_from_spec_async(*args)
+            if param_meta:
+                updates["param_meta"] = param_meta
+            updates["modes"] = modes
+        await registry.update(tool_id, updates)
     return {
         "saved": tool_id,
         "param_meta": updates.get("param_meta", entry.get("param_meta") or []),
@@ -3920,7 +3955,9 @@ async def fork_tool(tool_id: str):
     if _fork.is_owner(entry, "tools", tool_id):
         raise HTTPException(400, "当前身份已是该工具的所有者，直接编辑即可，无需复制副本")
 
-    n = _fork.fork_copy("tools", tool_id)
+    with spec_validation():
+        patch = _fork.spec_patch("tools", tool_id, root=_fork.upstream_root("tools", tool_id), previous=entry)
+        n = _fork.fork_copy("tools", tool_id)
     # fork 基准快照：三方对比（base/upstream/local）的依据。必须放在
     # fork_copy 之后——fork_copy 会清掉旧副本与旧基准。
     _fork.snapshot_fork_base("tools", tool_id)
@@ -3928,6 +3965,7 @@ async def fork_tool(tool_id: str):
     # 用 fork_copy 后「当前上游内容」的哈希做基准——上游比对以此为锚。
     from datetime import datetime as _dt
     await registry.update(tool_id, {
+        **patch,
         "forked_from": {
             "forked_at": _dt.now().isoformat(timespec="seconds"),
             "builtin_hash": _fork.content_hash(
@@ -3996,7 +4034,14 @@ async def tool_fork_sync(tool_id: str, req: ForkSyncRequest):
         VersionStore(impl_dir, "tool.py").snapshot(
             "pre-sync", get_current_user_id())
     try:
-        return _fork.sync_files("tools", tool_id, req.files, force=req.force)
+        with spec_validation():
+            report = _fork.sync_files("tools", tool_id, req.files, force=req.force)
+            if any(path.endswith(("/spec.md", f"/definitions/{tool_id}.md"))
+                   for path in report["synced"]):
+                patch = _fork.spec_patch("tools", tool_id, previous=entry)
+                if patch:
+                    await registry.update(tool_id, patch)
+            return report
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
 
@@ -4121,12 +4166,11 @@ async def execute_tool(tool_id: str, req: ExecuteToolRequest):
     entry = await registry.get(tool_id)
     if not entry: raise HTTPException(404, f"Tool '{tool_id}' not found")
 
-    result = await ToolExecutor.execute(
-        tool_id=tool_id,
-        params=req.params,
-        timeout=None,
-    )
-    return {"status": "success", "result": result}
+    with spec_validation():
+        contract = _ports_contract(entry) if entry.get("contract") is not None else None
+        params = contract.tool_params(req.entry_port, req.params) if contract else req.params
+    result = await ToolExecutor.execute(tool_id=tool_id, params=params, timeout=None)
+    return {"status": "success", "result": _checked_tool_result(contract, params, result)}
 
 
 @router.get("/search/find")

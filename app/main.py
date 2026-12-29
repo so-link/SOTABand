@@ -139,6 +139,8 @@ async def lifespan(app: FastAPI):
         await cron_scheduler.shutdown()
     except Exception:
         logging.getLogger(__name__).exception("关闭调度器失败")
+    from core.runtime.workbench_manager import workbench_runtime
+    await workbench_runtime.shutdown()
     for agent_id in list(getattr(agent_factory, "_processes", {}).keys()):
         try:
             await agent_factory.stop(agent_id)

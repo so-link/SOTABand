@@ -2,23 +2,25 @@
 
 import hashlib
 from contextlib import contextmanager
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from filelock import FileLock, Timeout
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, StrictBool
 
-from app.api.deps import current_role, require_login, require_superuser
+from app.api.deps import current_role, require_login, require_superuser, spec_validation
 from config.settings import settings
-from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta
-from core.resource.registry.agent_registry import AgentRegistry
-from core.resource.registry.tool_registry import ToolRegistry
+from core.resource.contract import ResourceContract
+from core.resource.governance import frontmatter
 from core.runtime.deployment import Deployment, Identifier, load_deployment
 from core.runtime.release import valid_release_resource_id
-from core.scheme.deployment_check import WorkbenchValidator
-from core.scheme.models import TaskScheme
+from core.runtime.workbench_manager import workbench_runtime, workbench_validator
+from core.scheme.models import AnyScheme, GraphScheme, parse_scheme
 from core.scheme.store import SchemeStore
 from core.security.trusted_boundary import load_manifests
 from core.user_paths import current_uid, user_home
+
+SchemeBody = Annotated[AnyScheme, BeforeValidator(parse_scheme)]
 
 router = APIRouter(dependencies=[Depends(require_login)])
 
@@ -59,23 +61,7 @@ async def validator(deployment=None):
     except (ValueError, OSError, TypeError):
         # 无效签审由发布加载器拒绝，工作台仍可查看和修正方案。
         manifests = None
-    agents = await AgentRegistry().list_all(current_uid())
-    tools = await ToolRegistry().list_all()
-    return WorkbenchValidator(
-        {
-            r["id"]: AgentGovernanceMeta.model_validate(r["governance"])
-            for r in agents
-            if r.get("status", "active") == "active"
-        },
-        {
-            r["id"]: ToolGovernanceMeta.model_validate(r["governance"])
-            for r in tools
-            if r.get("status", "active") == "active"
-        },
-        deployment,
-        {r["id"] for r in agents if r.get("role") == "web-service"},
-        manifests,
-    )
+    return await workbench_validator(deployment, manifests)
 
 
 def check(item, items, guard):
@@ -83,7 +69,10 @@ def check(item, items, guard):
     others = [s for _, s in items.values() if s.enabled and s.scheme_id != item.scheme_id]
     errors = list(guard.issues([*others, candidate]))
     warnings = list(dict.fromkeys(guard.notes(candidate)))
-    return {"valid": not errors, "errors": errors, "warnings": warnings}
+    report = {"valid": not errors, "errors": errors, "warnings": warnings}
+    if isinstance(candidate, GraphScheme):
+        report["diagnostics"] = [d.model_dump() for d in guard.compiler.diagnostics(candidate)]
+    return report
 
 
 @contextmanager
@@ -121,7 +110,7 @@ class DeploymentDraft(BaseModel):
     revision: str
     capabilities: list[Identifier]
     services: list[ServiceDraft]
-    scheme: TaskScheme | None = None
+    scheme: SchemeBody | None = None
 
 
 def revision(deployment):
@@ -205,7 +194,15 @@ async def list_schemes():
                 "version": s.version,
                 "trigger_types": s.trigger_types,
                 "enabled": s.enabled,
-                "role_count": len(s.roles),
+                **(
+                    {
+                        "schema_version": 2,
+                        "node_count": len(s.nodes),
+                        "role_count": sum(n.kind == "agent" for n in s.nodes),
+                    }
+                    if isinstance(s, GraphScheme)
+                    else {"role_count": len(s.roles)}
+                ),
                 "edge_count": len(s.edges),
                 "validation": check(s, items, guard),
             }
@@ -216,13 +213,28 @@ async def list_schemes():
     }
 
 
+@router.get("/graph/resources")
+async def graph_resources():
+    guard = await validator()
+    compiler = guard.compiler
+    items = []
+    for kind, index in (("agent", guard.agents), ("tool", guard.tools)):
+        for rid in sorted(index):
+            try:
+                spec = compiler.contract(kind, rid)
+            except ValueError:
+                continue
+            items.append({"id": rid, "kind": kind, "contract": spec.model_dump(exclude_unset=True)})
+    return {"resources": items}
+
+
 @router.get("/{scheme_id}")
 async def get_scheme(scheme_id: str):
     return lookup(catalog(), scheme_id)[1]
 
 
 @router.post("")
-async def create_scheme(item: TaskScheme):
+async def create_scheme(item: SchemeBody):
     guard = await validator()
     with editing() as items:
         if item.scheme_id in items:
@@ -231,7 +243,7 @@ async def create_scheme(item: TaskScheme):
 
 
 @router.put("/{scheme_id}")
-async def update_scheme(scheme_id: str, item: TaskScheme):
+async def update_scheme(scheme_id: str, item: SchemeBody):
     if scheme_id != item.scheme_id:
         raise HTTPException(409, "方案 ID 不可修改")
     guard = await validator()
@@ -251,7 +263,7 @@ async def delete_scheme(scheme_id: str):
 
 
 @router.post("/{scheme_id}/validate")
-async def validate_scheme(scheme_id: str, draft: TaskScheme | None = None):
+async def validate_scheme(scheme_id: str, draft: SchemeBody | None = None):
     items = catalog()
     item = draft or lookup(items, scheme_id)[1]
     if item.scheme_id != scheme_id:
@@ -272,3 +284,55 @@ async def disable_scheme(scheme_id: str):
     with editing() as items:
         path, item = lookup(items, scheme_id)
         return persist(item.model_copy(update={"enabled": False}), items, None, path)
+
+
+class StartBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    payload: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class DebugBody(StartBody):
+    scheme: GraphScheme | None = None
+    mock_tools: dict[str, dict | list[dict]] = Field(default_factory=dict)
+
+
+async def submit(sid, body):
+    options = {}
+    if isinstance(body, DebugBody):
+        options = {
+            "debug": True,
+            "scheme": body.scheme.model_dump(mode="json") if body.scheme else None,
+            "mock_tools": body.mock_tools,
+        }
+    try:
+        ack = await workbench_runtime.start(current_uid(), sid, body.payload, **options)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    if ack.get("code") == "INVALID_GRAPH":
+        raise HTTPException(422, ack["message"])
+    return ack
+
+
+@router.post("/{scheme_id}/runs")
+async def start_run(scheme_id: str, body: StartBody):
+    return await submit(scheme_id, body)
+
+
+@router.post("/{scheme_id}/debug-runs")
+async def debug_run(scheme_id: str, body: DebugBody):
+    return await submit(scheme_id, body)
+
+
+class ContractPreview(BaseModel):
+    kind: Literal["agent", "tool"]
+    spec_md: str
+
+
+@router.post("/graph/contract")
+async def preview_contract(body: ContractPreview):
+    with spec_validation():
+        header = frontmatter(body.spec_md)
+        if "contract" not in header:
+            return {"contract": None}
+        spec = ResourceContract.parse(header["contract"], body.kind, role=header.get("role"))
+        return {"contract": spec.model_dump(exclude_unset=True)}

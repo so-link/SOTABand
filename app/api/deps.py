@@ -14,6 +14,9 @@ main.py 中间件的 401 语义完全一致（"该操作需要登录"），前�
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
+import yaml
 from fastapi import HTTPException
 
 from core.auth.session import AuthUser, get_current_user
@@ -87,3 +90,11 @@ def ensure_can_touch_builtin(layer_hit: str | None, *, action: str = "修改") -
         detail=f"公共资源仅系统身份可以{action}；超级用户请在「用户管理」切换到系统身份"
                "（或调用 POST /api/auth/act-as-system），普通用户可以「复制为我的副本」后修改自己的版本",
     )
+
+@contextmanager
+def spec_validation():
+    """Convert YAML, contract and port validation errors at the HTTP boundary."""
+    try:
+        yield
+    except (ValueError, yaml.YAMLError) as exc:
+        raise HTTPException(422, f"资源规范或端口校验失败: {exc}") from exc

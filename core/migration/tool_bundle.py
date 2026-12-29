@@ -34,8 +34,93 @@ import time
 import zipfile
 from pathlib import Path, PureWindowsPath
 
+import yaml
+
 from core.resource import paths
+from core.resource.contract import ResourceContract
+from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta, frontmatter, normalize
 from core.resource.registry.tool_registry import ToolRegistry
+
+
+def _bundle_entry(zf: zipfile.ZipFile) -> dict:
+    # Legacy archives may omit the index. A corrupt index must not silently
+    # erase a contract which exists only in registry_entry.json.
+    if "registry_entry.json" not in zf.namelist():
+        return {}
+    entry = json.loads(zf.read("registry_entry.json"))
+    if isinstance(entry, dict):
+        return entry
+    raise ValueError("registry_entry.json 必须为对象")
+
+
+def _export_source(root: Path, kind: str, rid: str):
+    """Pin all three sources to the visible resource's root.
+
+    List views tolerate broken indices and fill absent governance with defaults.
+    Neither transformation is appropriate for comparing the original declarations.
+    """
+    base = root / (kind + "s")
+    rows = json.loads((base / "registry.json").read_bytes())
+    entry = next((r for r in rows if r.get("id") == rid), None)
+    if entry is None:
+        raise ValueError(f"导出时资源索引已变更: {rid}")
+    definition = base / "definitions" / f"{rid}.md"
+    impl = base / "implementations" / rid
+    return (
+        entry,
+        definition if definition.is_file() else None,
+        impl if (impl / f"{kind}.py").is_file() else None,
+    )
+
+
+def _bundle_specs(kind, entry, definition, files, *, prefix="", manifest_role=None):
+    """Validate all supplied declarations before backup, then mirror the V2 source.
+
+    On export filenames include implementations/<id>/, on import they are relative.
+    No-contract archives retain their original file layout and Markdown bytes.
+    """
+    entry = dict(entry) if isinstance(entry, dict) else {}
+    model = AgentGovernanceMeta if kind == "agent" else ToolGovernanceMeta
+    runtime = prefix + "spec.md"
+    copies = [data for name, data in files if name == runtime]
+    docs = [data.decode("utf-8-sig", errors="replace") for data in (definition, *copies) if data]
+    if entry.get("raw_md"):
+        if not isinstance(entry["raw_md"], str):
+            raise ValueError("registry_entry.json 的 raw_md 必须为字符串")
+        docs.append(entry["raw_md"])
+    try:
+        headers = [frontmatter(md) for md in docs]
+        # Do not let a higher-priority declaration hide an invalid secondary one.
+        normalize({k: v for k, v in entry.items() if k != "raw_md"}, model)
+        for md in docs:
+            normalize({"raw_md": md}, model)
+    except yaml.YAMLError as exc:
+        raise ValueError("迁移包 YAML 规范无效") from exc
+    declarations = [h["contract"] for h in headers if "contract" in h]
+    if entry.get("contract") is not None:
+        declarations.append(entry["contract"])
+    if not declarations:
+        return (normalize(entry, model) if prefix else entry), definition
+    roles = [entry.get("role"), *(h.get("role") for h in headers), manifest_role]
+    if kind == "agent":
+        if "interactive" in roles:
+            raise ValueError("interactive Agent 不能声明 V2 contract")
+        entry["role"] = next((r for r in roles if r), "task")
+    parsed = [ResourceContract.parse(value, kind) for value in declarations]
+    if any(c != parsed[0] for c in parsed[1:]):
+        raise ValueError("迁移包 registry_entry.json 与 Markdown 的 contract 不一致")
+    # The editor source owns the body. Preserve governance from a secondary copy
+    # when the only declaration is in that copy.
+    if entry.get("governance") is None:
+        for header in headers:
+            if header.get("governance") is not None:
+                entry["governance"] = header["governance"]
+                break
+    entry = normalize({**entry, "contract": declarations[0], "raw_md": docs[0] if docs else ""}, model)
+    data = entry["raw_md"].encode("utf-8")
+    files[:] = [(name, b) for name, b in files if name != runtime]
+    files.append((runtime, data))
+    return entry, data
 
 
 def _check_shared_libs(code: str, rel: str) -> None:
@@ -275,14 +360,11 @@ def _build_bundle(
     if entry is None:
         raise ValueError(f"工具不存在: {tool_id}")
 
-    reg = _registry()
-    def_file = reg.find_def_file(tool_id)
-    impl_dir = reg.find_impl_dir(tool_id)
+    entry, def_file, impl_dir = _export_source(origin, "tool", tool_id)
     if def_file is None and impl_dir is None:
         raise ValueError(f"工具 {tool_id} 的定义文件与实现目录都不存在，无法导出")
 
     spec_bytes = def_file.read_bytes() if def_file else b""
-    spec_md = spec_bytes.decode("utf-8", errors="replace")
 
     payload: list[tuple[str, bytes]] = []
     skipped: list[dict] = []
@@ -297,6 +379,10 @@ def _build_bundle(
         payload.append((f"implementations/{tool_id}/{rel}", data))
         total += len(data)
 
+    entry, spec_bytes = _bundle_specs(
+        "tool", entry, spec_bytes, payload, prefix=f"implementations/{tool_id}/"
+    )
+    spec_md = spec_bytes.decode("utf-8", errors="replace")
     if spec_bytes:
         payload.insert(0, (f"definitions/{tool_id}.md", spec_bytes))
 
@@ -484,11 +570,7 @@ def import_tool(
         def_path = def_dir / f"{tool_id}.md"
         impl_dir = impl_root / tool_id
 
-        reg_entry = None
-        try:
-            reg_entry = json.loads(zf.read("registry_entry.json").decode("utf-8"))
-        except Exception:
-            reg_entry = None
+        reg_entry = _bundle_entry(zf)
 
         existing_entry, existing_origin = _find_entry(tool_id)
         # 公共层同 id 允许导入：resource_roots() 私有优先，私有副本遮蔽公共
@@ -534,6 +616,8 @@ def import_tool(
             if total > MAX_TOTAL_MB * 1024 * 1024:
                 raise ValueError(f"解压后总量超过 {MAX_TOTAL_MB}MB 上限")
             plan.append((rel, data))
+
+        reg_entry, spec_bytes = _bundle_specs("tool", reg_entry, spec_bytes, plan)
 
         # 落盘前静态安全审查：与 /api/tool/import 同一闸门，被阻断的代码不落盘。
         from core.security.code_scan import check_undeclared_imports, scan_code

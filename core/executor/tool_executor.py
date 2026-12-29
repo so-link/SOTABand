@@ -554,13 +554,23 @@ class ToolExecutor:
                 "instance_generation",
                 "scope",
                 "scheme_id",
+                "node_id",
+                "caller_kind",
+                "activation_id",
+                "execution_profile",
+                "execution_output_dir",
             )
             if key in envelope
         }
         context.update(caller_agent_id=caller_agent_id, caller_role=caller_role, tool_id=tool_id)
+        from core.run.models import now_ms
+
+        deadline = context.get("deadline_ms")
+        timeout = (deadline - now_ms()) / 1000 if deadline is not None else 60
+        if timeout <= 0:
+            return {"status": "rejected", "code": "DEADLINE", "dispatch_state": "not_dispatched"}
         _permits[ticket] = (asyncio.current_task(), tool_id, params, release, context)
         try:
-            timeout = 60
             return await cls.execute(tool_id, params, timeout=timeout, _ticket=ticket)
         finally:
             _permits.pop(ticket, None)
@@ -646,6 +656,9 @@ class ToolExecutor:
             if permit:
                 _env["SOTABAND_AGENT_ID"] = permit[4]["caller_agent_id"]
                 _env["SOTABAND_TOOL_CONTEXT"] = json.dumps(permit[4])
+                if permit[4].get("execution_profile") == "v2_graph":
+                    _cwd = permit[4]["execution_output_dir"]
+                    _env["SOTABAND_OUTPUT_DIR"] = _cwd
                 _env["SOTABAND_RESOURCE_SCOPE"] = json.dumps(release.scope)
                 _env["SOTABAND_API_PERMISSIONS"] = json.dumps(release.api_ids(None, tool=True))
             proc = await asyncio.create_subprocess_exec(
@@ -683,7 +696,9 @@ class ToolExecutor:
             if from_registry and result.get("status") == "success":
                 cls._bump_usage(tool_id)
             # 产物文件登记：工具返回的 *_path 换成前端可用的 file_id
-            if result.get("status") == "success":
+            if result.get("status") == "success" and not (
+                permit and permit[4].get("execution_profile") == "v2_graph"
+            ):
                 cls._register_artifacts(result)
             return result
 

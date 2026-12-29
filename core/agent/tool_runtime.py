@@ -176,9 +176,10 @@ class ToolRuntime:
         return status
 
     async def _start_one(self, tool_id: str) -> dict:
+        from core.agent.base import in_graph_execution
         from core.user_paths import is_onboard_mode
 
-        if is_onboard_mode():
+        if is_onboard_mode() or in_graph_execution():
             return {"tool_id": tool_id, "status": "blocked", "error": "ToolGateway required"}
         async with self._lock:
             from core.resource.governance import ToolGovernanceMeta
@@ -287,9 +288,10 @@ class ToolRuntime:
 
     async def call(self, tool_id: str, params: dict, timeout: float | None = 300) -> dict | None:
         """同一个 Worker 一次只允许一组完整请求与响应。"""
+        from core.agent.base import in_graph_execution
         from core.user_paths import is_onboard_mode
 
-        if is_onboard_mode():
+        if is_onboard_mode() or in_graph_execution():
             return {
                 "status": "failed",
                 "code": "POLICY_FORBIDDEN",

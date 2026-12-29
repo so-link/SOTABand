@@ -1,11 +1,16 @@
 """治理声明只描述资源。trusted_boundary 的批准记录由发布方独立维护。"""
 
+import json
 import logging
 import re
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
+
+from core.resource.contract import ResourceContract, SpecLoader
 
 logger = logging.getLogger(__name__)
 
@@ -53,37 +58,130 @@ class ToolGovernanceMeta(ToolGovernancePatch):
 
 
 _HEADER = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", re.MULTILINE | re.DOTALL)
-_FIELD = re.compile(r"^governance:[^\n]*(?:\n(?:\r?\n)*[ \t]+[^\n]*)*", re.MULTILINE)
+# Only for repairing a legacy, syntactically broken governance block.
+_LEGACY = re.compile(r"^governance:[^\n]*(?:\n(?:\r?\n)*[ \t]+[^\n]*)*", re.MULTILINE)
 
 
-def _render_spec(md, meta):
-    """只替换治理段，保留文档其余内容。"""
-    line = "governance: " + meta.model_dump_json()
+def frontmatter(md: str) -> dict:
     header = _HEADER.match(md)
     if not header:
-        return "---\n" + line + "\n---\n" + md
-    body, count = _FIELD.subn(lambda _: line, header[1])
-    if not count:
-        body += line + "\n"
+        if md.startswith("---") and re.search(r"(?m)^contract\s*:", md):
+            raise ValueError("contract: frontmatter 缺失结束分隔符")
+        return {}
+    body = header[1]
+    if re.search(r"(?m)^(contract|governance):[^\s]", body):
+        raise ValueError("invalid governance or contract declaration")
+    try:
+        data = yaml.load(body, Loader=SpecLoader)
+    except (ValueError, yaml.YAMLError):
+        # Old V1 documents sometimes have non-YAML metadata.
+        if "governance" in body or "contract" in body:
+            raise
+        return {}
+    if isinstance(data, dict):
+        return data
+    if "governance" in body or "contract" in body:
+        raise ValueError("invalid frontmatter mapping")
+    return {}
+
+
+def _replace_section(md: str, key: str, encoded: str) -> str:
+    """Splice one top-level YAML pair. Never dump or reformat sibling nodes."""
+    newline = "\r\n" if md.startswith("---\r\n") else "\n"
+    line = f"{key}: {encoded}"
+    header = _HEADER.match(md)
+    if not header:
+        frontmatter(md)  # Do not mask a contract with a missing closing delimiter.
+        return newline.join(["---", line, "---", md])
+    body = header[1]
+    try:
+        if re.search(r"(?m)^governance:[^\s]", body):
+            raise yaml.YAMLError("invalid governance")
+        root = yaml.compose(body, Loader=SpecLoader)
+    except yaml.YAMLError:
+        if key != "governance" or not _LEGACY.search(body):
+            raise
+        body = _LEGACY.sub(lambda _: line, body)
+    else:
+        if root is not None and not isinstance(root, yaml.MappingNode):
+            raise ValueError("invalid frontmatter mapping")
+        for name, value in root.value if root else []:
+            if name.value != key:
+                continue
+            start, end = name.start_mark.index, value.end_mark.index
+            if end < start:
+                raise ValueError(f"cannot rewrite aliased {key}")
+            # Block nodes end at the next key (including its leading comments).
+            if isinstance(value, yaml.CollectionNode) and not value.flow_style:
+                while (
+                    isinstance(value, yaml.CollectionNode) and not value.flow_style and value.value
+                ):
+                    last = value.value[-1]
+                    child = last[1] if isinstance(last, tuple) else last
+                    if child.start_mark.index <= value.start_mark.index:
+                        raise ValueError(f"cannot rewrite recursive or aliased {key}")
+                    value = child
+                end = value.end_mark.index
+            # A literal or folded scalar includes the terminating line break.
+            # Leave a separator in place before the next key or closing delimiter.
+            if body[:end].endswith(newline):
+                end -= len(newline)
+            body = body[:start] + line + body[end:]
+            break
+        else:
+            if root and root.flow_style:
+                i = root.end_mark.index - 1
+                body = body[:i] + (", " if root.value else "") + f'"{key}": {encoded}' + body[i:]
+            else:
+                body += line + newline
     return md[: header.start(1)] + body + md[header.end(1) :]
 
 
+def _render_spec(md, meta):
+    return _replace_section(md, "governance", meta.model_dump_json())
+
+
+def with_contract(md: str, contract: dict | None, *, replace=False) -> str:
+    """An explicitly supplied JSON contract is saved in the same Markdown source."""
+    if contract is None:
+        return md
+    declared = frontmatter(md)
+    if "contract" in declared:
+        old = declared["contract"]
+        if isinstance(old, dict) and {"version": 2, **old} == {"version": 2, **contract}:
+            return md
+        if not replace:
+            raise ValueError("contract 与规范文档中的声明不一致")
+    return _replace_section(
+        md, "contract", json.dumps(contract, ensure_ascii=False, allow_nan=False)
+    )
+
+
 def normalize(resource, model, *, partial=False, previous=None):
-    """两处声明都须合法，同时存在时以显式字段为准。"""
+    """两处声明都须合法，同时存在时以显式治理字段为准。"""
     resource = dict(resource)
     md = resource.get("raw_md") or ""
-    header = _HEADER.match(md)
+    header = frontmatter(md)
+    kind = "agent" if model is AgentGovernanceMeta else "tool"
+    if "contract" in header or resource.get("contract") is not None:
+        role = resource.get("role")
+        if header.get("role") == "interactive":
+            role = "interactive"
+        value = header.get("contract", resource.get("contract"))
+        contract = ResourceContract.parse(value, kind, role=role)
+        index = contract.model_dump(exclude_unset=True)
+        index["version"] = 2
+        resource["contract"] = index
+        if kind == "agent":
+            resource["tools"] = contract.required_tools
+        if "contract" not in header and "raw_md" in resource:
+            md = resource["raw_md"] = with_contract(md, index)
     value = resource.pop("governance", None)
     meta = merge_governance(previous, value, model) if value is not None else None
-    if header:
-        for field in _FIELD.finditer(header[1]):
-            data = yaml.safe_load(field[0])
-            if not isinstance(data, dict) or "governance" not in data:
-                raise ValueError("invalid governance declaration")
-            if data["governance"] is not None:
-                declared = merge_governance(previous, data["governance"], model)
-                if meta is None:
-                    meta = declared
+    if header.get("governance") is not None:
+        declared = merge_governance(previous, header["governance"], model)
+        if meta is None:
+            meta = declared
     if meta is None:
         if partial:
             return resource
@@ -92,6 +190,63 @@ def normalize(resource, model, *, partial=False, previous=None):
         resource["raw_md"] = _render_spec(md, meta)
     resource["governance"] = meta.model_dump()
     return resource
+
+
+def spec_text(impl_dir: Path) -> str | None:
+    """Prefer the editor source. Old resources sometimes only have the runtime copy."""
+    definition = impl_dir.parent.parent / "definitions" / f"{impl_dir.name}.md"
+    for path in (definition, impl_dir / "spec.md"):
+        if path.is_file():
+            return path.read_bytes().decode("utf8")
+    return None
+
+
+@contextmanager
+def synced_spec(impl_dir: Path, entry: dict, updates: dict):
+    """Write both Markdown copies under the registry lock. Restore on index failure."""
+    if "raw_md" not in updates and updates.get("contract"):
+        updates["raw_md"] = with_contract(
+            spec_text(impl_dir) or "", updates["contract"], replace=True
+        )
+    if "raw_md" not in updates:
+        if entry.get("contract") and "role" in entry:
+            if updates.get("role") == "interactive":
+                raise ValueError("interactive Agent 不能声明 V2 contract")
+            updates["tools"] = entry["contract"].get("required_tools", [])
+        yield
+        return
+    md = updates["raw_md"]
+    content = md.encode("utf8")
+    if entry.get("contract") and not updates.get("contract"):
+        entry.pop("contract")
+        if "tools" in entry:
+            entry["tools"] = []
+    if updates.get("contract") and entry.get("role") == "interactive":
+        raise ValueError("interactive Agent 不能声明 V2 contract")
+    definition = impl_dir.parent.parent / "definitions" / f"{impl_dir.name}.md"
+    runtime = impl_dir / "spec.md"
+    if runtime.is_file() and runtime.read_bytes() != content:
+        from core.resource.versioning import VersionStore
+        from core.user_context import get_current_user_id
+
+        filename = "agent.py" if impl_dir.parent.parent.name == "agents" else "tool.py"
+        VersionStore(impl_dir, filename).snapshot("save-spec", get_current_user_id())
+    old = {}
+    try:
+        for path in (definition, impl_dir / "spec.md"):
+            before = path.read_bytes() if path.is_file() else None
+            if before != content:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                old[path] = before
+                path.write_bytes(content)
+        yield
+    except BaseException:
+        for path, content in old.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
+        raise
 
 
 def merge_governance(previous, patch, model):
@@ -113,7 +268,7 @@ def spec_updates(raw_md, governance, model, *, previous=None):
     updates = {"governance": meta.model_dump()}
     if raw_md is not None:
         updates["raw_md"] = _render_spec(raw_md, meta) if raw_md else ""
-    return updates
+    return normalize(updates, model, partial=True)
 
 
 # 宿主只安装启用方案和部署服务的资源视图。子进程经启动环境取得同一白名单。
@@ -130,7 +285,6 @@ def active_release():
 
 
 def visible_entries(entries, model):
-    import json
     import os
 
     from core.user_paths import is_onboard_mode
@@ -158,13 +312,22 @@ def visible_entries(entries, model):
             else:
                 summary = str(exc).split("\n", 1)[0]
             logger.warning(
-                "资源 %s 的 governance 无效，工作台使用默认值 (%s: %s)",
-                entry.get("id"), type(exc).__name__, summary,
+                "资源 %s 的 governance/contract 无效，工作台降级读取 (%s: %s)",
+                entry.get("id"),
+                type(exc).__name__,
+                summary,
             )
-            defaults = model()
+            try:
+                defaults = model.model_validate(entry.get("governance", {}))
+            except ValidationError:
+                defaults = model()
             item = {**entry, "governance": defaults.model_dump()}
+            item.pop("contract", None)
             if md := entry.get("raw_md"):
-                item["raw_md"] = _render_spec(md, defaults) if isinstance(md, str) else ""
+                try:
+                    item["raw_md"] = _render_spec(md, defaults) if isinstance(md, str) else ""
+                except (ValueError, yaml.YAMLError):
+                    item["raw_md"] = md
         result.append(item)
     return result
 

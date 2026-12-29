@@ -2,12 +2,14 @@
 
 import asyncio
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Literal
 
 from core.agent.protocol import RunContext
@@ -57,6 +59,11 @@ class AgentContext:
     run: RunContext = field(default_factory=dict)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     caller_agent_id: str = ""
+    entry_port: str = "default"
+    node_id: str = ""
+    instance_id: str = ""
+    activation_id: str = ""
+    out_dir: Path | None = None
 
     def remaining_budget_ms(self) -> int | None:
         deadline = self.run.get("deadline_ms")
@@ -64,6 +71,13 @@ class AgentContext:
 
 
 current_context: ContextVar[AgentContext | None] = ContextVar("agent_context", default=None)
+
+
+def in_graph_execution() -> bool:
+    ctx = current_context.get()
+    return os.getenv("SOTABAND_GRAPH_NODE") == "1" or bool(
+        ctx and ctx.run.get("execution_profile") == "v2_graph"
+    )
 
 
 @dataclass
@@ -258,8 +272,16 @@ class BaseAgent(ABC):
     async def run_status(self, run_id, timeout=10):
         return await self.runtime_call("run.status", {"run_id": run_id}, timeout)
 
+    @staticmethod
+    def emit_outputs(outputs: dict[str, dict]) -> dict:
+        return {"event": "node_outputs", "data": outputs}
+
+    def emit_output(self, port: str, data: dict) -> dict:
+        return self.emit_outputs({port: data})
+
     async def call_tool(
-        self, tool_id: str, params: dict | None = None, *, operation_id: str | None = None
+        self, tool_id: str, params: dict | None = None, *, operation_id: str | None = None,
+        entry_port: str | None = None,
     ) -> dict:
         """统一调用已注册工具。
 
@@ -275,7 +297,7 @@ class BaseAgent(ABC):
         from core.resource.registry.tool_registry import find_tool_entry
         from core.user_paths import is_onboard_mode
 
-        gateway = is_onboard_mode() or self.config.get("use_tool_gateway") is True
+        gateway = in_graph_execution() or is_onboard_mode() or self.config.get("use_tool_gateway") is True
         meta = (
             None
             if gateway
@@ -291,7 +313,10 @@ class BaseAgent(ABC):
             if operation_id is None:
                 operation_id = uuid4().hex
             if self._bus is not None:
-                reply = await self._bus.tool_gateway_call(tool_id, params, operation_id=operation_id)
+                options = {"entry_port": entry_port} if entry_port is not None else {}
+                reply = await self._bus.tool_gateway_call(
+                    tool_id, params, operation_id=operation_id, **options
+                )
                 if reply.get("ok"):
                     return reply["result"]
                 error = reply.get("error") or "gateway unavailable"
@@ -302,6 +327,13 @@ class BaseAgent(ABC):
                 dispatch_state="unknown" if sent else "not_dispatched",
                 status="unknown" if sent else "rejected", message=error,
                 code="UNKNOWN" if sent else "ACCESS_DENIED").model_dump()
+        if entry_port is not None:
+            from core.resource.contract import ResourceContract
+            raw = (find_tool_entry(tool_id) or {}).get("contract")
+            contract = ResourceContract.parse(raw, "tool")
+            if contract.protocol_mode != "ports":
+                raise ValueError("entry_port requires ports tool")
+            params = contract.tool_params(entry_port, params)
         # 参数中的 file_id → 真实路径（常驻 Worker 绕过 ToolExecutor，转换
         # 要在这里也做一次；resolve_params 幂等，ToolExecutor 内再调无害）
         try:
@@ -334,6 +366,8 @@ class BaseAgent(ABC):
         # 产物登记：常驻 Worker 绕过了 ToolExecutor 出口的登记，在这里补齐
         # （register_result_paths 幂等：回退路径登记过的 id 复用不变）
         if isinstance(result, dict) and result.get("status") == "success":
+            if entry_port is not None:
+                contract.validate_outputs(entry_port, result.get("port_outputs"))
             try:
                 from core import user_files
 

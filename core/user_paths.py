@@ -267,3 +267,13 @@ def safe_rel_path(raw: str) -> str:
         if stem in _WIN_RESERVED_NAMES:
             raise ValueError(f"文件名是 Windows 保留名: {part!r}")
     return "/".join(parts)
+
+
+def execution_output_dir(run_id: str, node_id: str, activation_id: str) -> Path:
+    """Unique writable root for a graph activation, relative to the executing UID."""
+    home = user_home().resolve()
+    folder = (home / "runs" / run_id / node_id / activation_id).resolve()
+    if not folder.is_relative_to(home):
+        raise ValueError("invalid graph output directory")
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder

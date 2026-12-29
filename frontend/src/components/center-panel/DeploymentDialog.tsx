@@ -36,8 +36,8 @@ export function DeploymentDialog({ deployment }: { deployment: DeploymentView })
   const validDraft =
     draft &&
     /^[\p{L}\p{N}_-]+$/u.test(draft.scheme_id) &&
-    Object.keys(draft.roles).length > 0 &&
-    Object.values(draft.roles).every((r) => r.agent_id)
+    ('nodes' in draft || (Object.keys(draft.roles).length > 0 &&
+    Object.values(draft.roles).every((r) => r.agent_id)))
   const [includeDraft, setIncludeDraft] = useState(true)
   function resetReport() {
     setReport(null)

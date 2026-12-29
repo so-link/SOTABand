@@ -1,9 +1,10 @@
+import type { Fields } from '@/types/graph'
 /** 定时任务 API（后端 core/cron，SQLite storage/platform.db） */
 
 export interface CronJob {
   id: string
   name: string
-  kind: 'tool' | 'agent'
+  kind: 'tool' | 'agent' | 'scheme'
   target_id: string
   params: Record<string, unknown>
   cron: string
@@ -24,7 +25,7 @@ export interface CronRun {
   job_id: string
   started_at: number
   finished_at: number | null
-  status: 'running' | 'success' | 'failed' | 'timeout' | 'skipped'
+  status: 'running' | 'success' | 'failed' | 'timeout' | 'skipped' | 'cancelled'
   trigger: 'schedule' | 'manual'
   message: string
   output_json: string
@@ -35,18 +36,19 @@ export interface CronRun {
 export interface CronOptions {
   tools: { id: string; name: string; description: string }[]
   agents: { id: string; name: string; description: string }[]
+  schemes: {id: string; name: string; fields: Fields}[]
   timezones: string[]
 }
 
 export interface CronJobPayload {
   name: string
-  kind: 'tool' | 'agent'
+  kind: 'tool' | 'agent' | 'scheme'
   target_id: string
   params: Record<string, unknown>
   cron: string
   timezone: string
   enabled: boolean
-  timeout: number
+  timeout?: number
   misfire: 'skip' | 'fire_once'
 }
 

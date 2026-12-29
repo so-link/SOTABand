@@ -42,6 +42,9 @@ def deployment_apis(deployment, agent_id=None, *, tool=False):
 def _allowed(caller):
     from core.resource.governance import active_release
 
+    if _child and caller == _caller() and caller.startswith("tool_node:"):
+        ids = json.loads(os.getenv("SOTABAND_API_PERMISSIONS", "[]"))
+        return ids if isinstance(ids, list) else ()
     if caller is not None and not re.fullmatch(r"[a-zA-Z0-9_-]+", caller):
         return ()
     if release := active_release():
@@ -101,12 +104,18 @@ def _env_caller(tool_id=None):
             or (tool_id and ctx["tool_id"] != tool_id)
         ):
             return ""
+        if ctx.get("caller_kind") == "tool_node":
+            if aid or not ctx.get("run_id") or not ctx.get("node_id"):
+                return ""
+            return "tool_node:" + ctx["tool_id"]
     return aid if re.fullmatch(r"[a-zA-Z0-9_-]+", aid) else ""
 
 
 def bind_child(agent_id: str, tool_id: str | None = None):
     """在加载业务代码前只绑定一次，并保护授权依赖的进程环境。"""
     global _child
+    if not agent_id and tool_id:
+        agent_id = "tool_node:" + tool_id
     if _child or _host_pid or not agent_id or _env_caller(tool_id) != agent_id:
         raise PermissionError("无头模式子进程身份无效")
     _child = (agent_id, tuple(os.getenv(k) for k in _protected))

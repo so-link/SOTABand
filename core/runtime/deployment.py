@@ -39,8 +39,22 @@ class RuntimePermission(Declaration):
 
 class ToolACL(Declaration):
     tool_id: Identifier
-    allowed_services: tuple[Identifier, ...] = Field(min_length=1)
+    allowed_services: tuple[Identifier, ...] = ()
+    allowed_schemes: tuple[Identifier, ...] = ()
     scope: Literal["run", "service"] = "run"
+
+    @model_validator(mode="after")
+    def check_callers(self):
+        if not self.allowed_services and not self.allowed_schemes:
+            raise ValueError("tool ACL requires a service or scheme")
+        if self.allowed_schemes and self.scope != "run":
+            raise ValueError("allowed_schemes requires run scope")
+        return self
+
+    def permits_run(self, *, scheme_id=None, service_id=None):
+        return self.scope == "run" and (
+            scheme_id in self.allowed_schemes or service_id in self.allowed_services
+        )
 
 
 class ApiPermissions(Declaration):

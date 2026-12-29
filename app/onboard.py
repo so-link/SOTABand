@@ -14,6 +14,7 @@ class OnboardRuntimeHost(Protocol):
     async def start(self) -> None: ...
     async def stop(self) -> None: ...
     def status(self) -> dict: ...
+    def result(self, run_id: str) -> dict | None: ...
     async def trigger(self, event: dict) -> dict: ...
     async def cancel(self, run_id: str) -> dict: ...
 
@@ -91,6 +92,14 @@ def create_ops_app(host: OnboardRuntimeHost | None = None):
                 "INVALID_REQUEST": 422,
             }.get(result.get("code"), 503)
         return result
+
+    @app.get("/onboard/runs/{run_id}/result")
+    async def result(run_id: str, token: str = Header("", alias="X-Onboard-Ops-Token")):
+        authorize(token)
+        data = host.result(run_id)
+        if data is None:
+            raise HTTPException(404, "任务不存在")
+        return data
 
     @app.post("/onboard/runs/{run_id}/cancel")
     async def cancel(run_id: str, token: str = Header("", alias="X-Onboard-Ops-Token")):

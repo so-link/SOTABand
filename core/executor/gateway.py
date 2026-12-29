@@ -1,12 +1,13 @@
 """One admission path for Run and service calls. A lost reply is never a retry permit."""
 
 import asyncio
+import inspect
 import logging
 from uuid import uuid4
 
 from core.executor.invocation import InvocationResult
 from core.executor.tool_executor import ToolExecutor
-from core.run.models import ArtifactRef
+from core.run.models import ArtifactRef, now_ms
 from core.user_db import sqlite3
 
 logger = logging.getLogger(__name__)
@@ -34,22 +35,48 @@ class ToolGateway:
             code=code,
         )
 
-    async def call(self, principal, tool_id, params, context, binding=None):
+    async def call(
+        self, principal, tool_id, params, context, binding=None, *, plan=None, mock_tools=None
+    ):
         run_id = context.get("run_id")
-        actor = principal.agent_id
+        node_id = context.get("node_id")
+        direct = principal is None and plan is not None
+        actor = f"tool_node:{node_id}" if direct else principal.agent_id
+        if plan is not None and not direct:
+            actor = f"agent_node:{node_id}"
         operation_id = context.get("operation_id") or uuid4().hex
 
         def reject(code):
             return self.reject(context, actor, tool_id, code)
 
         def allowed():
+            if plan is not None:
+                run = self.manager.active_runs.get(run_id)
+                if (
+                    not run
+                    or run.scheme_id != plan.scheme.scheme_id
+                    or not self.manager.can_dispatch(run_id)
+                ):
+                    return False
+                if direct:
+                    return self.access.authorize_tool_node(plan, node_id, tool_id, run_id).allowed
+                if (
+                    plan.agent_nodes.get(node_id) != principal.agent_id
+                    or tool_id not in plan.contracts[node_id].required_tools
+                ):
+                    return False
             return self.access.authorize_tool_call(
                 principal, tool_id, run_id=run_id, binding=binding
             ).allowed
 
+        deadline = context.get("deadline_ms")
+        if deadline is not None and deadline <= now_ms():
+            return reject("DEADLINE")
         if not isinstance(tool_id, str) or not isinstance(params, dict) or not allowed():
             return reject("ACCESS_DENIED")
         async with self.slots[tool_id]:
+            if deadline is not None and deadline <= now_ms():
+                return reject("DEADLINE")
             if not allowed():
                 return reject("ACCESS_DENIED")
             # Reserve the durable intent and transfer ownership to this task synchronously.
@@ -85,14 +112,22 @@ class ToolGateway:
             try:
                 if not allowed():
                     return result
-                raw = await ToolExecutor._execute_approved(
-                    self.release,
-                    tool_id,
-                    params,
-                    {**context, **ids},
-                    caller_agent_id=actor,
-                    caller_role=binding.role_id if binding else principal.service_id,
-                )
+                if plan is not None and mock_tools and tool_id in mock_tools:
+                    mock = mock_tools[tool_id]
+                    raw = mock(params) if callable(mock) else mock
+                    if inspect.isawaitable(raw):
+                        raw = await raw
+                else:
+                    raw = await ToolExecutor._execute_approved(
+                        self.release,
+                        tool_id,
+                        params,
+                        {**context, **ids, "caller_kind": "tool_node" if direct else "agent"},
+                        caller_agent_id="" if direct else principal.agent_id,
+                        caller_role=node_id
+                        if direct
+                        else (binding.role_id if binding else principal.service_id),
+                    )
                 result = self.normalize(ids, raw)
             except Exception:
                 logger.exception("Tool outcome not confirmed: %s", operation_id)
@@ -169,5 +204,6 @@ class ToolGateway:
             code=str(raw.get("code") or ("OK" if known[status] == "succeeded" else status.upper())),
             message=str(raw.get("message", "")),
             data=raw.get("data"),
+            port_outputs=raw.get("port_outputs"),
             artifacts=artifacts,
         )

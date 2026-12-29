@@ -113,7 +113,7 @@ export const useRunMonitor = create<Monitor>((set, get) => {
       const owner = identity
       set({ cancelling: true, message: '' })
       try {
-        const response = await runApi.cancel(m.run_id)
+        const response = await (get().overview?.source === 'workbench' ? runApi.stop : runApi.cancel)(m.run_id)
         if (owner === identity) set({ message: response.accepted && response.dispatch_blocked ? '取消已受理，已阻断新调用' : `取消未确认 · ${response.code}` })
       } catch (e) {
         if (owner === identity) set({ message: String(e) })

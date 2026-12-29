@@ -34,17 +34,21 @@ from core.migration.tool_bundle import (
     MAX_FILE_MB,
     MAX_MEMBERS,
     MAX_TOTAL_MB,
+    _bundle_entry,
+    _bundle_specs,
     _collect_impl_files,
     _current_user,
+    _export_source,
     _import_visibility,
     _now_iso,
+    _parse_dependencies,
     _sha256,
     _stamp,
-    _parse_dependencies,
     export_dir,
 )
 from core.resource import paths
 from core.resource.registry.agent_registry import AgentRegistry
+from core.resource.registry.tool_registry import ToolRegistry
 
 BUNDLE_FORMAT = "sotaband-agent-bundle"
 BUNDLE_VERSION = 1
@@ -124,13 +128,11 @@ def _build_bundle(
     if entry is None:
         raise ValueError(f"Agent 不存在: {agent_id}")
 
-    spec_file = _find_spec(agent_id)
-    impl_dir = _find_impl(agent_id)
+    entry, spec_file, impl_dir = _export_source(origin, "agent", agent_id)
     if spec_file is None and impl_dir is None:
         raise ValueError(f"Agent {agent_id} 的规范与实现目录都不存在，无法导出")
 
     spec_bytes = spec_file.read_bytes() if spec_file else b""
-    spec_md = spec_bytes.decode("utf-8", errors="replace")
 
     payload: list[tuple[str, bytes]] = []
     skipped: list[dict] = []
@@ -145,6 +147,10 @@ def _build_bundle(
         payload.append((f"implementations/{agent_id}/{rel}", data))
         total += len(data)
 
+    entry, spec_bytes = _bundle_specs(
+        "agent", entry, spec_bytes, payload, prefix=f"implementations/{agent_id}/"
+    )
+    spec_md = spec_bytes.decode("utf-8", errors="replace")
     if spec_bytes:
         payload.insert(0, (f"definitions/{agent_id}.md", spec_bytes))
 
@@ -300,11 +306,7 @@ def import_agent(
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", agent_id):
             raise ValueError(f"包内 Agent id 非法: {agent_id!r}")
 
-        reg_entry = None
-        try:
-            reg_entry = json.loads(zf.read("registry_entry.json").decode("utf-8"))
-        except Exception:
-            reg_entry = None
+        reg_entry = _bundle_entry(zf)
 
         # 落盘根按可见性路由（与 AgentRegistry.register 同规则）：
         # 仅超管可发布 public（落共享根、全员可用），其余一律私有根。
@@ -355,6 +357,10 @@ def import_agent(
             if total > MAX_TOTAL_MB * 1024 * 1024:
                 raise ValueError(f"解压后总量超过 {MAX_TOTAL_MB}MB 上限")
             plan.append((rel, data))
+
+        reg_entry, spec_bytes = _bundle_specs(
+            "agent", reg_entry, spec_bytes, plan, manifest_role=agent_meta.get("role")
+        )
 
         # 落盘前静态安全审查：与 /api/tool/import 同一闸门，被阻断的代码不落盘。
         from core.security.code_scan import check_undeclared_imports, scan_code
@@ -431,7 +437,7 @@ def import_agent(
 
     # 依赖工具体检：目标环境缺了它就跑不起来
     required_tools = [t for t in (entry.get("tools") or []) if isinstance(t, str)]
-    have_ids = {e.get("id") for e in _registry()._read()}
+    have_ids = _installed_tool_ids()
     missing_tools = [t for t in required_tools if t not in have_ids]
 
     deps = manifest.get("dependencies") or []
@@ -460,6 +466,10 @@ def import_agent(
 
 
 # ── 依赖体检 ──────────────────────────────────────────────────
+
+def _installed_tool_ids():
+    return {e.get("id") for e in ToolRegistry()._read() if e.get("status", "active") == "active"}
+
 
 def inspect_agent_dependencies(agent_id: str) -> dict:
     """体检 Agent 的第三方依赖（agent.py 的 import + 规范里的依赖表）。"""
@@ -490,6 +500,11 @@ def inspect_agent_dependencies(agent_id: str) -> dict:
                     {"import": dep, "pip": pip_name_for(dep)}
                 )
         info["deps"] = sorted(set(info.get("deps", []) + extra))
+    entry, _ = _find_entry(agent_id)
+    if entry is not None:
+        required = [t for t in entry.get("tools") or [] if isinstance(t, str)]
+        installed = _installed_tool_ids()
+        info.update(required_tools=required, missing_tools=[t for t in required if t not in installed])
     return info
 
 

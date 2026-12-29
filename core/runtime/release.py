@@ -3,14 +3,16 @@
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
 
-from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta, normalize
+from core.resource.contract import ResourceContract
+from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta, frontmatter, normalize
 from core.runtime.access_control import AccessControl
 from core.runtime.deployment import Deployment, load_deployment
+from core.scheme.graph_models import GraphScheme
 from core.scheme.store import SchemeStore, resource_whitelist
 from core.scheme.validator import SchemeValidator
 from core.security.code_scan import scan_code
@@ -20,7 +22,8 @@ from core.security.trusted_boundary import load_manifests
 
 def valid_release_resource_id(rid: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9_-]+", rid)) and rid not in {
-        "interactive-agent", "interactive_agent"
+        "interactive-agent",
+        "interactive_agent",
     }
 
 
@@ -35,6 +38,10 @@ class Release:
     manifests: MappingProxyType
     capabilities: frozenset
     deployment: Deployment
+    plans: MappingProxyType = field(default_factory=lambda: MappingProxyType({}), kw_only=True)
+    tool_contracts: MappingProxyType = field(
+        default_factory=lambda: MappingProxyType({}), kw_only=True
+    )
 
     @property
     def services(self):
@@ -52,11 +59,7 @@ class Release:
             {k: self.read_code(*k).encode() for k in self.hashes},
             current=current,
             run_valid=run_valid,
-            protected_tools={
-                tid
-                for tid, t in self.tools.items()
-                if t.restricted
-            },
+            protected_tools={tid for tid, t in self.tools.items() if t.restricted},
         )
 
     @property
@@ -97,7 +100,9 @@ class LocalWorkspaceReleaseLoader:
         schemes = tuple(s for s in self.store.load() if s.enabled)
         deployment = load_deployment(self.root)
         services = deployment.services
-        agents, tools = resource_whitelist(schemes, services)
+        agents, _ = resource_whitelist(schemes, services)
+        contracts = {"agent": {}, "tool": {}}
+        roles = {}
         manifests = load_manifests(self.root)
         capabilities = frozenset(deployment.capabilities)
         hashes = {}
@@ -135,7 +140,25 @@ class LocalWorkspaceReleaseLoader:
                     if "raw_md" in row:
                         normalize(row, model)
                     row["raw_md"] = spec.read_text(encoding="utf8")
-                meta = model.model_validate(normalize(row, model)["governance"])
+                # Preserve the raw row in the digest, including all legacy V1 defaults.
+                normalized = normalize(row, model)
+                meta = model.model_validate(normalized["governance"])
+                if kind == "agent":
+                    roles[rid] = frontmatter(row.get("raw_md") or "").get("role") or row.get(
+                        "role", "task"
+                    )
+                if normalized.get("contract") is not None:
+                    if kind == "agent" and roles[rid] not in ("task", "web-service"):
+                        raise ValueError(f"{rid}: 非法图节点角色 {roles[rid]}")
+                    spec_contract = ResourceContract.parse(
+                        normalized["contract"], kind, role=roles.get(rid)
+                    )
+                    if row.get("contract") is not None and (
+                        ResourceContract.parse(row["contract"], kind, role=roles.get(rid))
+                        != spec_contract
+                    ):
+                        raise ValueError(f"{rid}: registry 与 spec.md 的 contract 不一致")
+                    contracts[kind][rid] = spec_contract
                 data = path.read_bytes()
                 code = data.decode("utf8")
                 manifest = manifests.get((kind, rid))
@@ -161,8 +184,25 @@ class LocalWorkspaceReleaseLoader:
             return result
 
         agent_meta = read("agent", agents, AgentGovernanceMeta)
+        _, tools = resource_whitelist(
+            schemes,
+            services,
+            agent_tools={aid: c.required_tools for aid, c in contracts["agent"].items()},
+        )
         tool_meta = read("tool", tools, ToolGovernanceMeta)
-        SchemeValidator(agent_meta, tool_meta, capabilities, services).validate(schemes)
+        validator = SchemeValidator(
+            agent_meta,
+            tool_meta,
+            capabilities,
+            services,
+            agent_roles=roles,
+            agent_contracts=contracts["agent"],
+            tool_contracts=contracts["tool"],
+        )
+        plans = validator.validate_and_compile(schemes)
+        legacy_agents = {
+            b.agent_id for s in schemes if not isinstance(s, GraphScheme) for b in s.roles.values()
+        }
         by_agent = {s.agent_id: s for s in services}
         if len(by_agent) != len(services):
             raise ValueError("duplicate service implementation")
@@ -172,6 +212,9 @@ class LocalWorkspaceReleaseLoader:
             service = by_agent.get(aid)
             if agent.lifecycle == "resident" and not service:
                 raise ValueError("missing service declaration")
+            # An on-demand graph-only instance never binds an HTTP listener.
+            if not service and aid not in legacy_agents:
+                continue
             if (
                 agent.access_mode == "http" and not agent.allowed_http
             ) or agent.allowed_http != bool(service and service.allowed_http):
@@ -187,6 +230,11 @@ class LocalWorkspaceReleaseLoader:
             if set(grant.schemes) - {s.scheme_id for s in schemes}:
                 raise ValueError("missing permission target")
         for acl in deployment.tool_acl:
+            if any(
+                sid not in plans or acl.tool_id not in plans[sid].required_tools
+                for sid in acl.allowed_schemes
+            ):
+                raise PermissionError("missing scheme tool binding")
             for sid in acl.allowed_services:
                 service = next(s for s in services if s.service_id == sid)
                 if acl.scope == "service":
@@ -195,11 +243,32 @@ class LocalWorkspaceReleaseLoader:
                     bound = any(
                         b.agent_id == service.agent_id and acl.tool_id in b.allowed_tools
                         for scheme in schemes
+                        if not isinstance(scheme, GraphScheme)
                         for b in scheme.roles.values()
+                    ) or any(
+                        plan.agent_nodes[nid] == service.agent_id
+                        and acl.tool_id in plan.contracts[nid].required_tools
+                        for plan in plans.values()
+                        for nid in plan.resident_nodes
                     )
                 if not bound:
                     raise PermissionError("missing tool binding")
+        acls = {acl.tool_id: acl for acl in deployment.tool_acl}
         for scheme in schemes:
+            if isinstance(scheme, GraphScheme):
+                plan = plans[scheme.scheme_id]
+                for tid in plan.tool_nodes.values():
+                    if tid in acls and not acls[tid].permits_run(scheme_id=scheme.scheme_id):
+                        raise PermissionError(f"tool ACL denied {scheme.scheme_id}/{tid}")
+                for nid, aid in plan.agent_nodes.items():
+                    service = by_agent.get(aid) if nid in plan.resident_nodes else None
+                    for tid in plan.contracts[nid].required_tools:
+                        if tid in acls and not acls[tid].permits_run(
+                            service_id=service.service_id if service else None,
+                            scheme_id=scheme.scheme_id,
+                        ):
+                            raise PermissionError(f"tool ACL denied {scheme.scheme_id}/{nid}/{tid}")
+                continue
             for binding in scheme.roles.values():
                 for acl in deployment.tool_acl:
                     if acl.tool_id in binding.allowed_tools:
@@ -222,6 +291,8 @@ class LocalWorkspaceReleaseLoader:
             MappingProxyType({k: v for k, v in manifests.items() if k in hashes}),
             capabilities,
             deployment,
+            plans=MappingProxyType(plans),
+            tool_contracts=MappingProxyType(contracts["tool"]),
         )
         release.access_control(lambda _: False, lambda _: False)
         release.api_ids()

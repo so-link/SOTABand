@@ -20,7 +20,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 
-from core.agent.base import current_context
+from core.agent.base import current_context, in_graph_execution
 from core.agent.protocol import (
     FRAME_BUS_MESSAGE,
     FRAME_RUNTIME_CALL,
@@ -97,6 +97,8 @@ class AgentBusClient:
 
     async def subscribe(self, channels: list[str]) -> bool:
         """向主进程登记订阅（订阅表在主进程，进程退出自动失效）。"""
+        if in_graph_execution():
+            raise PermissionError("V2_BUS_DISABLED")
         run_id = self._run().get("run_id", "")
         self._subscriptions.setdefault(run_id, set()).update(channels)
         return await self._send(make_frame(
@@ -104,6 +106,8 @@ class AgentBusClient:
 
     async def publish(self, channel: str, message: dict | None = None) -> bool:
         """发布消息到频道（尽力而为，不保证有人接收）。"""
+        if in_graph_execution():
+            raise PermissionError("V2_BUS_DISABLED")
         return await self._send(make_frame(
             "o", "bus_publish", channel=channel, message=message or {},
             src=self.agent_id, run=self._run()))
@@ -118,6 +122,8 @@ class AgentBusClient:
         覆写身份，杜绝沿用上一轮残留 uid。不能读 os.environ：那是进程级
         快照，并发 RPC 与 execute 会互相覆盖。
         """
+        if in_graph_execution():
+            raise PermissionError("V2_BUS_DISABLED")
         import os
 
         from core.user_paths import current_uid, exec_uid, is_onboard_mode
@@ -131,11 +137,23 @@ class AgentBusClient:
                                    params=params or {}, user_id=uid)
 
     async def tool_gateway_call(
-        self, tool_id: str, params: dict, timeout: float = 60, *, operation_id: str | None = None
+        self, tool_id: str, params: dict, timeout: float = 60, *, operation_id: str | None = None,
+        entry_port: str | None = None,
     ) -> dict:
-        return await self._request(
-            FRAME_TOOL_GATEWAY_CALL, timeout, tool_id=tool_id, params=params, operation_id=operation_id
-        )
+        ctx = current_context.get()
+        budget = ctx.remaining_budget_ms() if ctx else None
+        if budget is not None:
+            if budget <= 0:
+                return {"ok": False, "error": "DEADLINE"}
+            timeout = budget / 1000
+        fields = {"tool_id": tool_id, "params": params, "operation_id": operation_id}
+        if entry_port is not None:
+            fields["entry_port"] = entry_port
+        try:
+            async with asyncio.timeout(timeout if budget is not None else None):
+                return await self._request(FRAME_TOOL_GATEWAY_CALL, timeout, **fields)
+        except TimeoutError:
+            return {"ok": False, "error": "DEADLINE"}
 
     async def runtime_call(self, operation: str, params: dict, timeout: float = 10) -> dict:
         """Use the service control channel. The host supplies the caller identity."""

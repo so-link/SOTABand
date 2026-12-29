@@ -52,6 +52,7 @@ class GenerateToolCodeRequest(BaseModel):
 
 class RegisterToolRequest(BaseModel):
     """注册工具"""
+    contract: dict | None = None
     governance: ToolGovernancePatch | None = None
     spec_md: str = Field(alias="specMd")
     code: str = ""
@@ -88,4 +89,5 @@ class ModifyAndDebugRequest(BaseModel):
 
 class ExecuteToolRequest(BaseModel):
     """调用工具"""
+    entry_port: str | None = None
     params: dict = Field(default_factory=dict)

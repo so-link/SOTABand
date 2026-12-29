@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from threading import RLock
@@ -35,6 +36,7 @@ class RunManager:
         self.active_runs: dict[str, RunState] = {}
         self.artifacts = ArtifactStore(store)
         self._lock = RLock()
+        self._run_cleanups: dict[str, Callable[[], Awaitable]] = {}
         self._draining: dict[str, asyncio.Task] = {}
 
     @property
@@ -207,8 +209,19 @@ class RunManager:
         """Call on the host loop. Fence immediately, return without waiting for cleanup."""
         return self._stop(run_id, "CANCELLED", reason)
 
-    def finish(self, run_id, *, succeeded=True, summary=""):
-        return self._stop(run_id, "COMPLETED" if succeeded else "FAILED", "", summary)
+    def attach_cleanup(self, run_id, cleanup):
+        """Bind graph-owned tasks to this Run's cancellation fence before dispatch."""
+        with self._lock:
+            if not self.can_dispatch(run_id) or run_id in self._run_cleanups:
+                raise RuntimeError("DISPATCH_BLOCKED")
+            self._run_cleanups[run_id] = cleanup
+
+    def finish(self, run_id, *, succeeded=True, summary="", result=None, reason=""):
+        if result is not None and not summary:
+            summary = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        return self._stop(
+            run_id, "COMPLETED" if succeeded else "FAILED", reason, summary[:2048], result
+        )
 
     def expire_due(self):
         with self._lock:
@@ -216,7 +229,7 @@ class RunManager:
                 if now_ms() >= run.deadline_ms and run.phase != "CANCELLING":
                     self._stop(run.run_id, "TIMED_OUT", "DEADLINE")
 
-    def _stop(self, run_id, terminal, reason, summary=""):
+    def _stop(self, run_id, terminal, reason, summary="", result=None):
         loop = asyncio.get_running_loop()
         with self._lock:
             run = self.active_runs.get(run_id)
@@ -232,6 +245,7 @@ class RunManager:
                             "updated_ms": now_ms(),
                             "termination_reason": reason,
                             "result_summary": summary,
+                            "result": result if terminal == "COMPLETED" else None,
                         }
                     )
                 )
@@ -245,6 +259,8 @@ class RunManager:
 
     async def _drain(self, run_id, terminal):
         try:
+            if graph_cleanup := self._run_cleanups.pop(run_id, None):
+                await asyncio.wait_for(graph_cleanup(), self.cleanup_timeout)
             if self.cleanup:
                 result = await asyncio.wait_for(self.cleanup(run_id), self.cleanup_timeout)
                 if result is False or (isinstance(result, dict) and not result.get("ok")):
