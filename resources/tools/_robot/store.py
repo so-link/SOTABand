@@ -99,6 +99,17 @@ class Store:
 
     # ── 请求与结果 ──────────────────────────────────────
 
+    _MAX_LOG_ROWS = 500
+
+    def _prune_table(self, conn: sqlite3.Connection, table: str, keep: int | None = None) -> None:
+        """只保留最近 keep 条流水记录，防止 SQLite 长期运行无限膨胀。"""
+        limit = int(self._MAX_LOG_ROWS if keep is None else keep)
+        conn.execute(
+            f"DELETE FROM {table} WHERE rowid NOT IN ("
+            f"SELECT rowid FROM {table} ORDER BY created_at DESC, rowid DESC LIMIT ?)",
+            (limit,),
+        )
+
     def remember_request(self, request_id: str, tool: str, topic: str, envelope: dict) -> None:
         now = _now_ms()
         with self._conn() as conn:
@@ -109,6 +120,7 @@ class Store:
                 (request_id, tool, topic,
                  json.dumps(envelope, ensure_ascii=False), now, now),
             )
+            self._prune_table(conn, "requests")
 
     def update_outcome(self, request_id: str, outcome: dict) -> None:
         with self._conn() as conn:
@@ -126,6 +138,7 @@ class Store:
                 " VALUES (?,?,?)",
                 (request_id, json.dumps(result, ensure_ascii=False), _now_ms()),
             )
+            self._prune_table(conn, "tool_results")
 
     def get_result(self, request_id: str) -> dict | None:
         with self._conn() as conn:
@@ -196,12 +209,14 @@ class Store:
                         conn.commit()
                         return existing, False, False
                     previous_failed = True
+                now = _now_ms()
+                conn.execute("DELETE FROM dedup WHERE created_at < ?", (now - 3600_000,))
                 conn.execute(
                     "INSERT INTO dedup (biz_key, request_id, created_at)"
                     " VALUES (?,?,?)"
                     " ON CONFLICT(biz_key) DO UPDATE SET"
                     " request_id=excluded.request_id, created_at=excluded.created_at",
-                    (biz_key, new_request_id, _now_ms()),
+                    (biz_key, new_request_id, now),
                 )
                 conn.commit()
                 return new_request_id, True, previous_failed
@@ -219,6 +234,7 @@ class Store:
                 " elapsed_ms, created_at) VALUES (?,?,?,?,?,?,?)",
                 (request_id, tool, phase, evidence, error_code, elapsed_ms, _now_ms()),
             )
+            self._prune_table(conn, "audit")
 
     # ── 媒体索引 ────────────────────────────────────────
 
@@ -230,6 +246,7 @@ class Store:
                 " sha256, created_at) VALUES (?,?,?,?,?)",
                 (file_id, file_name, local_path, sha256, _now_ms()),
             )
+            self._prune_table(conn, "media")
 
     # ── 任务编号占位 ────────────────────────────────────
 
@@ -268,6 +285,7 @@ class Store:
                     "INSERT INTO missions (alert_id, mission_id, created_at) VALUES (?,?,?)",
                     (key, mission_id, _now_ms()),
                 )
+                self._prune_table(conn, "missions")
                 conn.commit()
                 return mission_id
             except Exception:

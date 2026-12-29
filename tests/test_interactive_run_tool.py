@@ -122,52 +122,6 @@ async def test_no_bus_failure_aligns_detail_from_data():
 
 
 @pytest.mark.asyncio
-async def test_failure_detail_card_default_off_and_hook_override():
-    # 通用交互基类默认不发失败详情卡（避免把单一业务卡扩散到无关交互 Agent）
-    agent = _agent()
-
-    async def fake_run_tool(tool_id, params, ctx=None, run=None):
-        return {"status": "failed", "message": "执行失败: x",
-                "detail": {"text": "{\"steps\": []}"}}
-
-    agent.run_tool = fake_run_tool
-    tool = {"id": "city-info-query-agent", "name": "城市查询"}
-    events = [e async for e in agent._execute_and_reply(CTX, tool, {}, {})]
-    assert [e for e in events if e["event"] == "card"] == []
-    errs = [e for e in events if e["event"] == "error"]
-    assert errs and errs[0]["data"]["message"] == "执行失败: x"
-
-    # 子类覆写钩子后才发卡；失败回执缺 detail 时回退到 data
-    class _CardAgent(InteractiveAgentBase):
-        def _failure_detail_card(self, tool_id, tool_name, msg, detail):
-            if not isinstance(detail, dict):
-                return None
-            return {
-                "type": "result-summary",
-                "title": f"工具执行: {tool_name}",
-                "summary": msg,
-                "data": {"tool_id": tool_id,
-                         "result": {"status": "failed", "message": msg,
-                                    "data": detail}},
-            }
-
-    agent2 = _CardAgent(AgentSpec(id="t-card", name="测试"))
-
-    async def fake_run_tool2(tool_id, params, ctx=None, run=None):
-        return {"status": "failed", "message": "执行失败: y", "data": {"steps": []}}
-
-    agent2.run_tool = fake_run_tool2
-    events2 = [e async for e in agent2._execute_and_reply(CTX, tool, {}, {})]
-    cards = [e for e in events2 if e["event"] == "card"]
-    assert len(cards) == 1
-    card = cards[0]["data"]
-    assert card["type"] == "result-summary"
-    assert card["data"]["tool_id"] == "city-info-query-agent"
-    assert card["data"]["result"]["status"] == "failed"
-    assert card["data"]["result"]["data"] == {"steps": []}
-
-
-@pytest.mark.asyncio
 async def test_run_tool_does_not_pass_run_to_gateway():
     bus = _Bus(receipt={"status": "ok", "result": {"status": "success"}})
     agent = _agent(bus=bus)
@@ -181,7 +135,7 @@ async def test_run_tool_does_not_pass_run_to_gateway():
 
 
 @pytest.mark.asyncio
-async def test_execute_and_reply_emits_run_and_injects_progress_token():
+async def test_execute_and_reply_passes_params_without_tool_specific_injection():
     agent = _agent()
     seen = {}
 
@@ -195,17 +149,8 @@ async def test_execute_and_reply_emits_run_and_injects_progress_token():
     events = [e async for e in agent._execute_and_reply(CTX, tool, {"action": "stop"}, {})]
     steps = [e["data"] for e in events
              if e["event"] == "step" and e["data"].get("id") == "call_tool"]
-    running = next(s for s in steps if s["status"] == "running")
-    run = running.get("run")
-    assert isinstance(run, str) and len(run) == 32
-    assert running.get("tool") == "ptz-closed-loop-control"
+    assert [s["status"] for s in steps] == ["running", "done"]
     assert seen["tool_id"] == "ptz-closed-loop-control"
-    assert seen["params"]["progress_token"] == run
-    assert seen["params"]["action"] == "stop"
-    assert all(s.get("run") == run for s in steps)
-
-    # 非云台工具不注入 progress_token，避免未知参数拒绝
-    seen.clear()
-    other = {"id": "calc-square", "name": "计算"}
-    [e async for e in agent._execute_and_reply(CTX, other, {"n": 5}, {})]
-    assert seen["params"] == {"n": 5}
+    assert seen["params"] == {"action": "stop"}
+    assert "progress_token" not in seen["params"]
+    assert all("tool" not in s and "run" not in s for s in steps)

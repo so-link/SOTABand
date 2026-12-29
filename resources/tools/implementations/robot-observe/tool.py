@@ -269,12 +269,11 @@ from resources.tools._robot import caps, config, handlers, local_http, store as 
 
 
 def _robot_data_dir():
-    """机器人运行数据目录：平台 core.user_paths.robot_data_dir 优先，独立运行按同约定兜底。"""
-    try:
-        from core.user_paths import robot_data_dir
-        return robot_data_dir()
-    except Exception:
-        return _user_home() / "data" / "robot"
+    """机器人运行数据目录：显式 SOTABAND_USER_HOME 优先，否则按当前用户目录。"""
+    explicit = _env_path("SOTABAND_USER_HOME")
+    if explicit is not None:
+        return explicit / "data" / "robot"
+    return _user_home() / "data" / "robot"
 
 _MODE_TO_TOOL = {
     "capabilities": "robot_capabilities_get",
@@ -310,7 +309,14 @@ def _execute_impl(kwargs):
                      {"error": "config_error", "message": str(exc)})
 
     gw = local_http.LocalGateway(cfg.gateway_url, cfg.token)
-    db = store_mod.Store(str(_robot_data_dir() / "adapter.db"))
+    data_dir = _robot_data_dir()
+    obs_dir = data_dir / "observe"
+    obs_dir.mkdir(parents=True, exist_ok=True)
+    # TRADEOFF: observe/ 解码的算法证据图不做工具级静默删除，归属 SOTABAND_USER_HOME/data/robot/ |
+    # 降低: 巡检取证图片在不知情情况下被覆盖/清除的风险 |
+    # 增加: 长期运行磁盘占用需由运维按需清理 |
+    # 触发重构条件: 平台或业务方出台明确的证据目录保留周期规则时
+    db = store_mod.Store(str(data_dir / "adapter.db"))
     day = time.strftime("%Y%m%d")
     mission_id = db.ensure_mission(f"adhoc:observe:{mode}:{day}")
     ctx = {
@@ -319,7 +325,7 @@ def _execute_impl(kwargs):
         "caps": caps.Caps(gw),
         "mission_id": mission_id,
         "step_id": f"observe-{mode}",
-        "out_dir": str(_out_dir("robot", "observe")),
+        "out_dir": str(obs_dir),
         "warnings": ["mission_placeholder"],
     }
 
@@ -338,7 +344,13 @@ def _execute_impl(kwargs):
         params = {}
 
     outcome = handlers.dispatch(_MODE_TO_TOOL[mode], params, ctx)
-    return _text("success", f"只读查询完成：{mode}", outcome)
+    ok = (isinstance(outcome, dict) and outcome.get("phase") == "SUCCEEDED"
+          and outcome.get("code") == "OK")
+    if ok:
+        return _text("success", f"只读查询完成：{mode}", outcome)
+    msg = ((outcome.get("message") if isinstance(outcome, dict) else None)
+           or f"只读查询未成功：{mode}")
+    return _text("failed", str(msg), outcome)
 
 
 def execute(**kwargs) -> dict:

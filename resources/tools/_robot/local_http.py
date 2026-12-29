@@ -216,9 +216,8 @@ class LocalGateway:
     def status(self) -> dict:
         """能力与状态快照（启用 hmtd_ws 时叠加只读 WebSocket 的 HM 遥测）。
 
-        真机待验证（暂缓）：只读 WS 连接是否被网关算作本地占用/触发 LOCAL_PRIORITY
-        尚未真机确认；当前只读查询、安全门能力快照与参数越界取当前值都会经本方法
-        触发 WS 叠加（见 hmtd_ws.py）。
+        2026-12-28 板卡实测只读 WS 短连接（收首帧即断）未触发 LOCAL_PRIORITY；
+        Python websocket-client 叠加长稳表现仍待上板整链进一步确认（见 hmtd_ws.py）。
         """
         snapshot = self._get_json("/api/status")
         if self._hmtd_ws is not None:

@@ -240,12 +240,12 @@ def test_local_gateway_prefers_http_hmtd_and_degrades(tmp_path, monkeypatch):
 
 def test_config_hmtd_ws_default_on_and_explicit_off(tmp_path):
     token = "secret-token"
-    env_file = tmp_path / ".env"
+    env_file = tmp_path / ".env.robot.local"
     env_file.write_text(
         f"ROBOT_GATEWAY_URL=http://127.0.0.1:8088\nROBOT_TOKEN={token}\nROBOT_HMTD_WS=0\n",
         encoding="utf-8",
     )
-    # 不再作为 .env 配置项：即使写了 0 也保持默认开启；只在直接调用/测试里可显式关闭
+    # 不再作为 .env.robot.local 配置项：即使写了 0 也保持默认开启；只在直接调用/测试里可显式关闭
     assert config.load(env_file=env_file).hmtd_ws is True
     assert config.load(env_file=env_file, hmtd_ws=False).hmtd_ws is False
 

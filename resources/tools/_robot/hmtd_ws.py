@@ -27,10 +27,9 @@
   降级返回 None，由上层按“遥测未知/超时”处理，绝不伪造数据。
 - 控制链路不受影响：定位/转动/变焦/回中/停止/拍照/测温仍走本地 HTTP 指令
   接口；本模块只给 `LocalGateway.status()` 叠加遥测用。
-- 真机待验证（暂缓，不改逻辑只做注记）：只读 WS 连接是否被网关算作本地占用/触发
-  LOCAL_PRIORITY、`received_at` 字段的真实类型、板卡与网关时钟偏差是否影响 10 秒
-  过期判定，均未在真机落盘验证；若真机证实有占用副作用，需要调整读取策略
-  （不预先猜测/不提前改协议）。
+- 真机实测与待验证边界（2026-12-28 板卡实测）：Node 短连接只发认证帧收首帧即断
+  未触发 LOCAL_PRIORITY，板卡与网关时钟一致；Python websocket-client 驱动的
+  长稳与并发占用表现仍待上板整链实跑确认。
 - 触发移除条件：企业在本机 HTTP 提供正式读口（如 `GET /api/hmtd` 或把扩展
   测量并入 `/api/status.osd`）后，删除本模块及 local_http 的叠加逻辑。
 """
@@ -96,7 +95,7 @@ def _fresh_position(position: dict, now_ms: int) -> dict:
     适用于 position 与 temperature / temperature_capture（HM 协议与清单：位置和
     温度 10 秒过期、temperature_capture 最近结果缓存 10 秒过期）。真机 12-21 探测
     观察到 position 为 LIVE、received_at 约 2 秒更新；字段缺失或非数值时保守处理。
-    本机时钟与网关时钟偏差的校正暂缓，待真机样本确认是否需要偏移处理。
+    2026-12-28 板卡实测本机与网关时钟一致，当前直接使用本机毫秒对比 received_at。
     """
     out = dict(position)
     if out.get("status") != "LIVE":

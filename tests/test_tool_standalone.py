@@ -69,3 +69,45 @@ def test_two_injection_environments_give_same_structure(tmp_path):
     assert str(ROOT) not in blob
     assert "SOTABAND_ROOT" not in blob
     assert "SOTABAND_USER_HOME" not in blob
+
+
+def test_non_dry_run_honors_explicit_sotaband_user_home(tmp_path):
+    """独立进程非 dry_run 运行必须尊重显式 SOTABAND_USER_HOME，不得写到默认 SB-USER。"""
+    import http.server
+    import threading
+
+    class _StatusHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({
+                "sn": "STANDALONE-001",
+                "capabilities": {"core": {"ptz": {"channels": []}}, "extensions": {}},
+                "osd": {},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _StatusHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        alt_root = tmp_path / "alt_root"
+        alt_root.mkdir(parents=True, exist_ok=True)
+        (alt_root / ".env.robot.local").write_text(
+            f"ROBOT_GATEWAY_URL=http://127.0.0.1:{port}\nROBOT_TOKEN=tok\n",
+            encoding="utf-8",
+        )
+        alt_home = tmp_path / "isolated_user_home"
+        r = _run("robot-observe", {"mode": "capabilities"}, alt_root, alt_home)
+        assert r["status"] == "success"
+        assert (alt_home / "data" / "robot" / "adapter.db").is_file()
+        assert not (alt_root.parent / "SB-USER").exists()
+    finally:
+        server.shutdown()
+        server.server_close()

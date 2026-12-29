@@ -115,7 +115,7 @@ def test_tool_venv_interpreter_loads_shared_lib(tmp_path):
     不存在就临时建一个不带 pip、不继承系统 site-packages 的），真实执行
     `dataset-prepare/tool.py` 的路径初始化段；cwd 不在项目根、`PYTHONPATH` 被剔除，
     共享库若只能靠主解释器或继承路径可达，这条会直接 `ModuleNotFoundError`。
-    同时验证 04 动作适配共享库 `_robot`（含 `config.py` 的 `.env` 解析）在独立
+    同时验证 04 动作适配共享库 `_robot`（含 `config.py` 的 `.env.robot.local` 解析）在独立
     解释器下也只依赖标准库与 `SOTABAND_ROOT` 可达。
     """
     import os

@@ -180,7 +180,7 @@ updated: 2026-12-23
 }
 ```
 
-- 外层 `status` 只在工具自身异常或配置缺失时为 `failed`；网关业务失败仍返回 `success`，错误体现在 `data.text` 回执的 `phase/code/message`。
+- 外层 `status` 与内层回执联动：仅当内层 `ToolResult` 满足 `phase=SUCCEEDED` 且 `code=OK` 时为 `success`，其余配置缺失、网关异常/鉴权失败或参数拒绝均返回 `failed`（错误细节在 `data.text` 回执的 `phase/code/message`）。
 - `data.text` 解析后是 14 字段 `ToolResult`（request_id、mission_id、step_id、tool、phase、final、code、message、evidence、observed_at、data、quality、retryable、warnings）。
 - 只读查询成功时 `phase=SUCCEEDED`、`final=true`、`code=OK`、`evidence=gateway`。
 - `mission_id` 由适配层生成占位编号，`warnings` 含 `mission_placeholder`。
@@ -194,7 +194,7 @@ updated: 2026-12-23
 | requests | >=2.31 | 模板头引入；经 `_robot.local_http` 发本地 HTTP |
 | 标准库 | 内置 | JSON、路径、时间 |
 
-- 网关地址与令牌从项目根 `.env` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量）；未配置时直接报错，不默认连任何网关。HM 云台遥测只读 WebSocket 叠加（临时方案，见共享库 `_robot/hmtd_ws.py`）默认开启，不暴露为用户配置项。
+- 网关地址与令牌从项目根 `.env.robot.local` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量）；未配置时直接报错，不默认连任何网关。HM 云台遥测只读 WebSocket 叠加（临时方案，见共享库 `_robot/hmtd_ws.py`）默认开启，不暴露为用户配置项。
 - 产物落 `SOTABAND_USER_HOME/data/robot/`，不写项目根目录。
 
 ## 5. 运行机制
@@ -219,4 +219,4 @@ updated: 2026-12-23
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
-| 0.1.0 | 2026-12-16 | 初始版本：能力查询、视频流、算法结果、媒体列表四个只读模式。2026-12-23 修订：网关配置收口到项目根 `.env`（`ROBOT_GATEWAY_URL` / `ROBOT_TOKEN`），不读进程环境变量、不经命令行传令牌 |
+| 0.1.0 | 2026-12-16 | 初始版本：能力查询、视频流、算法结果、媒体列表四个只读模式。2026-12-23 修订：网关配置收口到项目根 `.env.robot.local`（`ROBOT_GATEWAY_URL` / `ROBOT_TOKEN`），不读进程环境变量、不经命令行传令牌 |

@@ -5715,6 +5715,15 @@
         "mode": "test"
       },
       {
+        "name": "progress_token",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "本次运行的进度标识（1–80 位字母/数字/_/-），实时进度写 progress-<progress_token>.jsonl，缺失/非法时工具自生成",
+        "hints": [],
+        "mode": "test"
+      },
+      {
         "name": "channel",
         "type": "int",
         "required": false,
@@ -5896,7 +5905,7 @@
         "type": "string",
         "required": false,
         "default": null,
-        "desc": "本次运行的进度标识（1–80 位字母/数字/_/-），实时进度写 progress-<progress_token>.jsonl；交互层传入与 step 事件 run 同值，缺失/非法时工具自生成",
+        "desc": "本次运行的进度标识（1–80 位字母/数字/_/-），实时进度写 progress-<progress_token>.jsonl，缺失/非法时工具自生成",
         "hints": [],
         "mode": "operate"
       }

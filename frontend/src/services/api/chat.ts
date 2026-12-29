@@ -111,8 +111,6 @@ export class ApiChatService implements IChatService {
                     id: stepId,
                     text: payload.text || '',
                     status,
-                    tool: typeof payload.tool === 'string' ? payload.tool : prev?.tool,
-                    run: typeof payload.run === 'string' ? payload.run : prev?.run,
                     startedAt: status === 'running'
                       ? (prev?.startedAt ?? now)
                       : prev?.startedAt,

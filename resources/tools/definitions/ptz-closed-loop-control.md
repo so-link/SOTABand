@@ -20,7 +20,7 @@ updated: 2026-12-23
 - **test（全功能测试，需显式指定）**：遍历 HM（海康双光谱云台）通道 2/3（`channels` 默认 `2,3`），每通道覆盖当前 Adapter 支持的动作：能力查询 → 开头复位 → 水平双向 → 俯仰双向 → 停止 → 方向短租约 `ptz_move` → 可见光连续变焦 `ptz_zoom`（仅通道 2）→ 回中 `ptz_center` → 可见光/红外拍照 → 结尾复位。
 - **operate（按参数操作，默认模式）**：按参数执行单个动作：云台绝对定位（可跟拍）、方向短租约、连续变焦、回中、停止、拍照、单次测温。
 
-本期范围说明：本机当前只有狗本体相机（本地通道 0）与 HM 双光谱云台（可见光通道 2、红外通道 3）；不存在可用的 K40T 通道 1，不测通道 1。`ptz_move`/`ptz_zoom` 为短租约动作（时长 100–500 毫秒），网关到期自动停，Adapter 结束后自动补发一次 `ptz_stop`，单次有效、禁止无限续发、禁止自动重试；`ptz_center` 回设备初始位置（不是改零位），HM 回执不等于到位，必须读实时位置遥测确认稳定。网关地址与令牌从项目根 `.env` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量），未配置直接报错，不默认连任何网关。
+本期范围说明：本机当前只有狗本体相机（本地通道 0）与 HM 双光谱云台（可见光通道 2、红外通道 3）；不存在可用的 K40T 通道 1，不测通道 1。`ptz_move`/`ptz_zoom` 为短租约动作（时长 100–500 毫秒），网关到期自动停，Adapter 结束后自动补发一次 `ptz_stop`，单次有效、禁止无限续发、禁止自动重试；`ptz_center` 回设备初始位置（不是改零位），HM 回执不等于到位，必须读实时位置遥测确认稳定。网关地址与令牌从项目根 `.env.robot.local` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量），未配置直接报错，不默认连任何网关。
 
 ## 2. 模式定义
 
@@ -35,6 +35,7 @@ updated: 2026-12-23
 | channels | string | 否 | 2,3 | 要测的云台通道，逗号分隔；当前仅支持 2=HM 可见光、3=HM 红外 |
 | include_photo | bool | 否 | true | 是否测拍照：通道 2 拍可见光+红外镜头，通道 3 拍红外镜头 |
 | dry_run | bool | 否 | false | 只生成计划、不读配置、不下发任何指令（可完全离线运行） |
+| progress_token | string | 否 | 工具自生成 | 本次运行的进度标识，仅允许 1–80 位字母/数字/`_`/`-`；实时进度写 `progress-<progress_token>.jsonl`，非法值忽略并自生成 |
 
 #### 输出规范
 
@@ -62,9 +63,9 @@ updated: 2026-12-23
 4. 每步记录完整 `ToolResult`；未声明能力的通道标不适用；每步之间固定间隔 1 秒。
 5. 汇总报告，链完整返回 success，有断点返回 failed。
 
-### 模式 2：按参数操作（operate，默认模式）
+### 模式 2：按参数操作（operate）
 
-未传 `mode` 时走本模式。按参数执行单个动作，不跑全量。
+默认模式：未传 `mode` 时走本模式。按参数执行单个动作，不跑全量。
 
 #### 输入规范
 
@@ -83,7 +84,7 @@ updated: 2026-12-23
 | points | list | 否 | - | action=thermal 时必填：归一化坐标 0–1000 整数，point 传 `[x,y]`，region 传 `[x1,y1,x2,y2]` |
 | photo_after | bool | 否 | false | action=position 时定位后是否拍照 |
 | dry_run | bool | 否 | false | 只生成计划、不读配置、不下发任何指令 |
-| progress_token | string | 否 | 工具自生成 | 本次运行的进度标识，仅允许 1–80 位字母/数字/`_`/`-`；实时进度写 `progress-<progress_token>.jsonl`，交互层传入与 step 事件 `run` 同值以便前端按运行过滤；非法值忽略并自生成 |
+| progress_token | string | 否 | 工具自生成 | 本次运行的进度标识，仅允许 1–80 位字母/数字/`_`/`-`；实时进度写 `progress-<progress_token>.jsonl`，非法值忽略并自生成 |
 
 `action=position` 时 `pan_deg` / `tilt_deg` / `zoom` 至少填一个；`action=zoom` 仅支持通道 2；`action=thermal` 时 `type` 与 `points` 必填。
 
@@ -135,7 +136,7 @@ updated: 2026-12-23
 | websocket-client | >=0.58,<2 | 临时只读 HM 云台遥测 WebSocket（`_robot/hmtd_ws.py`） |
 | 标准库 | 内置 | JSON、哈希、时间、路径 |
 
-- 网关地址与令牌从项目根 `.env` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量）；未配置直接报错，不区分模拟/真实环境。
+- 网关地址与令牌从项目根 `.env.robot.local` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量）；未配置直接报错，不区分模拟/真实环境。
 - 产物与 SQLite 落 `SOTABAND_USER_HOME/data/robot/`。
 
 ## 5. 运行机制
@@ -158,7 +159,7 @@ updated: 2026-12-23
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
-| 0.6.0 | 2026-12-16 | 并入原 `robot-capture` 的拍照/测温能力：operate 新增 `action=thermal`（`type`/`points`）；云台控制工具成为云台动作、拍照、测温的唯一入口。2026-12-23 修订：operate 外部参数映射与边界校验统一搬到动作适配层 `actions.py`，入口与 `dry_run` 同样严格校验；参数拒绝 `data` 带结构化 `detail`，`p/t/z` 越界带 `axis/current/target`；网关配置收口到项目根 `.env`（`ROBOT_GATEWAY_URL` / `ROBOT_TOKEN`），不读进程环境变量、不经命令行传令牌 |
+| 0.6.0 | 2026-12-16 | 并入原 `robot-capture` 的拍照/测温能力：operate 新增 `action=thermal`（`type`/`points`）；云台控制工具成为云台动作、拍照、测温的唯一入口。2026-12-23 修订：operate 外部参数映射与边界校验统一搬到动作适配层 `actions.py`，入口与 `dry_run` 同样严格校验；参数拒绝 `data` 带结构化 `detail`，`p/t/z` 越界带 `axis/current/target`；网关配置收口到项目根 `.env.robot.local`（`ROBOT_GATEWAY_URL` / `ROBOT_TOKEN`），不读进程环境变量、不经命令行传令牌 |
 | 0.5.0 | 2026-12-16 | 补齐 `ptz_move` / `ptz_zoom` / `ptz_center` 测试与操作动作；短租约动作结束后自动补发 `ptz_stop`、禁止续发与自动重试；回中读新鲜遥测确认稳定 |
 | 0.4.0 | 2026-12-16 | 改为直接经 Adapter 共享库与本地 HTTP 执行，移除桥；支持网关配置切换（后统一为网关地址+令牌）；支持拍照回执兜底（后已移除）；动作范围对齐当前 Adapter（position/stop/photo） |
 | 0.3.1 | 2026-12-10 | test 模式默认遍历 1/2/3 全部通道；文档没提供的能力（通道 3 变焦）不生成步骤；新增 channels 参数；模式更名「全功能测试」 |

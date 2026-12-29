@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import json
 import re
-import uuid
 from typing import AsyncGenerator
 
 from core.agent.base import BaseAgent, AgentContext, AgentRole
@@ -341,6 +340,7 @@ class InteractiveAgentBase(BaseAgent):
                             "message": "工具执行等待用户确认，本轮未执行"}
                 failed = {"status": "failed",
                           "message": str(receipt.get("error") or "平台网关拒绝了该调用")}
+                # 通用透传结构化失败 detail，供上层交互 Agent（如 interactive-agent）按需展示
                 if receipt.get("detail") is not None:
                     failed["detail"] = receipt.get("detail")
                 return failed
@@ -473,36 +473,20 @@ class InteractiveAgentBase(BaseAgent):
         except Exception:
             return {}
 
-    def _failure_detail_card(self, tool_id: str, tool_name: str, msg: str,
-                             detail) -> dict | None:
-        """工具失败时的可选结果卡；通用基类默认不发（避免把单一业务失败卡扩散到
-        所有交互 Agent），需要展示失败详情的子类可覆写本方法。"""
-        return None
-
     async def _execute_and_reply(self, ctx: AgentContext, tool: dict, params: dict, st: dict):
         """执行工具并用 LLM 汇总结果回复。"""
         tool_id = tool.get("id")
         tool_name = tool.get('name', tool_id)
-        # 本次运行标识：随 step 事件下发前端，并以工具自有参数 progress_token
-        # 传给需要进度隔离的工具；前端按同一 run 轮询，不经平台环境变量透传。
-        run = uuid.uuid4().hex
-        if tool_id == "ptz-closed-loop-control":
-            params = {**(params or {}), "progress_token": run}
 
         # 步骤 1：准备调用工具
-        yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」", "status": "running", "tool": tool_id, "run": run}}
+        yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」", "status": "running"}}
 
         result = await self.run_tool(tool_id, params, ctx)
 
         if not isinstance(result, dict) or result.get("status") != "success":
             msg = result.get("message") if isinstance(result, dict) else "未知错误"
-            detail = result.get("detail") if isinstance(result, dict) else None
-            if detail is None and isinstance(result, dict):
-                detail = result.get("data")
-            yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」失败", "status": "error", "tool": tool_id, "run": run}}
-            card = self._failure_detail_card(tool_id, tool_name, msg or "执行失败", detail)
-            if card is not None:
-                yield {"event": "card", "data": card}
+            yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」失败", "status": "error"}}
+            # 工具或网关已自带「执行失败」前缀时不重复拼接
             err_text = f"执行失败：{msg}"
             if isinstance(msg, str) and msg.startswith("执行失败"):
                 err_text = msg
@@ -511,7 +495,7 @@ class InteractiveAgentBase(BaseAgent):
             yield {"event": "done", "data": {"messageId": ctx.session_id}}
             return
 
-        yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」完成", "status": "done", "tool": tool_id, "run": run}}
+        yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」完成", "status": "done"}}
 
         # 结果卡片：承载完整的工具返回数据
         yield {

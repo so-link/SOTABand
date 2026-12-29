@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import subprocess
+import os
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -18,9 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.agent.base import AgentSpec  # noqa: E402
 from resources.tools._robot import (  # noqa: E402
-    actions, caps, config, errors, handlers, local_http, media, policy, store,
+    actions, caps, config, handlers, local_http, media, policy, store,
 )
 
 PTZ_TOOL_PY = ROOT / "resources/tools/implementations/ptz-closed-loop-control/tool.py"
@@ -92,23 +90,6 @@ def _base_ctx(gw, tmp_path, **kw):
     }
     ctx.update(kw)
     return ctx
-
-
-# ── B1 台账门禁 ──────────────────────────────────────────
-
-
-def test_robot_routes_classified_excluded_and_gate_passes():
-    manifest = json.loads((ROOT / "tests/e2e/coverage-manifest.json").read_text(encoding="utf-8"))
-    for key in ("GET /api/robot/progress", "GET /api/robot/records",
-                "GET /api/robot/records/{request_id}"):
-        entry = manifest["routes"][key]
-        assert entry["mode"] == "excluded" and entry["reason"]
-    env = dict(__import__("os").environ, PYTHONDONTWRITEBYTECODE="1")
-    r = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/e2e/classify_manifest.py"), "--check"],
-        cwd=str(ROOT), capture_output=True, text=True, env=env, timeout=30,
-    )
-    assert r.returncode == 0, r.stdout + r.stderr
 
 
 # ── R1 测温严格 request_id 关联与非协议直提清理 ────────────
@@ -609,7 +590,6 @@ def test_local_http_quotes_path_segments_and_rejects_bad_result_id(tmp_path, mon
 
 def test_policy_none_default_uses_same_capability_precheck(tmp_path):
     snap3 = _snap(channels=(3,))
-    gw = SimpleNamespace(status=lambda: snap3)
     ctx = {"caps": _CapsObj(snap3), "store": store.Store(str(tmp_path / "p.db")),
            "step_id": "s", "alert_id": "a"}
     d1 = policy.guard("ptz_center", {"channel": None}, dict(ctx))
@@ -641,25 +621,6 @@ def test_observe_fail_gateway_maps_timed_out_to_timeout(tmp_path):
     obs = __import__("resources.tools._robot.handlers.observe", fromlist=["_fail_gateway"])
     out = obs._fail_gateway({}, "ai_results_get", "rid-1", gw_err, time.monotonic(), "读取算法结果")
     assert out["code"] == "TIMEOUT" and out["retryable"] is True
-
-
-def test_interactive_agent_param_parsers_strict():
-    spec = importlib.util.spec_from_file_location(
-        "interactive_agent_fix_test",
-        ROOT / "resources/agents/implementations/interactive_agent/agent.py",
-    )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    ag = mod.InteractiveAgent(AgentSpec(id="t-agent", name="测试"))
-    for bad in ("set 30", "top 30", "step 30"):
-        with pytest.raises(ValueError):
-            ag._parse_position_axes(bad)
-    assert ag._parse_position_axes("pan_deg=30 tilt_deg=-10") == {"pan_deg": 30.0, "tilt_deg": -10.0}
-    for bad_pts in ("[true, 5]", "[500.9, 500]"):
-        with pytest.raises(ValueError):
-            ag._parse_thermal_points(bad_pts)
-    assert ag._normalize_ptz_direction("向下 30 度", "转动方向") == "down"
-    assert ag._normalize_ptz_direction("拉近", "变焦方向") == "in"
 
 
 # ── R11 ai_results 过滤泄漏与普通路径 count 失真（内联真机 05 返回形状） ──
@@ -823,3 +784,51 @@ def test_test_mode_round_budget_exhausted_skips_remaining(tmp_path, monkeypatch)
     assert rep["not_run"] > 0
     assert any("时间预算" in r for r in rep["reasons"])
     assert any(s.get("skipped") for s in rep["steps"])
+
+
+def test_operate_mode_unsupported_channel_marks_unavailable_and_skips_stop(tmp_path, monkeypatch):
+    """operate 模式遇未声明通道应标记 unavailable、broken=0，且不得补发 ptz_stop。"""
+    mod = _load_ptz_tool()
+    gw = _ToolSimGw(_snap(channels=()))
+    monkeypatch.setattr(mod.config, "load", lambda **kw: config.RobotConfig(
+        gateway_url="http://127.0.0.1:8088", token="tok", hmtd_ws=False))
+    monkeypatch.setattr(mod.local_http, "LocalGateway", lambda *a, **kw: gw)
+    monkeypatch.setattr(mod, "_robot_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(mod, "STEP_INTERVAL_S", 0)
+    ret = mod.execute(mode="operate", action="position", channel=2, pan_deg=30)
+    rep = json.loads(ret["data"]["text"])
+    assert ret["status"] == "failed"
+    assert rep["broken"] == 0
+    assert rep["cleanup"] == []
+    assert rep["steps"][0]["channel"] == 2
+    assert rep["steps"][0]["unavailable"] is True
+    assert gw.submits == []
+
+
+def test_store_prunes_bounded_rows_and_ptz_prunes_progress_files(tmp_path, monkeypatch):
+    """adapter.db 流水表与 progress-*.jsonl 均按上限清理，避免长期运行无限增长。"""
+    db = store.Store(str(tmp_path / "bounded.db"))
+    monkeypatch.setattr(store.Store, "_MAX_LOG_ROWS", 3)
+    for i in range(6):
+        rid = f"req-{i:02d}"
+        db.remember_request(rid, "robot_capabilities_get", "status", {"i": i})
+        db.save_result(rid, {"phase": "SUCCEEDED", "i": i})
+        db.audit(rid, "robot_capabilities_get", "SUCCEEDED", "gateway", None, i)
+        db.record_media(f"file-{i}", f"{i}.jpg", None, None)
+    with db._conn() as conn:
+        for table in ("requests", "tool_results", "audit", "media"):
+            cnt = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            assert cnt == 3, f"{table} expected 3 rows, got {cnt}"
+        assert db.get_result("req-05") == {"phase": "SUCCEEDED", "i": 5}
+        assert db.get_result("req-00") is None
+
+    mod = _load_ptz_tool()
+    for i in range(8):
+        p = tmp_path / f"progress-old-{i:02d}.jsonl"
+        p.write_text('{"text": "x"}\n', encoding="utf-8")
+        os.utime(p, (1000 + i, 1000 + i))
+    mod._prune_progress_files(tmp_path, keep=4)
+    kept = sorted(p.name for p in tmp_path.glob("progress-*.jsonl"))
+    assert len(kept) == 4
+    assert kept == ["progress-old-04.jsonl", "progress-old-05.jsonl",
+                    "progress-old-06.jsonl", "progress-old-07.jsonl"]

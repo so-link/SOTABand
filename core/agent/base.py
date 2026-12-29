@@ -243,7 +243,7 @@ class BaseAgent(ABC):
         return await self.get_tool_runtime().ensure_started(tool_ids)
 
     async def call_tool(
-        self, tool_id: str, params: dict | None = None, *, step_id: str | None = None,
+        self, tool_id: str, params: dict | None = None, *, step_id: str | None = None
     ) -> dict:
         """统一调用已注册工具。
 

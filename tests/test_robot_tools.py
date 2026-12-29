@@ -18,7 +18,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import pytest
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -395,9 +394,9 @@ def _prepare_env(tmp_path, monkeypatch, base_url):
     monkeypatch.setattr(user_paths, "user_home", lambda *a, **k: user_home)
     monkeypatch.setenv("SOTABAND_ROOT", str(ROOT))
     monkeypatch.setenv("SOTABAND_USER_HOME", str(user_home))
-    # 机器人网关配置只从项目根 .env 读取（不读进程环境变量）：测试写到 tmp_path/.env，
-    # 并把配置模块的默认路径指向它，避免读真实项目根的 .env。
-    env_file = tmp_path / ".env"
+    # 机器人网关配置只从项目根 .env.robot.local 读取（不读进程环境变量）：测试写到 tmp_path/.env.robot.local，
+    # 并把配置模块的默认路径指向它，避免读真实项目根的 .env.robot.local。
+    env_file = tmp_path / ".env.robot.local"
     env_file.write_text(
         f"ROBOT_GATEWAY_URL={base_url}\n"
         f"ROBOT_TOKEN={TOKEN}\n",
@@ -497,7 +496,7 @@ def test_three_piece_kits_and_registry_consistency():
 def test_robot_observe_requires_gateway_config(tmp_path, monkeypatch):
     with FakeGatewayServer() as server:
         _prepare_env(tmp_path, monkeypatch, server.base_url)
-        env_file = tmp_path / ".env"
+        env_file = tmp_path / ".env.robot.local"
         env_file.write_text(f"ROBOT_TOKEN={TOKEN}\n", encoding="utf-8")
         outer = _run_tool("robot-observe", mode="capabilities")
         assert outer["status"] == "failed"
@@ -540,6 +539,25 @@ def test_robot_observe_tool_modes(tmp_path, monkeypatch):
 
         bad_outer = _run_tool("robot-observe", mode="nope")
         assert bad_outer["status"] == "failed"
+
+        # 参数被内层拒绝（如 limit=0）→ 外层 status 也必须为 failed，不能假成功
+        invalid_outer = _run_tool("robot-observe", mode="ai_results", limit=0)
+        assert invalid_outer["status"] == "failed"
+        invalid_inner = _payload(invalid_outer)
+        assert invalid_inner["phase"] == "REJECTED"
+
+
+def test_robot_observe_outer_status_failed_on_401(tmp_path, monkeypatch):
+    with FakeGatewayServer() as server:
+        _prepare_env(tmp_path, monkeypatch, server.base_url)
+        (tmp_path / ".env.robot.local").write_text(
+            f"ROBOT_GATEWAY_URL={server.base_url}\nROBOT_TOKEN=wrong-token\n",
+            encoding="utf-8",
+        )
+        outer = _run_tool("robot-observe", mode="capabilities")
+        assert outer["status"] == "failed"
+        inner = _payload(outer)
+        assert inner["phase"] != "SUCCEEDED"
 
 
 def test_robot_observe_rejects_unknown_params():

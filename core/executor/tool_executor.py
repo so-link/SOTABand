@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 _permits = {}
 
+
 def _exec_timeout_cap() -> int:
     """timeout=None 时的全局兜底上限（秒）。0 = 不限制。
 
@@ -629,9 +630,6 @@ class ToolExecutor:
         proc = None
         try:
             _env, _cwd = cls._launch_env_cwd()
-            # 进度运行标识已收归工具自有参数 progress_token，不再由平台经
-            # 环境变量透传；这里清掉宿主可能残留的同名变量，避免误读。
-            _env.pop("SOTABAND_RUN_ID", None)
             if permit:
                 _env["SOTABAND_AGENT_ID"] = permit[4]["caller_agent_id"]
                 _env["SOTABAND_TOOL_CONTEXT"] = json.dumps(permit[4])

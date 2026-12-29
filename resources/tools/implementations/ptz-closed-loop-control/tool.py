@@ -269,20 +269,44 @@ import hashlib
 import re
 import secrets
 
-from resources.tools._robot import actions
-from resources.tools._robot import caps as caps_mod
-from resources.tools._robot import config, handlers, local_http, progress as progress_mod, state as state_mod, store as store_mod
+from resources.tools._robot import (
+    actions,
+    caps as caps_mod,
+    config,
+    handlers,
+    local_http,
+    progress as progress_mod,
+    state as state_mod,
+    store as store_mod,
+)
 
 
 def _robot_data_dir():
-    """机器人运行数据目录：平台 core.user_paths.robot_data_dir 优先，独立运行按同约定兜底。"""
-    try:
-        from core.user_paths import robot_data_dir
-        return robot_data_dir()
-    except Exception:
-        return _user_home() / "data" / "robot"
+    """机器人运行数据目录：显式 SOTABAND_USER_HOME 优先，否则按当前用户目录。"""
+    explicit = _env_path("SOTABAND_USER_HOME")
+    if explicit is not None:
+        return explicit / "data" / "robot"
+    return _user_home() / "data" / "robot"
 
-# 当前 Adapter（动作适配库）支持的云台动作：position / move / zoom / center / stop / photo / thermal。
+
+def _prune_progress_files(data_dir: Path, keep: int = 50) -> None:
+    """保留最近 keep 份 progress-*.jsonl，避免长期运行在 data/robot/ 下无限堆积。"""
+    try:
+        files = sorted(
+            data_dir.glob("progress-*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return
+    for old in files[keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+# 当前 Adapter（动作适配库）支持的云台动作：
+# position / move / zoom / center / stop / photo / thermal。
 # 本机当前只有狗本体相机（本地通道 0）与 HM 双光谱云台（通道 2/3）；K40T 通道 1 未接入，本期不使用。
 # 2026-12-23 收口：operate 的动作选择/参数改名/边界校验统一由 resources/tools/_robot/actions.py
 # （translate_operate）负责；本文件只做步骤外壳与执行，dry_run 同样逐步骤过 actions 校验。
@@ -453,15 +477,22 @@ _OPERATE_COMPLETION = {
 }
 
 
+_PHOTO_TO_GIMBAL = {1: 2, 2: 3}
+
+
 def _plan_operate(translated_steps):
     """把 actions.translate_operate 的映射结果包成工具步骤（外壳/序号在这里组装）。"""
     steps = []
     for item in translated_steps:
         action = item["action"]
+        p = item["params"]
         completion = _OPERATE_COMPLETION[action]
         if action == "photo_capture" and steps:
             completion = "定位后拍照，回执成功拿到 file_id"
-        steps.append(_step(action, item["params"], completion))
+        ch = p.get("channel")
+        if ch is None and action == "photo_capture":
+            ch = _PHOTO_TO_GIMBAL.get(p.get("camera_channel"))
+        steps.append(_step(action, p, completion, channel=ch))
     for i, s in enumerate(steps, 1):
         s["seq"] = i
     return steps
@@ -526,7 +557,8 @@ def _cleanup_after_failure(step, ctx, mode):
             # 降低: 失败重试时收尾 stop/center 被旧缓存吞掉却假报已复原 |
             # 增加: adapter.db 每次收尾多一条真实请求审计记录（允许） |
             # 触发重构条件: 若 _send 暴露显式 dedup=False 参数可改回固定语义 step_id
-            "step_id": f"ptz-cleanup-{mode}-{int(step.get('seq') or 0):02d}-{suffix}-{time.time_ns()}",
+            "step_id": (f"ptz-cleanup-{mode}-{int(step.get('seq') or 0):02d}"
+                        f"-{suffix}-{time.time_ns()}"),
             "warnings": ["mission_placeholder"],
             "progress_file": ctx.get("progress_file"),
         }
@@ -556,7 +588,8 @@ def _cleanup_after_failure(step, ctx, mode):
     result = step.get("result") if isinstance(step.get("result"), dict) else {}
     data = result.get("data") if isinstance(result.get("data"), dict) else {}
     previous_stop = data.get("stop") if isinstance(data.get("stop"), dict) else None
-    if tool_id in ("ptz_move", "ptz_zoom") and previous_stop and previous_stop.get("accepted") is True:
+    if (tool_id in ("ptz_move", "ptz_zoom")
+            and previous_stop and previous_stop.get("accepted") is True):
         stop_summary = dict(previous_stop)
         stop_summary.setdefault("accepted", True)
         stop_summary.setdefault("phase", "SUCCEEDED")
@@ -595,7 +628,9 @@ def _run_steps(steps, mode, used, progress_token=None):
     # 不含 HM 位置遥测；控制仍走本地 HTTP 指令接口，见 _robot/hmtd_ws.py）。
     gw = local_http.LocalGateway(cfg.gateway_url, cfg.token,
                                  hmtd_ws=cfg.hmtd_ws)
-    db = store_mod.Store(str(_robot_data_dir() / "adapter.db"))
+    data_dir = _robot_data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db = store_mod.Store(str(data_dir / "adapter.db"))
     caps_obj = caps_mod.Caps(gw)
     # 业务幂等：operate 按「规范化动作步骤」做 60 秒同参去重复用（与无关的
     # 输入字段无关）；test 每次运行必须真正执行，使用一次性 alert_id。
@@ -608,7 +643,13 @@ def _run_steps(steps, mode, used, progress_token=None):
         ).hexdigest()[:16]
         alert_id = f"adhoc:ptz:operate:{used_digest}"
     mission_id = db.ensure_mission(alert_id)
-    out_dir = str(_out_dir("robot", "ptz-test"))
+    out_path = data_dir / "ptz-test"
+    out_path.mkdir(parents=True, exist_ok=True)
+    # TRADEOFF: 仅裁剪 progress-*.jsonl 与 adapter.db 流水，不自动删除 ptz-test/ 下拍照图片 |
+    # 降低: 工具层静默淘汰历史图片导致真实巡检/异常取证 JPEG 丢失的风险 |
+    # 增加: 长期高频拍照时需由运维或上层按需清理 SOTABAND_USER_HOME/data/robot/ |
+    # 触发重构条件: 平台引入统一证据媒体生命周期策略或板卡明确定额上限时
+    out_dir = str(out_path)
     # 每次运行写独立进度文件（progress-<run_id>.jsonl）：run_id 取工具自有公开
     # 可选参数 progress_token（交互层把 step 事件的 run 同值传入，前端按它轮询），
     # 缺失/非法时本工具自生成；不经平台环境变量透传。
@@ -616,9 +657,11 @@ def _run_steps(steps, mode, used, progress_token=None):
     run_id = raw_run if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", raw_run) else ""
     if not run_id:
         run_id = f"run-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
-    progress_file = str(_robot_data_dir() / f"progress-{run_id}.jsonl")
+    progress_file = str(data_dir / f"progress-{run_id}.jsonl")
+    _prune_progress_files(data_dir)
     progress_mod.emit({"progress_file": progress_file},
-                      f"开始{'云台全功能测试' if mode == 'test' else '云台操作'}，共 {len(steps)} 步")
+                      f"开始{'云台全功能测试' if mode == 'test' else '云台操作'}，"
+                      f"共 {len(steps)} 步")
 
     reasons, passed, total, broken = [], 0, 0, 0
     unavailable = set()
@@ -687,14 +730,14 @@ def _run_steps(steps, mode, used, progress_token=None):
         s["code"] = tr.get("code")
         s["differences"] = None
         s["error"] = None
-        if tr.get("code") == "ACTION_UNSUPPORTED" and ch is not None:
+        if tr.get("code") == "ACTION_UNSUPPORTED":
             policy_info = (tr.get("data") or {}).get("policy")
             denied_check = None
             scope = None
             if isinstance(policy_info, dict):
                 denied_check = (policy_info.get("denied") or {}).get("check")
                 scope = policy_info.get("scope")
-            if denied_check == "capability":
+            if denied_check == "capability" and (scope == "action" or ch is not None):
                 s["unavailable"] = True
                 if scope == "action":
                     reasons.append(
@@ -706,8 +749,8 @@ def _run_steps(steps, mode, used, progress_token=None):
                     target_ch = deny_ch if deny_ch in (2, 3) else ch
                     unavailable.add(target_ch)
                     reasons.append(
-                        f"通道 {target_ch}（{_GIMBAL[target_ch]['name']}）未声明能力（ACTION_UNSUPPORTED），"
-                        "该通道其余步骤不适用，不计断链")
+                        f"通道 {target_ch}（{_GIMBAL[target_ch]['name']}）未声明能力"
+                        "（ACTION_UNSUPPORTED），该通道其余步骤不适用，不计断链")
                 continue
         total += 1
         if not s["finished"]:

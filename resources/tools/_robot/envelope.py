@@ -44,8 +44,8 @@ def build(action: str, params: dict | None = None, *, ttl_ms: int = 5000,
         raise ValueError("ttl_ms 必须是 1–5000 的整数")
     try:
         ttl_val = int(ttl_ms)
-    except (TypeError, ValueError):
-        raise ValueError("ttl_ms 必须是 1–5000 的整数")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("ttl_ms 必须是 1–5000 的整数") from exc
     if not (1 <= ttl_val <= 5000):
         raise ValueError("ttl_ms 必须在 1–5000")
     return {

@@ -15,10 +15,13 @@
   不是第二套权威；真机链路稳定后再收口删重，不是遗漏。
 - 业务幂等（`_send`）只在缓存结果为成功时复用；失败/超时结果不占用幂等键，
   同参重试会下发新请求（人工重试，不是自动重试）。
-- 真机待验证（暂缓）：本模块的云台/相机控制动作（定位/停止/转动/变焦/回中/拍照/
-  测温）尚未在真机执行过；控制回执的真实形状、动作后 WS 遥测随动与容差、拍照前
-  镜头 READY 语义、测温结果来源、LOCAL_PRIORITY 与时钟偏差等，均待真机窗口确认。
-  相关位置已标“真机待验证（暂缓）”，不在离线侧臆测。
+- 真机实测与待闭环项（2026-12-28 板卡手工抓数已校准）：
+  已通过板卡本机回环抓数证实：只读 WS 短连接（收首帧即断）不触发 LOCAL_PRIORITY、
+  板卡与网关时钟一致、`ptz_*` 均返回 `SUCCEEDED`（`evidence=sdk`，定位实测误差
+  0.01°–0.05° 在 `1°/0.2` 容差内）、拍照返回 `SUCCEEDED` 终态（`evidence=gateway`）、
+  单次测温终态仅 `evidence=gateway` 且本地 HTTP 与只读 WS 均拿不到温度数值；
+  待闭环项为单次测温取数路径拍板、`z/t` 到位耗时采样、拍照时导航位姿一致性核对，
+  以及 Python 工具整链上板长稳联调。
 """
 from __future__ import annotations
 
@@ -478,8 +481,7 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
     dedup_key = None
     previous_failed = False
 
-    # 真机待验证（暂缓）：ts 用本机时钟，企业协议最多允许超前网关 1 秒；
-    # 板卡与网关时钟是否同步未在真机验证，暂不做校时/偏移补偿。
+    # 2026-12-28 板卡实测本机与网关时钟一致，当前直接采用本机时钟 ts。
     try:
         env = envelope.build(action, params, request_id=rid)
     except ValueError as exc:
@@ -619,7 +621,7 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
 
 def _http_message(status, body) -> str:
     if status == 401:
-        return "网关鉴权失败（HTTP 401），请检查项目根 .env 中的 ROBOT_TOKEN 配置"
+        return "网关鉴权失败（HTTP 401），请检查项目根 .env.robot.local 中的 ROBOT_TOKEN 配置"
     if status == 403:
         return "非本机访问（HTTP 403），请检查部署位置：仅允许网关本机回环访问"
     if status == 429:
@@ -806,8 +808,8 @@ def position(params: dict, ctx: dict) -> dict:
     # 快照里的位置遥测：真机 /api/status 本身没有，靠 LocalGateway 叠加的只读
     # WebSocket 测量块（临时方案，见 _robot/hmtd_ws.py）；读不到时 settled 保持
     # False 并走到下方 TIMEOUT 分支，不把“受理”当“到位”。
-    # 真机待验证（暂缓）：1°/0.2 容差为平台暂定（HM 文档未给数值）、WS 位置是否
-    # 随指令变化且 LIVE、25s 预算（含等终态时间）是否够用，均等真机样本再调。
+    # 2026-12-28 真机实测 WS position 为 LIVE 且随指令到位（实测误差 0.01°–0.05°
+    # 在 1°/0.2 容差内）；z/t 轴到位耗时与 Python 整链 25s 预算尚待上板实测。
     reported = None
     quality = {"status": "UNKNOWN"}
     settled = False
@@ -939,8 +941,8 @@ def stop(params: dict, ctx: dict) -> dict:
     deadline = _deadline_for(ctx, rule.budget_ms)
     # SAFE 停止类按 ToolSchema §1.4/T-12：不等待、不阻塞，受理即返回（evidence=gateway）；
     # 调用方需要再用状态/遥测确认是否停住，本工具不把受理当“已停稳”。
-    # 真机待验证（暂缓）：网关 HTTP 200 但返回体形状异常、以及补停后是否真的停稳
-    # 尚无真机样本；当前按受理即成功（T-12）处理，不加额外限制，等真机确认。
+    # 2026-12-28 真机实测 ptz_stop 返回 SUCCEEDED（evidence=sdk）且 move 补停后停稳；
+    # 本处按受理即成功（T-12）返回，若需进一步确认停稳由调用方查状态/遥测。
     sent = _send(ctx, tool, "ptz_stop", {"channel": channel}, "ptz_stop", rule,
                  deadline=deadline, wait_final=False)
     receipts_data = {"accepted": False}
@@ -1158,8 +1160,8 @@ def zoom(params: dict, ctx: dict) -> dict:
 def center(params: dict, ctx: dict) -> dict:
     """ptz_center：HM 回设备初始位置（不是改零位）；读实时位置遥测确认稳定。
 
-    真机待验证（暂缓）：回中依赖 WS 连续两次 received_at 更新且位置在容差内；
-    received_at 是否约 2 秒推进、初始位置是否稳定、25 秒预算是否够用待真机确认。
+    2026-12-28 真机实测 ptz_center 可回设备初始位并回归 WS position（1°/0.2 容差内）；
+    25 秒预算在 Python 整链长跑中尚待上板实测。
     """
     tool = "ptz_center"
     clock = ctx.get("clock", time.monotonic)
@@ -1332,9 +1334,8 @@ def photo(params: dict, ctx: dict) -> dict:
             started, phase="REJECTED",
         )
 
-    # 真机待验证（暂缓）：拍照前未检查视频流 READY（旧规格承诺、当前生效定义
-    # 不再承诺）；媒体库镜头 READY 语义与失败后的等待/重试策略待真机窗口确认后
-    # 再决定是否加预检，当前直接提交，失败由网关回执返回。
+    # 2026-12-28 真机实测拍照无需预检视频流 READY 即可提交并收到 SUCCEEDED 终态
+    # （evidence=gateway）；当前直接提交，失败由网关回执返回。
     raw_params = {
         "operation": "photo",
         "camera": {"type": "extension", "channel": camera_channel},
@@ -1552,9 +1553,9 @@ def thermal(params: dict, ctx: dict) -> dict:
     """单次测温：按 request_id 关联温度结果；本地回执无厂商事件时读状态快照的
     temperature_capture 测量项兜底。
 
-    真机待验证（暂缓）：本地 GET 回执是否会带 hmtd_temperature_result、
-    只读 WS 测量块是否包含 temperature_capture，12-21 探测均未证实；若真机拿不到，
-    需要另定数据源（MQTT/企业接口）再改，不在离线侧猜协议字段。
+    2026-12-28 真机实测单次测温 GET 终态为 SUCCEEDED（evidence=gateway）、无
+    hmtd_temperature_result 且 WS temperature_capture 为 STALE（value=null），周期
+    测温统计不可冒充单点结果；真实取数路径待业务侧拍板，不在离线侧猜协议字段。
     """
     tool = "thermal_measure_once"
     clock = ctx.get("clock", time.monotonic)

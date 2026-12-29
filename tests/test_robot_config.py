@@ -1,7 +1,7 @@
-"""Adapter 配置读取：只认项目根 .env 里的网关地址与令牌（不区分模拟/真实环境）。
+"""Adapter 配置读取：只认项目根 .env.robot.local 里的网关地址与令牌（不区分模拟/真实环境）。
 
 规则：
-- 唯一配置源是项目根 `.env` 的 ROBOT_GATEWAY_URL / ROBOT_TOKEN；
+- 唯一配置源是项目根 `.env.robot.local` 的 ROBOT_GATEWAY_URL / ROBOT_TOKEN；
   不读进程环境变量（令牌不随环境传播），显式参数仅供直接调用/测试覆盖。
 - 缺失网关地址或令牌直接报错；网关令牌按值使用，不按文件路径读取或校验。
 - RobotConfig 的 repr 不包含令牌，避免打进日志/异常信息。
@@ -32,7 +32,7 @@ def _load_serve_script():
 
 
 def _write_env(tmp_path: Path, text: str) -> Path:
-    p = tmp_path / ".env"
+    p = tmp_path / ".env.robot.local"
     p.write_text(text, encoding="utf-8")
     return p
 
@@ -139,18 +139,18 @@ def test_repr_does_not_leak_token(tmp_path):
 
 def test_default_env_file_uses_sotaband_root(tmp_path, monkeypatch):
     monkeypatch.setenv("SOTABAND_ROOT", str(tmp_path))
-    assert config.default_env_file() == tmp_path / ".env"
+    assert config.default_env_file() == tmp_path / ".env.robot.local"
 
 
 def test_default_env_file_falls_back_to_shared_lib_root(monkeypatch):
     monkeypatch.delenv("SOTABAND_ROOT", raising=False)
-    assert config.default_env_file() == ROOT / ".env"
+    assert config.default_env_file() == ROOT / ".env.robot.local"
 
 
 def test_settings_does_not_export_robot_keys(tmp_path):
-    """settings 加载 .env 时不把 ROBOT_* 注入 os.environ（令牌不经环境传播）。"""
-    (tmp_path / ".env").write_text(
-        "LLM_API_KEY=business\n"
+    """settings 加载 .env 时不读取 .env.robot.local（令牌不经环境传播）。"""
+    (tmp_path / ".env").write_text("LLM_API_KEY=business\n", encoding="utf-8")
+    (tmp_path / ".env.robot.local").write_text(
         "ROBOT_GATEWAY_URL=http://127.0.0.1:8088\n"
         "ROBOT_TOKEN=super-secret-token\n",
         encoding="utf-8",
@@ -171,30 +171,20 @@ def test_settings_does_not_export_robot_keys(tmp_path):
                    cwd=str(ROOT), env=env, check=True, timeout=20)
 
 
-def test_serve_checks_robot_env_from_dotenv_only(tmp_path, monkeypatch):
-    """serve.py 只校验 .env 里的机器人配置（不把值注入环境、配一半 fail、都不配只警告）。"""
+def test_serve_does_not_check_or_block_on_robot_env(tmp_path, monkeypatch):
+    """serve.py 保持平台通用性，不包含机器人专属环境校验也不阻塞平台启动。"""
     serve = _load_serve_script()
     monkeypatch.setattr(serve, "ROOT", tmp_path)
-    monkeypatch.setattr(serve, "info", lambda msg: None)
-    (tmp_path / ".env").write_text(
-        "SOTABAND_API_PORT=8201   # 行内注释\n"
+    (tmp_path / ".env").write_text("SOTABAND_API_PORT=8201\n", encoding="utf-8")
+    (tmp_path / ".env.robot.local").write_text(
         "ROBOT_GATEWAY_URL=http://127.0.0.1:8088\n"
         "ROBOT_TOKEN=super-secret-token\n",
         encoding="utf-8",
     )
     cfg = serve.load_dotenv()
     assert cfg["SOTABAND_API_PORT"] == "8201"
-    assert cfg["ROBOT_GATEWAY_URL"] == "http://127.0.0.1:8088"
-    assert cfg["ROBOT_TOKEN"] == "super-secret-token"
-    serve._check_robot_env(cfg)  # 完整配置不退出
-
-    with pytest.raises(SystemExit):
-        serve._check_robot_env({"ROBOT_GATEWAY_URL": "http://127.0.0.1:8088"})
-    with pytest.raises(SystemExit):
-        serve._check_robot_env({"ROBOT_TOKEN": "t"})
-    with pytest.raises(SystemExit):
-        serve._check_robot_env({"ROBOT_GATEWAY_URL": "ftp://x", "ROBOT_TOKEN": "t"})
-    serve._check_robot_env({})  # 都不配只警告，不阻塞启动
-    # 启动脚本不再有命令行传令牌/网关地址的入口
+    assert "ROBOT_GATEWAY_URL" not in cfg
+    assert not hasattr(serve, "_check_robot_env")
     src = (ROOT / "scripts" / "serve.py").read_text(encoding="utf-8")
     assert '"--token"' not in src and '"--gateway"' not in src
+    assert "_ROBOT_ENV_KEYS" not in src

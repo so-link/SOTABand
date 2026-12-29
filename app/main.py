@@ -44,7 +44,6 @@ from app.api.routes.market_routes import router as market_router
 from app.api.routes.migrate_routes import router as migrate_router
 from app.api.routes.mission_routes import router as mission_router
 from app.api.routes.model_routes import router as model_router
-from app.api.routes.robot_routes import router as robot_router
 from app.api.routes.scheme_routes import router as scheme_router
 from app.api.routes.task_job_routes import router as task_job_router
 from app.api.routes.task_routes import router as task_router
@@ -352,7 +351,6 @@ app.include_router(task_job_router, prefix="/api/task-jobs", tags=["task-jobs"])
 app.include_router(cron_router, prefix="/api/cron", tags=["cron"])
 app.include_router(migrate_router, prefix="/api/migrate", tags=["migrate"])
 app.include_router(market_router, prefix="/api/market", tags=["market"])
-app.include_router(robot_router, prefix="/api/robot", tags=["robot"])
 
 
 @app.get("/")
