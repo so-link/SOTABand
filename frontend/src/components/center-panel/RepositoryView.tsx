@@ -365,6 +365,10 @@ export function RepositoryView() {
                           <span className="font-mono">v{tool.version}</span>
                           {/* 来源徽章：公共/系统不可直接改（编辑时先复制副本），
                               我的副本=私有覆盖层，我的工具=纯私有创建 */}
+                          {tool.source === 'seed' && (
+                            <span title="出厂工具目录：尚未复制到本机；添加到工具空间或打开详情时按需材料化并安装依赖"
+                              className="inline-flex items-center px-1.5 py-px rounded-full text-[12px] font-semibold border bg-maia-sidebar-active text-maia-text-secondary border-maia-border">出厂·按需加载</span>
+                          )}
                           {(tool.source === 'system' || tool.source === 'builtin' || tool.source === 'shared') && (
                             <span title="公共/系统工具（随系统分发）：要修改请先复制为我的副本"
                               className="inline-flex items-center px-1.5 py-px rounded-full text-[12px] font-semibold border bg-maia-sidebar-active text-maia-text-secondary border-maia-border">公共/系统</span>

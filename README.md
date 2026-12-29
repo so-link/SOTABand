@@ -57,8 +57,8 @@ sotaband-engine/
 │   └── tasks/              任务空间（运行时历史在 observability）
 │
 ├── storage/                存储层 — 平台级实体（storage/auth/ 用户表与令牌密钥）
-│                           每用户数据落 <SOTABAND_HOME>/<uid>/（默认 /root/SB-USER，
-│                           每用户一库 platform.db + resources-private/ + uploads/ 等）
+│                           每用户数据落 <SOTABAND_HOME>/<uid>/（默认与项目根平级的 SB-USER/，
+│                           每用户一库 platform.db + 私有工具/数据/Agent + uploads/ 等）
 ├── config/                 全局配置
 ├── docs/                   设计文档
 └── tests/                  测试
@@ -83,34 +83,35 @@ sotaband-engine/
 ### 一键启动
 
 ```bash
-# 1. 创建 .env 并填入 LLM 配置（首次）
-cp .env.example .env      # Windows: copy .env.example .env
-# 编辑 .env，填写 LLM_PROVIDER 及对应 API Key
-
-# 2. 一条命令完成安装并启动（自动建 venv、装全部依赖、拉起前后端）
-python scripts/serve.py dev        # 开发模式：前端热更新
-python scripts/serve.py start      # 部署模式：前端静态构建，暴露面更小，适合长期运行
+# 零配置也能先跑起来：.env 缺失时自动从 .env.example 生成（之后按需填 LLM_PROVIDER / API Key）
+python scripts/serve.py dev        # 开发模式：前端热更新（前台，Vite + 后端）
+python scripts/serve.py start      # 部署模式：后台常驻（断开 SSH 仍运行），后端托管构建产物
+python scripts/serve.py status     # 查看运行状态
+python scripts/serve.py stop       # 停止服务
 ```
 
-`serve.py` 是幂等的：已装好的部分自动跳过，重复执行无副作用；Ctrl+C 一次停止前后端。Windows / macOS / Linux 命令相同。
+`serve.py` 是幂等的：已装好的部分自动跳过，重复执行无副作用。`start` 默认后台运行并打印访问地址（说明见下）；`dev` / `foreground` 为前台运行，Ctrl+C 停止。Windows / macOS / Linux 命令相同。
 
-`setup` / `dev` / `start` 都会依次完成：Python/Node 依赖 → 出厂资源播种（工具 / Agent / 数据集 → `SB-USER/100/`）→ YOLO 训练环境（默认 CPU 版 torch）→ 前端构建。
+`setup` / `dev` / `start` 默认走**最小运行态**：安装 Python 依赖（缺什么装什么）→ 构建前端 → 启动服务。**不会**全量播种出厂资源、不会全量预装工具依赖、不会自动创建 YOLO 环境；工具仓库直接可见出厂工具目录，真正添加到工具空间时才材料化该工具并按需安装依赖（离线则从本地 wheelhouse 装）。
 
 | 场景 | 加参数 |
 |---|---|
-| 有 NVIDIA 显卡，要 GPU 训练 | `--yolo-gpu` |
-| 不训练，跳过 YOLO 环境 | `--skip-yolo` |
+| 需要旧版「全量播种 + 全量预装工具依赖」 | `--seed-all --install-all-tools` |
+| 需要 YOLO 训练环境（默认跳过，需系统 Python 3.11） | `--with-yolo`（GPU 版再加 `--yolo-gpu`） |
+| 本次强制只用本地 wheelhouse（离线） | `--offline` |
 | 国内网络 | `--mirror https://pypi.tuna.tsinghua.edu.cn/simple` |
 
-装完自检：`python scripts/check_deploy.py`；YOLO 版本 pin 与 50 系显卡注意事项见 [docs/deploy.md](docs/deploy.md)。
+使用最小依赖运行的工具无需额外操作；装完自检：`python scripts/check_deploy.py`；YOLO 版本 pin 与 50 系显卡注意事项见 [docs/deploy.md](docs/deploy.md)。
+
+**新环境「打开即用」发布包**（自带独立 CPython / uv / 预构建前端 / 本地 wheelhouse，目标机无需 Python/Node）：`python scripts/pack_release.py --target linux-x86_64`，详见 [docs/release.md](docs/release.md)。
 
 常用变体：
 
 ```bash
 python scripts/serve.py setup                  # 只装环境，不启动
-python scripts/serve.py start --skip-tools     # 跳过工具大包依赖（torch 等），加快启动
+python scripts/serve.py foreground             # 部署模式前台运行（Docker / systemd 用）
 python scripts/serve.py start --rebuild-frontend  # 改了前端代码后强制重建
-python scripts/serve.py stop                   # 停止 serve.py 启动的服务
+python scripts/serve.py restart                # 重启后台服务
 ```
 
 <details>
@@ -131,10 +132,10 @@ python scripts/serve.py dev --mirror https://pypi.tuna.tsinghua.edu.cn/simple
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `SOTABAND_API_HOST` | `127.0.0.1` | 后端监听地址。仅反向代理/隧道访问时保持默认；对外直连需显式改为 `0.0.0.0` 并配置鉴权 |
-| `SOTABAND_API_PORT` | `8201` | 后端端口 |
-| `SOTABAND_WEB_PORT` | `8200` | 前端端口（dev 与 preview 共用） |
+| `SOTABAND_API_PORT` | `8201` | 后端端口（`start` / 发布包模式的唯一入口：同时托管前端静态资源） |
+| `SOTABAND_WEB_PORT` | `8200` | 前端开发服务器端口（仅 `dev` 模式使用） |
 
-前端 `/api` 请求自动代理到 `127.0.0.1:<SOTABAND_API_PORT>`，改端口后重启即生效。端口被占用时 `serve.py` 会启动前预检并给出明确提示。
+优先级：进程环境变量 > 项目根 `.env` > 默认值。`dev` 模式下 Vite 将 `/api` 代理到 `127.0.0.1:<SOTABAND_API_PORT>`；`start` 模式前后端同源（后端直接托管 `frontend/dist`），只需访问 API 端口。改端口后重启生效，端口被占用时 `serve.py` 启动前预检并给出明确提示。
 
 ### 在线工具库
 
@@ -159,7 +160,7 @@ python scripts/serve.py dev --mirror https://pypi.tuna.tsinghua.edu.cn/simple
 | 安装阶段报 `Network is unreachable` / 超时 | 直连 PyPI 不通，加 `--mirror https://pypi.tuna.tsinghua.edu.cn/simple` 重跑 |
 | `Blocked request. This host (...) is not allowed` | dev 模式下 Vite Host 校验拦截，见上文「反向代理」一节 |
 | 改了 `.env` 端口不生效 | 确认改的是仓库根目录 `.env`，并重启 `serve.py`（手动启动则不受 `.env` 控制） |
-| 改了前端代码页面不变（`start` 模式） | preview 伺服的是构建产物，重跑 `serve.py start --rebuild-frontend`（日常开发用 `dev` 模式自带热更新） |
+| 改了前端代码页面不变（`start` 模式） | 后端托管的是构建产物，重跑 `serve.py start --rebuild-frontend`（日常开发用 `dev` 模式自带热更新） |
 | macOS 提示 Python 版本过低 | `brew install python@3.12` 后用 `python3.12 scripts/serve.py dev` |
 
 

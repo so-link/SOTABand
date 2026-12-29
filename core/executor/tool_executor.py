@@ -160,6 +160,18 @@ class ToolExecutor:
             d = space / "implementations" / tool_id
             if (d / "tool.py").exists():
                 return d
+        # 出厂工具懒播种：执行前若尚未材料化则复制单条到运行期根
+        from core.user_paths import is_onboard_mode
+
+        if not is_onboard_mode():
+            try:
+                from core.resource.seed_catalog import ensure_materialized
+
+                materialized = ensure_materialized(tool_id)
+                if materialized is not None:
+                    return materialized
+            except Exception:  # 材料化失败回退常规兜底路径
+                logger.debug("_resolve_impl_dir 懒材料化失败", exc_info=True)
         # 兜底：未注册工具（如自动调试阶段）落到私有根，避免写入内置只读资产
         from core.resource import paths as _paths
 

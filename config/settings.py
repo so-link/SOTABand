@@ -83,6 +83,16 @@ def _flag(name: str, default: bool) -> bool:
     return os.getenv("SOTABAND_" + name, str(default)).strip().lower() in ("1", "true", "yes")
 
 
+def _allow_online_pip() -> bool:
+    """是否允许联网装包：规范键 SOTABAND_ALLOW_ONLINE_PIP（兼容旧别名 ALLOW_ONLINE_PIP）。"""
+    canonical = os.getenv("SOTABAND_ALLOW_ONLINE_PIP", "").strip()
+    alias = os.getenv("ALLOW_ONLINE_PIP", "").strip()
+    val = canonical or alias
+    if not val:
+        return True
+    return val.lower() in ("1", "true", "yes")
+
+
 @dataclass
 class RuntimeConfig:
     mode: Literal["workbench", "onboard"] = field(default_factory=_mode)
@@ -96,7 +106,7 @@ class RuntimeConfig:
                            repr=False)
     allow_auto_rebuild: bool = field(default_factory=lambda: _flag("ALLOW_AUTO_REBUILD", True))
     allow_agent_http: bool = field(default_factory=lambda: _flag("ALLOW_AGENT_HTTP", False))
-    allow_online_pip: bool = field(default_factory=lambda: _flag("ALLOW_ONLINE_PIP", True))
+    allow_online_pip: bool = field(default_factory=_allow_online_pip)
 
     def __post_init__(self):
         self.release_root = Path(self.release_root).expanduser().resolve()

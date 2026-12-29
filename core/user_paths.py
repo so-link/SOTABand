@@ -2,10 +2,11 @@
 
 规划（2026-11 确认）：
 
-- **PROJECT_ROOT**（默认 = 项目根 /root/SOTABand）：代码仓库——代码、
+- **PROJECT_ROOT**（项目根，如 /root/SOTABand）：代码仓库——代码、
   .env 配置、出厂种子包（resources/，运行期不解析，仅导入/哈希参照）。
   随 git 分发，只读用途，不放运行数据。
-- **USER_HOME**（默认根 /root/SB-USER，可用环境变量 SOTABAND_HOME 覆盖）：
+- **USER_HOME**（默认根 = 项目根父目录下的 `SB-USER`，与项目根平级；
+  可用环境变量 SOTABAND_HOME 覆盖）：
   用户数据一律落在 ``<USER_HOME_ROOT>/<uid>/`` 下（扁平布局，无中间层）：
 
       platform.db          会话/消息/任务历史/cron/审计/个人偏好（SQLite）
@@ -16,16 +17,16 @@
       workspace_tree.json  工作区文件树
       agent_logs/          Agent 执行步骤日志
 
-- **超级用户 uid = "0"**（目录 /root/SB-USER/0/）：类比 Linux root，
+- **超级用户 uid = "0"**（目录 <USER_HOME_ROOT>/0/）：类比 Linux root，
   沿用迁移脚本已经落地的 0 号目录，历史数据（对话/私有资源/上传/工作区
   清单）天然归属超管，无需再搬一次。密码来自 .env
   ``SOTABAND_ROOT_PASSWORD``；用户名/显示名在用户表（见 core.auth）。
-- **系统用户 uid = "100"**（目录 /root/SB-USER/100/）：类比 Linux 的
+- **系统用户 uid = "100"**（目录 <USER_HOME_ROOT>/100/）：类比 Linux 的
   root/bin 等系统账号。公共资源（内置数据集/工具/模型/Agent、系统定时
   任务）一律归属它；**不可登录、无密码**，仅超管可代管（领取短时令牌，
   见 POST /api/auth/act-as-system）。
 - **普通用户 uid 从 1000 起**（类比 Linux 普通账号），由系统顺序分配、
-  不可修改，目录如 /root/SB-USER/1000/。uid < 1000 的号位是保留位，
+  不可修改，目录如 <USER_HOME_ROOT>/1000/。uid < 1000 的号位是保留位，
   永远不会分配给普通用户。
 
 登录后（core/auth）取登录用户 id；无登录态读环境变量 SOTABAND_USER_ID；
@@ -52,8 +53,31 @@ from config.settings import settings
 # 项目根：代码仓库目录（只放代码与出厂种子包，不放运行数据）
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# 用户目录根：默认 /root/SB-USER；可用 SOTABAND_HOME 覆盖
-USER_HOME_ROOT = Path(os.environ.get("SOTABAND_HOME", "/root/SB-USER"))
+# 旧版默认根（仅用于存量数据兼容探测；新部署默认落在项目根父目录下）
+_LEGACY_USER_HOME_ROOT = Path("/root/SB-USER")
+
+
+def _resolve_user_home_root() -> Path:
+    """用户目录根：SOTABAND_HOME > 默认（项目根父目录/SB-USER）。
+
+    兼容存量机器：未显式配置且新默认路径不存在、旧默认 /root/SB-USER 存在时，
+    继续沿用旧路径并提示迁移（否则升级后原有数据会“凭空消失”）。
+    与工具模板/构建器的兜底 ``PROJECT_ROOT.parent / "SB-USER"`` 保持同一算法。
+    """
+    env = os.environ.get("SOTABAND_HOME", "").strip()
+    if env:
+        return Path(env).expanduser()
+    default = PROJECT_ROOT.parent / "SB-USER"
+    if not default.exists() and _LEGACY_USER_HOME_ROOT.exists():
+        logging.getLogger(__name__).warning(
+            "未找到 %s，继续使用旧默认用户目录 %s；如需迁移请移动数据目录或设置 SOTABAND_HOME",
+            default, _LEGACY_USER_HOME_ROOT,
+        )
+        return _LEGACY_USER_HOME_ROOT
+    return default
+
+
+USER_HOME_ROOT = _resolve_user_home_root()
 
 # 超级用户 uid（无登录态时的回退值，见 current_uid）
 DEFAULT_UID = "0"

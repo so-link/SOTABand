@@ -35,6 +35,7 @@ from core.resource.builder.tool_builder import ToolCodeBuilder, stop_debug
 from core.resource.discoverer.tool_discoverer import ToolDiscoverer
 from core.resource.governance import ToolGovernanceMeta, registration
 from core.resource.registry.tool_registry import ToolRegistry
+from core.resource.seed_catalog import ensure_materialized, merge_seed_tool_entries
 from core.resource.spec_outline import (
     outline_context_for_prompt,
     parse_markdown_outline,
@@ -1758,6 +1759,7 @@ async def check_deps(tool_id: str):
     否则工具加进来后第一次调用才报 ModuleNotFoundError，用户看到的是
     「Missing module: xxx」，无从下手。
     """
+    ensure_materialized(tool_id)
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -1824,6 +1826,7 @@ async def install_deps(tool_id: str, req: dict):
     deps = req.get("dependencies", [])
     if not deps:
         raise HTTPException(400, "dependencies 不能为空")
+    ensure_materialized(tool_id)
     result = await builder.install_deps(tool_id, deps)
     return result
 
@@ -2145,7 +2148,7 @@ def _write_workspace_locked(items: list[dict]) -> None:
 @router.get("/workspace")
 async def get_workspace():
     """返回工作区工具清单，并过滤已从工具空间删除的条目（防止失效残留）。"""
-    alive_ids = {t.get("id") for t in await registry.list_all()}
+    alive_ids = {t.get("id") for t in merge_seed_tool_entries(await registry.list_all())}
     with _WORKSPACE_LOCK:
         items = _read_workspace_locked()
         alive = [t for t in items if t.get("id") in alive_ids]
@@ -2156,6 +2159,8 @@ async def get_workspace():
 
 @router.post("/workspace")
 async def add_workspace_tool(item: WorkspaceToolItem):
+    # 出厂工具在真正加入工具空间时才材料化到运行期根（懒播种）
+    ensure_materialized(item.id)
     with _WORKSPACE_LOCK:
         items = _read_workspace_locked()
         if not any(t.get("id") == item.id for t in items):
@@ -2182,7 +2187,7 @@ async def remove_workspace_tool(tool_id: str):
 
 @router.get("/list")
 async def list_tools():
-    tools = await registry.list_all()
+    tools = merge_seed_tool_entries(await registry.list_all())
     # is_user_generated：是否为使用者在本地生成的工具。
     # registry 中的内置示例工具没有 owner 字段；用户通过编辑器生成/注册的
     # 工具会带 owner（注册时由 user_context 注入）。前端据此显示
@@ -2197,7 +2202,7 @@ async def list_tools():
 @router.get("/repository")
 async def repository():
     """工具仓库 — 返回所有工具及其标签统计"""
-    tools = await registry.list_all()
+    tools = merge_seed_tool_entries(await registry.list_all())
     # 聚合标签统计
     tag_stats: dict[str, int] = {}
     for t in tools:
@@ -2227,6 +2232,7 @@ async def update_tool_tags(tool_id: str, req: dict):
 
 @router.get("/{tool_id}")
 async def get_tool(tool_id: str):
+    ensure_materialized(tool_id)
     entry = await registry.get(tool_id)
     if not entry: raise HTTPException(404, f"Tool '{tool_id}' not found")
     # 公共层工具（SB-USER/100/）与私有工具（用户家目录）的内容都要能读到，
@@ -4067,6 +4073,7 @@ async def sync_spec_from_code(tool_id: str, req: SyncSpecRequest):
 
 @router.post("/{tool_id}/execute")
 async def execute_tool(tool_id: str, req: ExecuteToolRequest):
+    ensure_materialized(tool_id)
     entry = await registry.get(tool_id)
     if not entry: raise HTTPException(404, f"Tool '{tool_id}' not found")
 

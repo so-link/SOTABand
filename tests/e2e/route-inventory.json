@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-18T04:20:58+00:00",
+  "generated_at": "2026-12-28T05:47:47+00:00",
   "source": "FastAPI app.openapi()",
-  "count": 185,
+  "count": 186,
   "routes": [
     {
       "key": "GET /",
@@ -1855,6 +1855,14 @@
       ],
       "summary": "Rollback Tool Version",
       "operation_id": "rollback_tool_version_api_tool__tool_id__versions__seq__rollback_post"
+    },
+    {
+      "key": "GET /{full_path}",
+      "method": "GET",
+      "path": "/{full_path}",
+      "tags": [],
+      "summary": "Frontend Static",
+      "operation_id": "frontend_static__full_path__get"
     }
   ]
 }

@@ -58,7 +58,7 @@ def _run_py(py: Path, code: str) -> tuple[bool, str]:
         return False, str(exc)[:300]
 
 
-def check(deep: bool = False) -> list[dict]:
+def check(deep: bool = False, require_seed: bool = False) -> list[dict]:
     from core.user_paths import USER_HOME_ROOT, SYSTEM_UID, user_home
 
     items: list[dict] = []
@@ -67,30 +67,31 @@ def check(deep: bool = False) -> list[dict]:
         items.append({"name": name, "level": level, "detail": detail, "hint": hint})
 
     # ── 1. 路径 ──
-    # resolve()：默认值 /root/SB-USER 在 Windows 上会显示成 \root\SB-USER，
-    # 补上盘符才看得出实际落点。
+    # 默认用户数据根 = 项目根父目录下的 SB-USER（Windows 上 resolve() 补盘符显示实际落点）。
     add("项目根", PASS, str(ROOT))
     add("用户数据根", PASS, str(Path(USER_HOME_ROOT).resolve()))
 
     sys_root = user_home(SYSTEM_UID)
     if not sys_root.exists():
-        add("系统资源根", FAIL, f"不存在: {sys_root}",
-            "python scripts/seed_system_resources.py")
-        return items
-    add("系统资源根", PASS, str(sys_root.resolve()))
+        add("系统资源根", FAIL if require_seed else WARN,
+            f"不存在: {sys_root}",
+            "最小运行态下按需创建；如需全量出厂资源: python scripts/seed_system_resources.py")
+    else:
+        add("系统资源根", PASS, str(sys_root.resolve()))
 
-    # ── 2. 出厂资源是否已播种 ──
+    # ── 2. 出厂资源是否已播种（最小运行态允许为空，工具按需材料化） ──
+    empty_level = FAIL if require_seed else WARN
     n_tools, err = _count_registry(sys_root / "tools" / "registry.json")
     if n_tools == 0:
-        add("工具注册表", FAIL, f"0 个条目{('，' + err) if err else ''}",
-            "python scripts/seed_system_resources.py")
+        add("工具注册表", empty_level, f"0 个条目{('，' + err) if err else ''}",
+            "最小运行态：工具按需材料化；如需全量播种: python scripts/seed_system_resources.py")
     else:
         add("工具注册表", PASS, f"{n_tools} 个条目")
 
     n_impl = _impl_dirs(sys_root / "tools")
     if n_impl == 0:
-        add("工具实现", FAIL, "0 个可执行实现目录",
-            "python scripts/seed_system_resources.py")
+        add("工具实现", empty_level, "0 个可执行实现目录",
+            "最小运行态：使用工具时才会复制；如需全量播种: python scripts/seed_system_resources.py")
     else:
         add("工具实现", PASS if n_impl >= n_tools else WARN,
             f"{n_impl} 个（注册表 {n_tools} 个）",
@@ -99,6 +100,20 @@ def check(deep: bool = False) -> list[dict]:
     defs_dir = sys_root / "tools" / "definitions"
     n_defs = len(list(defs_dir.glob("*.md"))) if defs_dir.is_dir() else 0
     add("工具规范文档", PASS if n_defs else WARN, f"{n_defs} 份")
+
+    # ── 2.1 出厂种子目录（懒播种来源） ──
+    try:
+        from core.resource.seed_catalog import SEED_ROOT, list_seed_tool_entries
+
+        n_seed = len(list_seed_tool_entries())
+        seed_file = SEED_ROOT / "tools" / "registry.json"
+        if n_seed:
+            add("出厂工具目录", PASS, f"{n_seed} 个可材料化工具（{seed_file}）")
+        else:
+            add("出厂工具目录", WARN, f"未读到可材料化工具: {seed_file}",
+                "检查 resources/tools/registry.json 是否完整")
+    except Exception as exc:  # noqa: BLE001
+        add("出厂工具目录", WARN, f"读取失败: {exc}")
 
     for space, label in (("agents", "Agent"), ("data", "数据集"), ("models", "模型")):
         n, err = _count_registry(sys_root / space / "registry.json")
@@ -162,10 +177,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="SOTABand 部署自检")
     ap.add_argument("--deep", action="store_true",
                     help="额外调用 YOLO 解释器验证 ultralytics / CUDA（较慢）")
+    ap.add_argument("--require-seed", action="store_true",
+                    help="要求出厂资源已全量播种（空 registry 视为阻塞项）")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     args = ap.parse_args()
 
-    items = check(deep=args.deep)
+    items = check(deep=args.deep, require_seed=args.require_seed)
     fatal = [i for i in items if i["level"] == FAIL]
 
     if args.json:
