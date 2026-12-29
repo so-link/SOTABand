@@ -4,11 +4,16 @@
 - 不区分环境模式：网关地址和令牌由配置决定，同一套本地 HTTP 逻辑；本地假网关
   填它的地址+端口与令牌值即可。
 - 唯一配置源是项目根 `.env.robot.local`（独立机器人配置文件，不进平台全局 `.env`，
-  已被 `.gitignore` 忽略），只认以下两项：
-  - ROBOT_GATEWAY_URL: http(s)://host[:port]
+  已被 `.gitignore` 忽略；格式模板见 `resources/tools/_robot/.env.robot.local.example`），
+  只认以下两项：
+  - ROBOT_GATEWAY_URL: http(s)://host[:port]（仅 origin，不含账号/路径/查询/片段）
   - ROBOT_TOKEN: 网关令牌值
 - 不读进程环境变量（令牌不随环境传播、不经命令行传递）：工具每次调用直接读
   `.env.robot.local` 文件；缺失网关地址或令牌直接报错，不设默认网关。
+- TRADEOFF: 单业务凭据放 `.env.robot.local` 由本模块按需直读，不进全局 `.env` 与环境变量 |
+  降低: 业务令牌随环境传播给无关工具、半配置阻塞 `scripts/serve.py` 启动 |
+  增加: 工具每次调用需直读一次本地文件，且协作者需按模板自建该文件 |
+  触发重构条件: 平台后续统一建设插件级私有凭据托管与隔离注入框架时
 - HM 云台遥测只读 WebSocket 叠加（临时方案，见 hmtd_ws.py）默认开启，不作为
   用户配置项；仅在直接调用 `load(hmtd_ws=False)` / 测试里显式关闭。
 - 读取位置：平台运行时优先用 SOTABAND_ROOT（平台注入的系统根）定位 .env.robot.local；
@@ -20,6 +25,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 # 只读这两个键；不读取平台根 `.env` 中的其它配置。
 _ENV_KEYS = ("ROBOT_GATEWAY_URL", "ROBOT_TOKEN")
@@ -98,17 +104,34 @@ def load(*, gateway_url: str | None = None, token: str | None = None,
 
     if not url:
         raise ConfigError(
-            "缺少网关地址：请在项目根 .env.robot.local 中设置 "
-            "ROBOT_GATEWAY_URL（如 http://127.0.0.1:8088）"
+            "缺少网关地址：请参照 resources/tools/_robot/.env.robot.local.example "
+            "在项目根 .env.robot.local 中设置 ROBOT_GATEWAY_URL（如 http://127.0.0.1:8088）"
         )
     if not tok:
         raise ConfigError(
-            "缺少网关令牌：请在项目根 .env.robot.local 中设置 ROBOT_TOKEN"
+            "缺少网关令牌：请参照 resources/tools/_robot/.env.robot.local.example "
+            "在项目根 .env.robot.local 中设置 ROBOT_TOKEN"
         )
-    if not url.startswith(("http://", "https://")):
+    parsed = urlparse(url)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"网关地址端口非法：{url}") from exc
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ConfigError(f"网关地址必须是 http(s)://host[:port]：{url}")
+    if (parsed.username or parsed.password
+            or parsed.path not in ("", "/")
+            or parsed.query or parsed.fragment):
+        raise ConfigError(
+            "网关地址只能是 origin（http(s)://host[:port]），"
+            f"不能带账号/路径/查询/片段：{url}"
+        )
 
     if hmtd_ws is None:
         hmtd_ws = True
 
-    return RobotConfig(gateway_url=url.rstrip("/"), token=tok, hmtd_ws=bool(hmtd_ws))
+    return RobotConfig(
+        gateway_url=f"{parsed.scheme}://{parsed.netloc}",
+        token=tok,
+        hmtd_ws=bool(hmtd_ws),
+    )

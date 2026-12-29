@@ -10,7 +10,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
+import uuid
 from pathlib import Path
 
 from .local_http import GatewayError
@@ -242,7 +244,21 @@ def fetch_ai_result(gw, result_id: str, out_dir: str) -> dict:
     ext = "jpg" if raw.startswith(_JPEG_MAGIC) else "png"
     dest = Path(out_dir) / f"{_safe_stem(result_id, 'result')}.{ext}"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(raw)
+    # 与 local_http.media_download 保持一致：先写同目录临时文件再原子替换，
+    # 避免半成品或原地覆写硬链接
+    tmp = dest.with_name(f".{dest.name}.part-{uuid.uuid4().hex}")
+    try:
+        tmp.write_bytes(raw)
+        os.replace(tmp, dest)
+        tmp = None
+    except OSError as exc:
+        raise MediaError(f"{result_id} 图片写入失败：{exc}") from exc
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return {
         "result_id": result_id,

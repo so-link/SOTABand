@@ -116,7 +116,7 @@ updated: 2026-12-23
 - 参数边界统一在动作适配层（`resources/tools/_robot/actions.py`）：经 `handlers.dispatch` 的调用被参数边界拒绝时，该步 `result.data` 为 `{"reason": "invalid_params", "detail": {"field": ..., "value": ..., "expected": ...}}`；`p`/`t`/`z` 越界时 `data` 另带 `{"axis": "t", "current": ..., "target": ...}`（`current` 只读一次最新状态快照，读不到为 `null`，`message` 写明“当前值读取失败”与目标值）。
 - 拍照回执成功且拿到 `file_id` 即视为拍照完成（ToolSchema T-19/清单 §8.2）；本地下载/哈希失败不再把整步标为 `FAILED`，而是返回成功回执并在 `data` 写 `download_state="FAILED"`、`local_path=null`、`sha256=null`、`download_error`，`warnings` 带 `media_download_failed`。
 - 拍照 EXIF 的 `ptz` 若 `valid=false`，不当作拍摄时刻云台角：回退到网关回执/状态快照，并带 `exif_ptz_invalid` 警告。
-- 完成判定：每一步要求 `phase=SUCCEEDED`、`final=true`、`code=OK`；云台定位默认要求 `evidence=telemetry`，回中要求 `evidence=telemetry`（定位显式 `verify=false` 不做实时到位确认时带 `position_not_verified` 警告，此时接受 `gateway`/`sdk` 受理证据且 `settled=false`；`verify` 默认 true），方向短租约/连续变焦接受 `gateway`/`sdk`/`telemetry`，拍照要求 `gateway` 或 `server`，单次测温按 HM §10.2 要求最终回执 `gateway`（或 `server`），温度数值实际载体另记在 `data.evidence_source`（`vendor_event` / `status_measurement`），能力查询要求 `gateway`；停止成功时证据为 `gateway`（完成判定表接受 `gateway`/`sdk`/`telemetry`）。
+- 完成判定：每一步要求 `phase=SUCCEEDED`、`final=true`、`code=OK`；云台定位默认要求 `evidence=telemetry`，回中要求 `evidence=telemetry`（注：定位跳过实时到位确认的 `verify=false` 仅在共享库处理器 `resources/tools/_robot/handlers/ptz.py:position()` 直调时支持，会带 `position_not_verified` 警告并接受 `gateway`/`sdk` 受理证据且 `settled=false`；工具 `operate` 入口暂不开放该参数），方向短租约/连续变焦接受 `gateway`/`sdk`/`telemetry`，拍照要求 `gateway` 或 `server`，单次测温按 HM §10.2 要求最终回执 `gateway`（或 `server`），温度数值实际载体另记在 `data.evidence_source`（`vendor_event` / `status_measurement`），能力查询要求 `gateway`；停止成功时证据为 `gateway`（完成判定表接受 `gateway`/`sdk`/`telemetry`）。
 - 方向短租约/连续变焦失败时不自动重试（`retryable=false`），且只下发一次、不续发；结束后自动补发 `ptz_stop`。
 - 任一步普通失败/超时后，若该步是运动类动作（定位/回中/方向短租约/变焦），收尾会按步骤参数里的 `channel`（`test` 模式用步骤 `channel`，`operate` 模式从 `params.channel` 取）补发 `ptz_stop` 并尝试 `ptz_center` 复原；收尾每次真实下发新请求（不占 60 秒业务幂等键），经安全门执行，不覆盖原步骤的策略记录。
 - 让渡例外（PDF 4.2 `abort_on` / 4.5 人工优先）：任一步返回 `LOCAL_PRIORITY`、`CONTROL_OCCUPIED`、`SUPERSEDED` 时立即让渡，**不发送补停/回中等收尾动作**，剩余步骤全部标 `skipped`、报告 `aborted=true`、外层 `failed`；`operate` 模式下前序步骤未成功时不再执行依赖后续动作（如定位失败不再继续 `photo_after` 拍照，剩余步骤标 `skipped`）。
@@ -137,6 +137,11 @@ updated: 2026-12-23
 | 标准库 | 内置 | JSON、哈希、时间、路径 |
 
 - 网关地址与令牌从项目根 `.env.robot.local` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量）；未配置直接报错，不区分模拟/真实环境。
+- 配置模板：`resources/tools/_robot/.env.robot.local.example`（复制到仓库根为 `.env.robot.local`，已被 `.gitignore` 忽略）：
+  ```dotenv
+  ROBOT_GATEWAY_URL=http://127.0.0.1:8088
+  ROBOT_TOKEN=<网关令牌值>
+  ```
 - 产物与 SQLite 落 `SOTABAND_USER_HOME/data/robot/`。
 
 ## 5. 运行机制

@@ -194,7 +194,12 @@ updated: 2026-12-23
 | requests | >=2.31 | 模板头引入；经 `_robot.local_http` 发本地 HTTP |
 | 标准库 | 内置 | JSON、路径、时间 |
 
-- 网关地址与令牌从项目根 `.env.robot.local` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量）；未配置时直接报错，不默认连任何网关。HM 云台遥测只读 WebSocket 叠加（临时方案，见共享库 `_robot/hmtd_ws.py`）默认开启，不暴露为用户配置项。
+- 网关地址与令牌从项目根 `.env.robot.local` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量）；未配置时直接报错，不默认连任何网关。只读观测仅走本地 HTTP，不启用 HM 云台遥测只读 WebSocket 叠加（`hmtd_ws=False`），也不依赖 `websocket-client`。
+- 配置模板：`resources/tools/_robot/.env.robot.local.example`（复制到仓库根为 `.env.robot.local`，已被 `.gitignore` 忽略）：
+  ```dotenv
+  ROBOT_GATEWAY_URL=http://127.0.0.1:8088
+  ROBOT_TOKEN=<网关令牌值>
+  ```
 - 产物落 `SOTABAND_USER_HOME/data/robot/`，不写项目根目录。
 
 ## 5. 运行机制

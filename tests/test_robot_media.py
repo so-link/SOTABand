@@ -234,3 +234,25 @@ def test_read_exif_metadata_parses_real_description_structure(tmp_path):
         "extensions": {"source": "test_gateway", "synthetic": True}})))
     got_s = media.read_exif_metadata(str(synth))
     assert got_s["synthetic"] is True and got_s["data"]["synthetic"] is True
+
+
+def test_fetch_ai_result_replaces_atomically_preserving_hardlink(tmp_path):
+    import os
+
+    src = tmp_path / "src.jpg"
+    orig_bytes = b"\xff\xd8\xff\xe0ORIGINAL_SOURCE_IMAGE"
+    src.write_bytes(orig_bytes)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    dest = out_dir / "res-hl.jpg"
+    os.link(src, dest)
+
+    new_bytes = JPEG + b"NEW_AI_IMAGE"
+    gw = FakeGw(ai={"result_id": "res-hl", "image": {
+        "format": "jpeg", "base64": base64.b64encode(new_bytes).decode()}})
+    out = media.fetch_ai_result(gw, "res-hl", str(out_dir))
+    assert Path(out["image_path"]) == dest
+    assert src.read_bytes() == orig_bytes
+    assert dest.read_bytes() == new_bytes
+    assert list(out_dir.glob("*.part-*")) == []

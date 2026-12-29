@@ -118,6 +118,38 @@ def test_rejects_non_http_url(tmp_path):
     assert "http" in str(exc.value)
 
 
+@pytest.mark.parametrize("bad_url", [
+    "http://127.0.0.1:8088/extra",
+    "http://user:pass@127.0.0.1:8088",
+    "http://127.0.0.1:8088?a=1",
+    "http://127.0.0.1:8088#frag",
+])
+def test_rejects_url_with_path_userinfo_query_or_fragment(tmp_path, bad_url):
+    env_file = _write_env(tmp_path, "")
+    with pytest.raises(config.ConfigError) as exc:
+        config.load(gateway_url=bad_url, token="t", env_file=env_file)
+    assert "origin" in str(exc.value)
+
+
+@pytest.mark.parametrize("bad_url", [
+    "http://127.0.0.1:abc",
+    "http://127.0.0.1:99999",
+])
+def test_rejects_invalid_port(tmp_path, bad_url):
+    env_file = _write_env(tmp_path, "")
+    with pytest.raises(config.ConfigError) as exc:
+        config.load(gateway_url=bad_url, token="t", env_file=env_file)
+    assert "端口" in str(exc.value)
+
+
+def test_env_template_file_exists_and_has_no_secret():
+    tmpl = ROOT / "resources" / "tools" / "_robot" / ".env.robot.local.example"
+    assert tmpl.is_file()
+    parsed = config.read_env_file(tmpl)
+    assert "ROBOT_GATEWAY_URL" in parsed
+    assert parsed.get("ROBOT_TOKEN") == ""
+
+
 def test_hmtd_ws_default_on_and_not_configurable_via_env_file(tmp_path):
     base = "ROBOT_GATEWAY_URL=http://127.0.0.1:8088\nROBOT_TOKEN=t\n"
     # 只读遥测 WebSocket 叠加是内部默认行为，不作为 .env 配置项（写了也不生效）
