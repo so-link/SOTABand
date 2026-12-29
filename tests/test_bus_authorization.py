@@ -434,6 +434,7 @@ async def test_platform_call_bound_uid_authoritative():
 
     async def fake_platform_call(name, args, *, owner, session_id="default", **kw):
         seen["owner"] = owner
+        seen["allow_pre_confirmed"] = kw.get("allow_pre_confirmed")
         return {"status": "ok", "tool": name, "result": {}}
 
     orig = gateway.platform_call
@@ -447,6 +448,7 @@ async def test_platform_call_bound_uid_authoritative():
             "v": 1, "dir": "o", "type": "platform_call", "req": "r1",
             "tool": "list_datasets", "args": {}, "user_id": "default"})
         assert seen.get("owner") == "1000"
+        assert seen.get("allow_pre_confirmed") is True
     finally:
         gateway.platform_call = orig
 

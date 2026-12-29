@@ -327,9 +327,9 @@ class InteractiveAgentBase(BaseAgent):
         """
         if getattr(self, "_bus", None) is not None:
             try:
+                payload = {"tool_id": tool_id, "params": params, "confirmed": True}
                 receipt = await self._bus.platform_call(
-                    "run_tool",
-                    {"tool_id": tool_id, "params": params, "confirmed": True},
+                    "run_tool", payload,
                     session_id=(ctx.session_id if ctx else None) or "default",
                     user_id=(ctx.user_id if ctx else None) or "default",
                 )
@@ -338,8 +338,12 @@ class InteractiveAgentBase(BaseAgent):
                 if receipt.get("status") == "pending":
                     return {"status": "failed",
                             "message": "工具执行等待用户确认，本轮未执行"}
-                return {"status": "failed",
-                        "message": str(receipt.get("error") or "平台网关拒绝了该调用")}
+                failed = {"status": "failed",
+                          "message": str(receipt.get("error") or "平台网关拒绝了该调用")}
+                # 通用透传结构化失败 detail，供上层交互 Agent（如 interactive-agent）按需展示
+                if receipt.get("detail") is not None:
+                    failed["detail"] = receipt.get("detail")
+                return failed
             except Exception as e:
                 return {"status": "failed", "message": f"工具执行异常: {str(e)[:200]}"}
         # 无总线：直连执行不受对话审计，进程生命周期内只声明一次
@@ -348,7 +352,12 @@ class InteractiveAgentBase(BaseAgent):
             print(f"[agent] {self.agent_id}: 未运行在子进程模式（无总线），"
                   f"工具执行不经平台网关、不落对话审计")
         try:
-            return await self.call_tool(tool_id, params)
+            result = await self.call_tool(tool_id, params)
+            if (isinstance(result, dict) and result.get("status") != "success"
+                    and result.get("detail") is None):
+                # 与有总线路径对齐：失败时把工具返回的 data 作为 detail 带出
+                result = {**result, "detail": result.get("data")}
+            return result
         except Exception as e:
             return {"status": "failed", "message": f"工具执行异常: {str(e)[:200]}"}
 
@@ -477,8 +486,12 @@ class InteractiveAgentBase(BaseAgent):
         if not isinstance(result, dict) or result.get("status") != "success":
             msg = result.get("message") if isinstance(result, dict) else "未知错误"
             yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」失败", "status": "error"}}
+            # 工具或网关已自带「执行失败」前缀时不重复拼接
+            err_text = f"执行失败：{msg}"
+            if isinstance(msg, str) and msg.startswith("执行失败"):
+                err_text = msg
             yield {"event": "error",
-                   "data": {"code": "TOOL_FAILED", "message": f"执行失败：{msg}"}}
+                   "data": {"code": "TOOL_FAILED", "message": err_text}}
             yield {"event": "done", "data": {"messageId": ctx.session_id}}
             return
 

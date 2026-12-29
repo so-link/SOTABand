@@ -1265,11 +1265,14 @@ class InteractiveAgent(BaseAgent):
             # 无总线（进程内调试/单测）时退回直接执行
             try:
                 from core.executor.tool_executor import ToolExecutor
-                return await ToolExecutor.execute(tool_id=tool_id, params=params, timeout=None)
+                return await ToolExecutor.execute(tool_id=tool_id, params=params,
+                                                  timeout=None)
             except Exception as e:  # noqa: BLE001
                 return {"status": "failed", "message": f"工具执行异常: {str(e)[:300]}"}
+        run_args = {"tool_id": tool_id, "params": params,
+                    "confirmed": bool(confirmed)}
         receipt = await self._bus.platform_call(
-            "run_tool", {"tool_id": tool_id, "params": params, "confirmed": bool(confirmed)},
+            "run_tool", run_args,
             session_id=ctx.session_id or session_key,
             user_id=ctx.user_id or "default",
         )
@@ -1278,8 +1281,13 @@ class InteractiveAgent(BaseAgent):
             return {"status": "error", "error": "等待用户确认后执行"}
         if receipt.get("status") == "ok":
             return receipt.get("result") or {}
-        return {"status": "failed", "message": str(receipt.get("error") or "工具执行失败"),
-                "data": {}}
+        failed = {"status": "failed",
+                  "message": str(receipt.get("error") or "工具执行失败"),
+                  "data": {}}
+        if isinstance(receipt.get("detail"), dict):
+            # 工具失败时带回其结果数据（结果卡上可展开安全门 / 执行详情）
+            failed["data"] = receipt.get("detail")
+        return failed
 
     async def _run_platform_tool(self, tc: dict, ctx: AgentContext, session_key: str) -> dict:
         """执行单个平台工具调用，返回结构化结果（不抛异常）。

@@ -427,6 +427,7 @@ class AgentFactory:
                         str(frame.get("tool", "")), frame.get("args") or {},
                         owner=owner,
                         session_id=str(frame.get("session_id") or "default"),
+                        allow_pre_confirmed=True,
                     )
         except Exception as e:
             logger.debug("platform_call failed", exc_info=True)
