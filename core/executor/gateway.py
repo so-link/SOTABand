@@ -23,7 +23,7 @@ class ToolGateway:
             tid: asyncio.Semaphore(meta.concurrency_limit) for tid, meta in release.tools.items()
         }
 
-    def reject(self, context, actor, tool_id, code):
+    def reject(self, context, actor, tool_id, code, *, message=""):
         self.audit.record(
             "tool_rejected", context.get("run_id"), actor=actor, tool_id=tool_id, code=code
         )
@@ -33,6 +33,7 @@ class ToolGateway:
             status="rejected",
             dispatch_state="not_dispatched",
             code=code,
+            message=message,
         )
 
     async def call(
@@ -88,7 +89,13 @@ class ToolGateway:
                 accepted = record
 
             try:
-                self.release.read_code("tool", tool_id)
+                try:
+                    self.release.read_code("tool", tool_id)
+                except UnicodeDecodeError:
+                    return self.reject(
+                        context, actor, tool_id, "TOOL_SOURCE_NOT_UTF8",
+                        message="工具源码不是有效的 UTF-8，请将 tool.py 转为 UTF-8 后重新加载。",
+                    )
                 op = self.manager.dispatch(
                     run_id, operation_id, tool_id, actor, params, submit, service_valid=allowed
                 )

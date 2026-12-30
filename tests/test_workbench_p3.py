@@ -139,6 +139,18 @@ async def test_mixed_graph_and_snapshot(client):
     assert g["activations"][2]["outputs"]["truncated"]
 
 
+async def test_non_utf8_tool_source_is_rejected_before_dispatch(client):
+    c, _, home = client
+    path = home / "tools/implementations/write/tool.py"
+    path.write_bytes(path.read_text(encoding="utf-8").encode("cp936"))
+    await post(c, "/api/schemes", mixed())
+    ack = await post(c, URL + "/runs", {"payload": {"v": 2}})
+    run = await result(c, ack["run_id"], phase="FAILED")
+    assert run["termination_reason"] == "TOOL_SOURCE_NOT_UTF8"
+    assert "UTF-8" in run["result_summary"]
+    assert not list(home.rglob("report.md"))
+
+
 async def test_debug_only_and_mock_contract(client):
     c, _, _ = client
     doc = graph(

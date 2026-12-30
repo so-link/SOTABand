@@ -190,7 +190,8 @@ def _modules_installed(py: Path, modules: tuple[str, ...]) -> bool:
 
 def deps_installed(py: Path) -> bool:
     """用目标解释器探测后端核心依赖是否已装（存在性探测，不真实 import）"""
-    return _modules_installed(py, _CORE_PY_MODULES)
+    modules = _CORE_PY_MODULES + (("tzdata",) if IS_WIN else ())
+    return _modules_installed(py, modules)
 
 
 def file_parse_deps_installed(py: Path) -> bool:
@@ -202,7 +203,8 @@ def step_python_deps(py: Path, skip_tools: bool, mirror: str = ""):
     # uv 是唯一的包管理面：缺失时先 venv 内 pip 引导，之后全部安装经 uv
     if not _install_allowed():
         if not deps_installed(py):
-            fail("禁止在线安装，项目依赖未就绪，请预装依赖")
+            hint = "（Windows 需包含 tzdata）" if IS_WIN else ""
+            fail(f"禁止在线安装，项目依赖未就绪，请预装依赖{hint}")
         if not file_parse_deps_installed(py):
             info("⚠ 缺少 openpyxl/pypdf：引用文件（Excel/PDF）内容提取暂不可用，其余功能不受影响")
         info("禁止在线安装，沿用预装环境，跳过工具依赖同步")

@@ -87,12 +87,38 @@ def test_scripts_respect_offline(offline, tmp_path, monkeypatch, capsys):
         serve.main()
 
 
-def test_serve_upgrade_probe(monkeypatch):
+@pytest.mark.parametrize("windows", [False, True])
+def test_serve_upgrade_probe(monkeypatch, windows):
+    monkeypatch.setattr(serve, "IS_WIN", windows)
     run = Mock()
     monkeypatch.setattr(serve.subprocess, "run", run)
     serve.deps_installed(Path(sys.executable))
     code = run.call_args.args[0][-1]
     assert "filelock" in code and "httpx" in code
+    assert ("tzdata" in code) is windows
+
+
+@pytest.mark.parametrize("online", [False, True])
+def test_windows_missing_tzdata(offline, monkeypatch, capsys, online):
+    monkeypatch.setattr(serve, "IS_WIN", True)
+    monkeypatch.setattr(settings.runtime, "allow_online_pip", online)
+    monkeypatch.setattr(serve, "_modules_installed", lambda py, modules: "tzdata" not in modules)
+    uv = Mock(return_value="uv")
+    install = Mock()
+    monkeypatch.setattr(deps, "ensure_uv", uv)
+    monkeypatch.setattr(deps, "uv_env", dict)
+    monkeypatch.setattr(serve, "run", install)
+    py = Path(sys.executable)
+    if online:
+        serve.step_python_deps(py, skip_tools=True)
+        install.assert_called_once()
+        assert install.call_args.args[0] == ["uv", "pip", "install", "-e", ".[dev]", "--python", str(py)]
+    else:
+        with pytest.raises(SystemExit, match="1"):
+            serve.step_python_deps(py, skip_tools=True)
+        assert "tzdata" in capsys.readouterr().out
+        uv.assert_not_called()
+        install.assert_not_called()
 
 
 def test_serve_file_parse_probe(monkeypatch):
@@ -118,11 +144,20 @@ def test_platform_wheel_marker():
 
     from packaging.requirements import Requirement
 
-    deps = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
+    deps = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
     marker = next(Requirement(d).marker for d in deps if d.startswith("pysqlite3-binary"))
     assert marker.evaluate({"sys_platform": "linux", "platform_machine": "x86_64"})
     assert not marker.evaluate({"sys_platform": "linux", "platform_machine": "aarch64"})
     assert not marker.evaluate({"sys_platform": "win32", "platform_machine": "x86_64"})
+    tzdata = next(Requirement(d).marker for d in deps if d.startswith("tzdata"))
+    for platform, arch, expected in [
+        ("win32", "AMD64", True),
+        ("win32", "ARM64", True),
+        ("linux", "x86_64", False),
+        ("linux", "aarch64", False),
+        ("darwin", "arm64", False),
+    ]:
+        assert tzdata.evaluate({"sys_platform": platform, "platform_machine": arch}) is expected
 
 
 @pytest.mark.parametrize("name", ["uv", "uv.exe"])

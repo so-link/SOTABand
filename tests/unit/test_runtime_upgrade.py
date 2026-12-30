@@ -1,9 +1,12 @@
 """Worker and IPC regressions exercise real subprocesses with temporary resources."""
 
 import asyncio
+import json
 import os
 import subprocess
-from unittest.mock import AsyncMock
+import sys
+from contextlib import ExitStack
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -11,6 +14,7 @@ from config.settings import settings
 from core import user_paths
 from core.agent.base import AgentRole, AgentSpec, BaseAgent
 from core.agent.bus import AgentBusClient
+from core.agent.tool_runtime import ToolRuntime
 from core.executor.tool_executor import ToolExecutor
 from core.resource.registry import tool_registry
 from tests.platform_base.mocks.release import AGENT, Workspace
@@ -131,32 +135,91 @@ async def test_warmup_sync_and_async(home, monkeypatch, asynchronous):
     assert await agent.warmup_resident_tools() == {}
 
 
-async def test_web_dynamic_worker_reused_and_closed(home, monkeypatch):
-    import json
-    from pathlib import Path
+@pytest.fixture
+def web_worker(home, monkeypatch):
+    def create(code):
+        tool = user_paths.user_home() / "tools"
+        folder = tool / "implementations" / "count"
+        folder.mkdir(parents=True)
+        (folder / "tool.py").write_text(code, encoding="utf-8")
+        (tool / "registry.json").write_text(
+            json.dumps([{"id": "count", "governance": {"execution_mode": "worker"}}]),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(ToolRuntime, "_python_exe", lambda self, tid: sys.executable)
+        return WebAgent(AgentSpec("svc", "service", role=AgentRole.WEB_SERVICE))
 
-    from core.agent.tool_runtime import ToolRuntime
+    return create
 
-    tool = user_paths.user_home() / "tools"
-    folder = tool / "implementations" / "count"
-    folder.mkdir(parents=True)
-    (folder / "tool.py").write_text(
-        "import os\ndef execute(): return {'status':'success','data':os.getpid()}\n"
-    )
-    (tool / "registry.json").write_text(
-        json.dumps([{"id": "count", "governance": {"execution_mode": "worker"}}])
-    )
-    agent = WebAgent(AgentSpec("svc", "service", role=AgentRole.WEB_SERVICE))
-    monkeypatch.setattr(ToolRuntime, "_python_exe", lambda self, tid: str(Path(os.sys.executable)))
-    first = await agent.call_tool("count")
+
+async def test_web_dynamic_worker_reused_and_closed(web_worker):
+    agent = web_worker("""
+import os
+def execute():
+    return {"status": "success", "data": os.getpid(), "ppid": os.getppid()}
+""")
+    with ExitStack() as handles:
+        try:
+            first = await agent.call_tool("count")
+            assert first["status"] == "success"
+            proc = agent.get_tool_runtime()._workers["count"]["proc"]
+            second = await agent.call_tool("count")
+            assert second["status"] == "success"
+            proc2 = agent.get_tool_runtime()._workers["count"]["proc"]
+            assert proc2 is proc and proc.returncode is None
+            if sys.platform == "win32":
+                import _winapi
+
+                pid = first["data"]
+                assert pid == second["data"] and pid != os.getpid()
+                # Windows may launch Python directly or via the venv redirector.
+                if pid != proc.pid:
+                    assert first["ppid"] == second["ppid"] == proc.pid
+                handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+                handles.callback(_winapi.CloseHandle, handle)
+                assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+            else:
+                assert first["data"] == second["data"] == proc.pid
+        finally:
+            await agent.on_stop()
+        assert proc.returncode is not None
+        if sys.platform == "win32":
+            assert _winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0
+
+
+@pytest.mark.parametrize("override_encoding", [False, True])
+async def test_worker_utf8_input_and_independent_output(web_worker, monkeypatch, override_encoding):
+    monkeypatch.setenv("PYTHONIOENCODING", "cp936")
+    launch = asyncio.create_subprocess_exec
+
+    async def simulate_legacy_streams(*args, **kwargs):
+        assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
+        # Exercise the script safeguard even if the launcher overrides the environment.
+        if override_encoding:
+            kwargs["env"]["PYTHONIOENCODING"] = "cp936"
+        return await launch(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", simulate_legacy_streams)
+    agent = web_worker("""
+def execute(text):
+    return {"status": "success", "data": {"recognized": text == "中文", "reply": "处理完成 ✅🚀"}}
+""")
     try:
-        second = await agent.call_tool("count")
-        assert first["status"] == second["status"] == "success"
-        proc = agent.get_tool_runtime()._workers["count"]["proc"]
-        # Windows uv venv uses a launcher shim process, so child os.getpid()
-        # may differ from proc.pid while both calls still share one worker PID.
-        assert first["data"] == second["data"] and first["data"] != os.getpid()
-        assert proc.returncode is None
+        result = await agent.call_tool("count", {"text": "中文"})
+        assert result["status"] == "success", result
+        assert result["data"] == {"recognized": True, "reply": "处理完成 ✅🚀"}
     finally:
         await agent.on_stop()
-    assert proc.returncode is not None
+
+
+async def test_worker_kill_waits_for_exit(home):
+    runtime = ToolRuntime(home)
+    proc = Mock(returncode=None)
+    proc.stdin.drain = AsyncMock()
+    proc.wait = AsyncMock(side_effect=[TimeoutError, TimeoutError, -9])
+    runtime._workers["busy"] = {"proc": proc}
+    await runtime.stop_all()
+    proc.terminate.assert_called_once()
+    proc.kill.assert_called_once()
+    assert proc.wait.await_count == 3
+    assert not runtime._workers

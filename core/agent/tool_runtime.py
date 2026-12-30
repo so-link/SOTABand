@@ -21,19 +21,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+from contextlib import suppress
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # 常驻 Worker 的宿主脚本：先预热常用重型库，再循环处理任务。
 # 拆成两段：安全前导（审计钩子 + 资源限制，由父进程按策略生成）注入在
 # 预热与工具加载之间，保证工具代码的 import 与执行同受审计——与
 # ToolExecutor 一次性路径的模板结构一致。
-import logging
-from pathlib import Path
-
-logger = logging.getLogger(__name__)
-
-
 _WORKER_PRELUDE = r"""
 import sys, os, json, io, traceback
+
+# JSONL uses UTF-8 even when the interpreter ignores environment settings.
+sys.stdin.reconfigure(encoding="utf-8", errors="strict")
+sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="\n")
 
 # 项目根（由父进程通过环境变量注入）
 PROJECT_ROOT = os.environ.get("SOTABAND_ROOT", "")
@@ -238,6 +241,7 @@ class ToolRuntime:
                         }
                     ),
                     PYTHONUNBUFFERED="1",
+                    PYTHONIOENCODING="utf-8",
                     PYTHONPATH=str(self.project_root),
                 )
                 proc = await asyncio.create_subprocess_exec(
@@ -387,13 +391,14 @@ class ToolRuntime:
                 except TimeoutError:
                     # 3) 超时兜底：强制终止
                     try:
-                        proc.terminate()
-                        await asyncio.wait_for(proc.wait(), timeout=3)
-                    except TimeoutError:
+                        with suppress(ProcessLookupError):
+                            proc.terminate()
                         try:
-                            proc.kill()
-                        except Exception:
-                            logger.debug("stop_all 捕获异常", exc_info=True)
+                            await asyncio.wait_for(proc.wait(), timeout=3)
+                        except TimeoutError:
+                            with suppress(ProcessLookupError):
+                                proc.kill()
+                            await proc.wait()
                     except Exception:
                         logger.debug("stop_all 捕获异常", exc_info=True)
             self._workers.pop(tid, None)
