@@ -27,6 +27,8 @@ class TrustedBoundaryManifest(BaseModel):
         return self
 
     def verify(self, resource_id, code, *, resource_kind=None):
+        if self.resource_kind is None:
+            raise PermissionError(f"{self.resource_id} 缺少 resource_kind，请核对代码并重新签审")
         if self.resource_kind != resource_kind:
             raise PermissionError("approval kind mismatch")
         digest = hashlib.sha256(
@@ -60,13 +62,29 @@ def read_policy(root, filename, default):
     return json.loads(data, object_pairs_hook=unique)
 
 
+def legacy_notice(index, rid):
+    return (f"trusted_boundaries.json 第 {index} 条记录 resource_id={rid} 缺少 resource_kind，"
+            "请核对 agent/tool 类型和 SHA-256 后重新签审")
+
+
+def approval_warnings(manifests):
+    for index, key in enumerate(manifests, 1):
+        if isinstance(key, str):
+            yield legacy_notice(index, key)
+
+
 def load_manifests(root):
     """Untyped keys remain for legacy scans only. Never promote them to typed grants."""
     rows = read_policy(root, "trusted_boundaries.json", [])
     if not isinstance(rows, list):
         raise TypeError("expected an approval list")
     entries = {}
-    for row in rows:
+    for index, row in enumerate(rows, 1):
+        if isinstance(row, dict) and not row.get("resource_kind"):
+            message = legacy_notice(index, row.get("resource_id"))
+            if row.get("approved_permissions") or row.get("resource_kind") == "":
+                raise ValueError(message)
+            logging.getLogger(__name__).warning(message)
         m = TrustedBoundaryManifest.model_validate(row)
         key = (m.resource_kind, m.resource_id) if m.resource_kind else m.resource_id
         if key in entries:
@@ -85,6 +103,12 @@ def approved_imports(resource_id, code, trust_level, manifest, *, resource_kind)
     return manifest.verify(resource_id, code, resource_kind=resource_kind)
 
 
+def manifest_for_scan(root, resource_kind, resource_id):
+    """Untyped records reach verify() only so it can reject them with migration guidance."""
+    approvals = load_manifests(root)
+    return approvals.get((resource_kind, resource_id)) or approvals.get(resource_id)
+
+
 def scan_registered(code, resource_id, governance, *, resource_kind):
     """工作台注册、编辑和回滚也只信任运维预置的清单。"""
     from config.settings import settings
@@ -93,5 +117,5 @@ def scan_registered(code, resource_id, governance, *, resource_kind):
     trust = (governance or {}).get("trust_level", "standard")
     manifest = None
     if trust == "trusted_boundary":
-        manifest = load_manifests(settings.runtime.release_root).get((resource_kind, resource_id))
+        manifest = manifest_for_scan(settings.runtime.release_root, resource_kind, resource_id)
     return scan_code(code, resource_kind=resource_kind, resource_id=resource_id, trust_level=trust, manifest=manifest)

@@ -137,7 +137,7 @@ class AgentBusClient:
                                    params=params or {}, user_id=uid)
 
     async def tool_gateway_call(
-        self, tool_id: str, params: dict, timeout: float = 60, *, operation_id: str | None = None,
+        self, tool_id: str, params: dict, timeout: float | None = None, *, operation_id: str | None = None,
         entry_port: str | None = None,
     ) -> dict:
         ctx = current_context.get()
@@ -170,7 +170,7 @@ class AgentBusClient:
     async def run_status(self, run_id, timeout=10):
         return await self.runtime_call("run.status", {"run_id": run_id}, timeout)
 
-    async def _request(self, kind: str, timeout: float, **fields):
+    async def _request(self, kind: str, timeout: float | None, **fields):
         req = self._next_req()
         fut = asyncio.get_running_loop().create_future()
         self._pending[req] = fut
@@ -185,6 +185,8 @@ class AgentBusClient:
                 run=self._run(), **fields))
             if not sent:
                 return {"ok": False, "error": "通信通道不可用（stdout 已关闭）"}
+            if timeout is None:
+                return await fut
             return await asyncio.wait_for(fut, timeout=timeout + 5)
         except TimeoutError:
             return {"ok": False, "error": f"调用超时（{timeout}s）"}
@@ -256,6 +258,12 @@ class AgentBusClient:
             src=self.agent_id))
 
     # ── entrypoint 内部：接收主进程帧 ──
+
+    def disconnect(self):
+        self._writer = None
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_result({"ok": False, "error": "CHANNEL_CLOSED"})
 
     def resolve(self, frame: dict) -> None:
         """唤醒 call_agent 的等待（收到 agent_call_response 帧时调用）。"""

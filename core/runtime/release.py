@@ -9,7 +9,8 @@ from types import MappingProxyType
 from typing import Protocol
 
 from core.resource.contract import ResourceContract
-from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta, frontmatter, normalize
+from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta, frontmatter
+from core.resource.legacy_governance import spec_documents, stored_entry
 from core.runtime.access_control import AccessControl
 from core.runtime.deployment import Deployment, load_deployment
 from core.scheme.graph_models import GraphScheme
@@ -17,7 +18,7 @@ from core.scheme.store import SchemeStore, resource_whitelist
 from core.scheme.validator import SchemeValidator
 from core.security.code_scan import scan_code
 from core.security.review import block_violations, review_code
-from core.security.trusted_boundary import load_manifests
+from core.security.trusted_boundary import legacy_notice, load_manifests
 
 
 def valid_release_resource_id(rid: str) -> bool:
@@ -103,11 +104,11 @@ class LocalWorkspaceReleaseLoader:
         agents, _ = resource_whitelist(schemes, services)
         contracts = {"agent": {}, "tool": {}}
         roles = {}
+        known_agents = set()
         manifests = load_manifests(self.root)
         capabilities = frozenset(deployment.capabilities)
         hashes = {}
         content = {
-            "schemes": [s.model_dump() for s in schemes],
             "deployment": deployment.model_dump(exclude_unset=True),
         }
 
@@ -122,6 +123,8 @@ class LocalWorkspaceReleaseLoader:
             rows = json.loads(registry.read_bytes())
             for row in rows:
                 rid = row.get("id")
+                if kind == "agent":
+                    known_agents.add(rid)
                 if rid not in allowed or row.get("status", "active") != "active":
                     continue
                 if rid in result or not valid_release_resource_id(rid):
@@ -130,18 +133,14 @@ class LocalWorkspaceReleaseLoader:
                 path = folder / f"{kind}.py"
                 if not path.resolve().is_relative_to(self.root) or not path.is_file():
                     raise ValueError(f"缺失或越界 {rid}")
-                spec = folder / "spec.md"
-                if not spec.exists():
-                    spec = directory / "definitions" / f"{rid}.md"
-                if spec.exists():
-                    if not spec.resolve().is_relative_to(self.root):
-                        raise ValueError("spec outside release")
-                    # 注册表内嵌的声明也必须合法，不能被外部文档覆盖后跳过校验。
-                    if "raw_md" in row:
-                        normalize(row, model)
-                    row["raw_md"] = spec.read_text(encoding="utf8")
-                # Preserve the raw row in the digest, including all legacy V1 defaults.
-                normalized = normalize(row, model)
+                docs = list(spec_documents(self.root, kind, rid))
+                # Validate embedded sources even when the runtime spec takes precedence.
+                embedded = stored_entry(row, model, docs)
+                if docs:
+                    row = {**row, "raw_md": docs[0].replace("\r\n", "\n").replace("\r", "\n")}
+                    normalized = stored_entry({**row, "governance": embedded["governance"]}, model)
+                else:
+                    normalized = embedded
                 meta = model.model_validate(normalized["governance"])
                 if kind == "agent":
                     roles[rid] = frontmatter(row.get("raw_md") or "").get("role") or row.get(
@@ -161,6 +160,8 @@ class LocalWorkspaceReleaseLoader:
                     contracts[kind][rid] = spec_contract
                 data = path.read_bytes()
                 code = data.decode("utf8")
+                if rid in manifests:
+                    raise ValueError(legacy_notice(list(manifests).index(rid) + 1, rid))
                 manifest = manifests.get((kind, rid))
                 scan = scan_code(
                     code,
@@ -196,10 +197,13 @@ class LocalWorkspaceReleaseLoader:
             capabilities,
             services,
             agent_roles=roles,
+            known_agents=known_agents,
             agent_contracts=contracts["agent"],
             tool_contracts=contracts["tool"],
         )
         plans = validator.validate_and_compile(schemes)
+        schemes = tuple(validator.resolve_legacy(s) for s in schemes)
+        content["schemes"] = [s.model_dump() for s in schemes]
         legacy_agents = {
             b.agent_id for s in schemes if not isinstance(s, GraphScheme) for b in s.roles.values()
         }

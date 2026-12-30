@@ -97,7 +97,7 @@ def ensure_uv(python_exe: str, mirror: str = "") -> str:
     argv = [python_exe, "-m", "pip", "install", "uv"]
     if mirror:
         argv += ["-i", mirror]
-    r = subprocess.run(argv, check=False, capture_output=True, text=True,
+    r = subprocess.run(argv, check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=600)
     if r.returncode != 0:
         tail = (r.stderr or r.stdout or "").strip().splitlines()
@@ -182,7 +182,7 @@ def create_tool_venv(tool_dir: Path, specs: list[str] | None = None,
     def _run(argv: list[str]):
         _check_install_allowed()
         return subprocess.run(
-            [uv] + argv, capture_output=True, text=True,
+            [uv] + argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             check=False, env=uv_env(), timeout=timeout,
         )
@@ -242,7 +242,7 @@ def freeze_requirements(tool_dir: Path) -> None:
     try:
         r = subprocess.run(
             [uv, "pip", "freeze", "--python", str(venv_py)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
             check=False, env=uv_env(), timeout=60,
         )
         if r.returncode == 0 and r.stdout.strip():

@@ -182,12 +182,13 @@ class ToolRuntime:
         if is_onboard_mode() or in_graph_execution():
             return {"tool_id": tool_id, "status": "blocked", "error": "ToolGateway required"}
         async with self._lock:
-            from core.resource.governance import ToolGovernanceMeta
+            from core.resource.legacy_governance import MigrationRequired, execution_meta
             from core.resource.registry.tool_registry import find_tool_entry
 
-            meta = ToolGovernanceMeta.model_validate(
-                (find_tool_entry(tool_id) or {}).get("governance", {})
-            )
+            try:
+                meta = execution_meta("tool", tool_id, find_tool_entry(tool_id))
+            except MigrationRequired as exc:
+                return {"tool_id": tool_id, "status": "blocked", "error": str(exc)}
             if meta.execution_mode != "worker" or meta.trust_level != "standard":
                 return {"tool_id": tool_id, "status": "skipped", "reason": "使用一次性调试执行"}
             w = self._workers.get(tool_id)
@@ -299,10 +300,14 @@ class ToolRuntime:
             }
         async with self._calls.setdefault(tool_id, asyncio.Lock()):
             from core.executor.tool_executor import ToolExecutor
-            from core.resource.governance import ToolGovernanceMeta
+            from core.resource.legacy_governance import MigrationRequired, execution_meta
             from core.resource.registry.tool_registry import find_tool_entry
 
-            meta = ToolGovernanceMeta.model_validate((find_tool_entry(tool_id) or {}).get("governance", {}))
+            try:
+                meta = execution_meta("tool", tool_id, find_tool_entry(tool_id))
+            except MigrationRequired as exc:
+                return {"status": "rejected", "code": "ACCESS_DENIED",
+                        "dispatch_state": "not_dispatched", "message": str(exc)}
             if ToolExecutor.requires_gateway(tool_id, meta):
                 return {"status":"rejected","code":"ACCESS_DENIED","dispatch_state":"not_dispatched"}
             if meta.execution_mode!="worker" or meta.trust_level!="standard":

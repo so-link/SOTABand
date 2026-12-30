@@ -223,6 +223,19 @@ class RunManager:
             run_id, "COMPLETED" if succeeded else "FAILED", reason, summary[:2048], result
         )
 
+    async def watch_deadline(self, run_id):
+        """Loop timers can wake early. Only the Run clock can expire this Run."""
+        while True:
+            with self._lock:
+                run = self.active_runs.get(run_id)
+                if not run or run.phase == "CANCELLING":
+                    return
+                remaining = run.deadline_ms - now_ms()
+                if remaining <= 0:
+                    self._stop(run_id, "TIMED_OUT", "DEADLINE")
+                    return
+            await asyncio.sleep(remaining / 1000)
+
     def expire_due(self):
         with self._lock:
             for run in list(self.active_runs.values()):

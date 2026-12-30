@@ -1577,6 +1577,12 @@ yield self._step("reply", "回复完成", "done")
         """
         # 调试目录带随机后缀：同一 Agent 的多个调试会话（多标签页/重复点击）
         # 不再共享目录，避免相互覆盖或 finally 删掉对方正在用的文件。
+        from core.resource.legacy_governance import MigrationRequired, execution_meta
+
+        try:
+            execution_meta("agent", agent_id)
+        except MigrationRequired as exc:
+            return {"exit_code": 1, "stdout": "", "stderr": str(exc), "success": False}
         debug_id = f"_debug-{agent_id}-{uuid.uuid4().hex[:8]}"
         # 静态安全审查（todo 3.2）：每轮试运行前先审，命中阻断项直接失败，
         # 错误清单经 stderr 回流给 LLM 修复（与 tool_builder.sandbox_execute 同构）。
@@ -1821,16 +1827,20 @@ yield self._step("reply", "回复完成", "done")
                     proc.stdin.close()
                 except Exception:
                     logger.debug("_run_agent_once 捕获异常", exc_info=True)
-                if proc.returncode is None:
+                # EOF lets entrypoint finish on_stop. Reap before removing the sandbox.
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1)
+                except TimeoutError:
                     try:
                         proc.terminate()
-                        await asyncio.wait_for(proc.wait(), timeout=5)
-                    except Exception:
-                        logger.debug("_run_agent_once 捕获异常", exc_info=True)
-                        try:
-                            proc.kill()
-                        except Exception:
-                            logger.debug("_run_agent_once 捕获异常", exc_info=True)
+                        await asyncio.wait_for(proc.wait(), timeout=2)
+                    except (TimeoutError, ProcessLookupError):
+                        if proc.returncode is None:
+                            try:
+                                proc.kill()
+                            except ProcessLookupError:
+                                pass
+                        await proc.wait()
                 try:
                     await asyncio.wait_for(stderr_task, timeout=2)
                 except Exception:

@@ -20,15 +20,10 @@
 - 目标 Agent 未运行/超时/崩溃均得结构化错误（总线保证不抛异常）。
 """
 
-from typing import AsyncGenerator
-import json
-import os
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
+import math
+from collections.abc import AsyncGenerator
 
-from core.agent.base import BaseAgent, AgentContext, AgentRole
+from core.agent.base import AgentContext, AgentRole, BaseAgent
 
 
 class OrchestratorAgent(BaseAgent):
@@ -38,7 +33,7 @@ class OrchestratorAgent(BaseAgent):
     MAX_TIMEOUT = 300
     expected_role = AgentRole.WEB_SERVICE
 
-    async def resident_tool_ids(self) -> list[str]:
+    def resident_tool_ids(self) -> list[str]:
         # 编排不直接调工具，委派给子 Agent
         return []
 
@@ -141,12 +136,9 @@ class OrchestratorAgent(BaseAgent):
             scope[f"step{idx}"] = outcome.get("result") if isinstance(
                 outcome.get("result"), dict) else {"data": outcome.get("result")}
 
-            if not outcome.get("ok"):
-                if required:
-                    failed = {"step": idx, "agent": target,
-                              "error": outcome.get("error")}
-                    break
-                # required=false：记录失败继续
+            if not outcome.get("ok") and required:
+                failed = {"step": idx, "agent": target, "error": outcome.get("error")}
+                break
 
         status = "failed" if failed else "success"
         return {
@@ -167,7 +159,7 @@ class OrchestratorAgent(BaseAgent):
                     "resolved_params": params}
         try:
             outcome = await bus.call_agent(target, method, params, timeout=timeout)
-        except Exception as e:  # 总线契约上不应抛；兜底保持编排不炸
+        except Exception as e:  # noqa: BLE001 - 总线契约上不应抛；兜底保持编排不炸
             outcome = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         if not isinstance(outcome, dict):
             outcome = {"ok": False, "error": f"总线返回非对象: {outcome!r}"}
@@ -180,6 +172,6 @@ class OrchestratorAgent(BaseAgent):
             v = float(value)
         except (TypeError, ValueError):
             v = OrchestratorAgent.DEFAULT_TIMEOUT
-        if v != v:  # NaN
+        if math.isnan(v):
             v = OrchestratorAgent.DEFAULT_TIMEOUT
         return max(1.0, min(v, OrchestratorAgent.MAX_TIMEOUT))

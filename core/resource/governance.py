@@ -65,8 +65,8 @@ _LEGACY = re.compile(r"^governance:[^\n]*(?:\n(?:\r?\n)*[ \t]+[^\n]*)*", re.MULT
 def frontmatter(md: str) -> dict:
     header = _HEADER.match(md)
     if not header:
-        if md.startswith("---") and re.search(r"(?m)^contract\s*:", md):
-            raise ValueError("contract: frontmatter 缺失结束分隔符")
+        if md.startswith("---") and re.search(r"(?m)^(contract|governance)\s*:", md):
+            raise ValueError("governance/contract: frontmatter 缺失结束分隔符")
         return {}
     body = header[1]
     if re.search(r"(?m)^(contract|governance):[^\s]", body):
@@ -182,11 +182,15 @@ def normalize(resource, model, *, partial=False, previous=None):
         declared = merge_governance(previous, header["governance"], model)
         if meta is None:
             meta = declared
+    # Replacing the body can overwrite the only copy of the old declaration.
+    inherited = meta is None and previous and "raw_md" in resource
+    if inherited:
+        meta = model.model_validate(previous)
     if meta is None:
         if partial:
             return resource
-        meta = model()
-    elif md:
+        meta = model.model_validate(previous or {})
+    elif md or inherited:
         resource["raw_md"] = _render_spec(md, meta)
     resource["governance"] = meta.model_dump()
     return resource
@@ -287,6 +291,7 @@ def active_release():
 def visible_entries(entries, model):
     import os
 
+    from core.resource.legacy_governance import display_meta, stored_entry
     from core.user_paths import is_onboard_mode
 
     release = _release
@@ -297,14 +302,14 @@ def visible_entries(entries, model):
             scope = json.loads(os.environ.get("SOTABAND_RESOURCE_SCOPE", "{}"))
         key = "agents" if model is AgentGovernanceMeta else "tools"
         return [
-            normalize(e, model) for e in entries if scope is None or e["id"] in scope.get(key, ())
+            stored_entry(e, model) for e in entries if scope is None or e["id"] in scope.get(key, ())
         ]
 
     # 仅工作台读取历史记录时容错。保持磁盘原样，待用户编辑保存时再写回。
     result = []
     for entry in entries:
         try:
-            item = normalize(entry, model)
+            item = stored_entry(entry, model)
         except (ValueError, TypeError, yaml.YAMLError) as exc:
             if isinstance(exc, ValidationError):
                 error = exc.errors(include_input=False)[0]
@@ -317,10 +322,7 @@ def visible_entries(entries, model):
                 type(exc).__name__,
                 summary,
             )
-            try:
-                defaults = model.model_validate(entry.get("governance", {}))
-            except ValidationError:
-                defaults = model()
+            defaults = display_meta(entry, model)
             item = {**entry, "governance": defaults.model_dump()}
             item.pop("contract", None)
             if md := entry.get("raw_md"):
@@ -335,9 +337,9 @@ def visible_entries(entries, model):
 def registration(raw_md, explicit, model, previous=None):
     """旧版编辑器未提交治理字段时，保留已有治理约束。"""
     prior = (previous or {}).get("governance")
-    data = normalize(
-        {"raw_md": raw_md, "governance": explicit}, model, partial=True, previous=prior
+    return normalize(
+        {"raw_md": raw_md, "governance": explicit},
+        model,
+        partial=True,
+        previous=prior if prior != model().model_dump() else None,
     )
-    if "governance" not in data and prior and prior != model().model_dump():
-        data = normalize({"raw_md": raw_md, "governance": prior}, model)
-    return data

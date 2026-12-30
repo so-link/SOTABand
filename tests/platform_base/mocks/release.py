@@ -55,7 +55,7 @@ class Workspace:
     def add(self, kind, name, code, **meta):
         dest = self.root / f"{kind}s" / "implementations" / name / f"{kind}.py"
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(code)
+        dest.write_text(code, encoding="utf-8", newline="\n")
         self.rows[kind][name] = {"id": name, "governance": meta}
         return dest
 

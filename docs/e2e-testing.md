@@ -435,16 +435,16 @@ UX 观察（只建议，不改代码）：
 其他失败/测试侧问题及处理（均不掩盖产品结论）：
 
 1. **首轮小范围 `am1` 失败（测试自身时序，已修测试）**：作者给卡片加了 `isSending` 禁用后，`_click_chat_action` 在 `wait_for(visible)` 后立即做布尔快照 `assert locator.is_enabled()`，撞在标题总结未完成的忙窗上直接失败（同轮 `am2` 靠毫秒时序通过，属典型抖动）。修复测试：改为 `wait_until(lambda: locator.is_enabled())` 条件等待恢复后再真实点击（不放宽最终可点断言）；作者 `am2` 内其余 4 处即时 `is_enabled()` 快照同样改为条件等待。这只消除测试竞态，产品误标「已失效」问题由独立的 `am5` 专门判定并稳定暴露。
-2. **全量首轮及一次单跑中 `test_mission_monitor_ui` 在 `finally` 报 `mission.db` `WinError 32`（测试清理隔离缺陷，已修测试根因）**：
-   - 用例全部业务断言（至 `test_21_workbench_ui.py:541-544` 关闭自动刷新）均已通过，挂在 `finally` 547 行 `unlink(mission.db)`，栈底在沙箱 `sitecustomize.py` 的 `_safe_path_unlink` → `_try_trash` → `_orig_unlink` 报 `[WinError 32] 另一个程序正在使用此文件`。
-   - 逐环查到的原因：`TaskMonitorView.tsx:142-150` 的 `useEffect` 依赖为 `[auto, refresh]` 且函数体先无条件 `void refresh()` 再 `if (!auto) return`；因此 `auto.uncheck()` 这一动作本身立即新发一轮 `/api/missions` 请求，而 `finally` 紧接着就去 `unlink`，撞上后端 `mission_routes.py:45-54` `snapshot()` 尚未返回响应（`closing(sqlite3.connect)` 未退出）的请求句柄。Windows 下 SQLite 句柄未释放不可删文件，表现成时序竞态。
+2. **历史任务监控用例在 Windows 清理 SQLite 文件时出现 WinError 32，已修复**。
+   - 当时的业务断言已通过。关闭自动刷新仍会触发一次请求，在途请求持有 SQLite 只读句柄，导致清理阶段无法删除临时库。
+   - 当前对应的 `test_run_monitor_ui` 使用 `run.db` 和 `run_audit.db`。排查时关注 `/api/runs` 的请求以及 `app/api/routes/run_routes.py` 中 `snapshot()` 的连接关闭时机。
    - 测试侧根因修复（未改产品代码、未加 `sleep`、未放宽断言）：在 `finally` 中先真实点击切回对话页卸载 `TaskMonitorView`（等 `task-monitor-view` `detached`，触发卸载 `clearInterval` 而非 `auto` 变更 `refresh`），再 `page.wait_for_load_state("networkidle")` 排空在途请求，最后删除临时库并恢复备份。单跑通过，最终全量 `test_21` 亦通过。
 3. 本轮测试夹具新增：`fake_llm_server.py` 规则支持可选 `delay_ms`（在返回该规则响应前延迟对应毫秒，模拟慢模型）；`llm-script.json` 新增 `E2EAM_M6_*`（`am6` 两工具匹配/空参数规则）与 `E2EAM_UX_SLOW_*`（`am5` 两工具匹配规则 + 带 2000ms `delay_ms` 的标题总结慢响应规则，marker 绑定 `run_id`，不影响其他用例）。
 
 现场保留：
 
 - 最终全量（68 通过 / 1 失败）：`.runtime/e2e/20261224-132729-231/`（`logs/pytest.log`、`fake-llm.jsonl`、`backend.log` 及 `dist/e2e-report/` 报告）；`summary.md` 对应该次全量。
-- 小范围 `am5` 首次复现现场：`.runtime/e2e/20261224-131907-973/`；`mission.db` 清理竞态复现现场：`.runtime/e2e/20261224-132524-238/`（修复前）。未做任何删除现场操作。
+- 小范围 `am5` 首次复现现场：`.runtime/e2e/20261224-131907-973/`；旧任务库清理竞态复现现场：`.runtime/e2e/20261224-132524-238/`（修复前）。未做任何删除现场操作。
 
 ## 17. 2026-12-24 第三轮复检（作者改忙时队列补发方案后）
 

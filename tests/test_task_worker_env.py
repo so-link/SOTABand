@@ -98,11 +98,13 @@ def test_submit_passes_worker_env(monkeypatch, tmp_path):
     monkeypatch.setattr(tmod, "task_runs_dir", lambda: tmp_path / "runs")
     monkeypatch.setattr(tmod, "task_registry_file", lambda: tmp_path / "tasks.json")
     (tmp_path / "tasks.json").write_text("[]", encoding="utf-8")
-    monkeypatch.setattr(tmod, "subprocess", types.SimpleNamespace(Popen=fake_popen))
+    monkeypatch.setattr(tmod, "subprocess", types.SimpleNamespace(Popen=fake_popen, DEVNULL=-3))
 
     task = tmod.TaskManager().submit(
         name="t", command=["python", "-c", "pass"], owner="1000")
 
+    assert captured["stdin"] == captured["stdout"] == captured["stderr"] == -3
+    assert captured["close_fds"]
     assert task["owner"] == "1000"
     assert captured.get("env", {}).get("SOTABAND_USER_ID") == "1000"
 

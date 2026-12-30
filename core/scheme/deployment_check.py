@@ -2,6 +2,7 @@
 
 from core.scheme.models import GraphScheme
 from core.scheme.validator import SchemeValidator
+from core.security.trusted_boundary import approval_warnings
 
 
 class WorkbenchValidator(SchemeValidator):
@@ -12,7 +13,7 @@ class WorkbenchValidator(SchemeValidator):
         self.by_agent = {s.agent_id: s for s in deployment.services}
         self.acls = {a.tool_id: a for a in deployment.tool_acl}
         self.manifests = manifests or {}
-        self.invalid_manifests = manifests is None
+        self.approval_notes = list(approval_warnings(self.manifests))
 
     def _permissions(self, kind, rid):
         manifest = self.manifests.get((kind, rid))
@@ -77,8 +78,7 @@ class WorkbenchValidator(SchemeValidator):
 
     def notes(self, scheme):
         yield from super().notes(scheme)
-        if self.invalid_manifests:
-            yield "无法读取签审清单，发布前请检查 trusted_boundaries.json"
+        yield from self.approval_notes
         if isinstance(scheme, GraphScheme):
             for node in scheme.nodes:
                 if node.kind == "tool":
@@ -108,8 +108,7 @@ class WorkbenchValidator(SchemeValidator):
                     yield f"{role} · {note}"
 
     def service_notes(self, schemes):
-        if self.invalid_manifests:
-            yield "无法读取签审清单，发布前请检查 trusted_boundaries.json"
+        yield from self.approval_notes
         services = {s.service_id: s for s in self.deployment.services}
         for grant in self.deployment.runtime_permissions:
             if set(grant.schemes) - schemes.keys():

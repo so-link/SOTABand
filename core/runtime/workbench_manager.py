@@ -8,7 +8,7 @@ from contextlib import closing
 
 from config.settings import settings
 from core import user_paths
-from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta
+from core.resource.legacy_governance import execution_entries
 from core.resource.registry.agent_registry import AgentRegistry
 from core.resource.registry.tool_registry import ToolRegistry
 from core.runtime.deployment import load_deployment
@@ -23,20 +23,25 @@ async def workbench_validator(deployment=None, manifests=None):
     deployment = deployment or load_deployment(settings.runtime.release_root)
     agents = await AgentRegistry().list_all(current_uid())
     tools = await ToolRegistry().list_all(current_uid())
+    errors = {}
+
+    def checked(kind, rows):
+        active = {r["id"]: r for r in rows if r.get("status", "active") == "active"}
+        result = {}
+        for rid, meta, error in execution_entries(kind, active):
+            if error:
+                errors[kind, rid] = error
+            else:
+                result[rid] = meta
+        return result
+
     return WorkbenchValidator(
-        {
-            r["id"]: AgentGovernanceMeta.model_validate(r["governance"])
-            for r in agents
-            if r.get("status", "active") == "active"
-        },
-        {
-            r["id"]: ToolGovernanceMeta.model_validate(r["governance"])
-            for r in tools
-            if r.get("status", "active") == "active"
-        },
+        checked("agent", agents),
+        checked("tool", tools),
         deployment,
         {r["id"] for r in agents if r.get("role") == "web-service"},
         manifests,
+        resource_errors=errors,
         agent_contracts={r["id"]: r.get("contract") for r in agents},
         agent_roles={r["id"]: r.get("role") for r in agents},
         tool_contracts={r["id"]: r.get("contract") for r in tools},
@@ -48,7 +53,7 @@ async def compile_target(sid, *, debug=False, draft=None):
         directory = user_home() / "schemes"
         if directory.is_symlink():
             raise ValueError("非法方案目录")
-        matches = [s for s in SchemeStore(directory).load() if s.scheme_id == sid]
+        matches = [s for s in SchemeStore(directory).load(problems=[]) if s.scheme_id == sid]
         if len(matches) != 1:
             raise ValueError("方案不存在或 ID 重复")
         scheme = matches[0]

@@ -97,20 +97,24 @@ class GraphScheduler:
             self.run_state = self.manager.active_runs[run_id]
             self.manager.attach_cleanup(run_id, self._cleanup)
             self.driver = asyncio.create_task(self._drive(payload))
+            watcher = asyncio.create_task(self.manager.watch_deadline(run_id))
             try:
                 result = await self.driver
                 self.manager.finish(run_id, result=result)
             except asyncio.CancelledError:
-                self.manager.cancel_run(run_id)
+                # Manager cleanup cancels the driver after deciding the terminal phase.
+                active = self.manager.active_runs.get(run_id)
+                if active and active.phase != "CANCELLING":
+                    self.manager.cancel_run(run_id)
                 if asyncio.current_task().cancelling():
                     await self.manager.wait_stopped(run_id)
                     raise
-            except TimeoutError:
-                self.manager.expire_due()
-                self.manager.finish(run_id, succeeded=False, reason="DEADLINE")
             except Exception as exc:  # noqa: BLE001 - host callbacks may raise arbitrary errors
                 reason = exc.code if isinstance(exc, GraphError) else "NODE_FAILED"
                 self.manager.finish(run_id, succeeded=False, reason=reason, summary=str(exc))
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
         elif run_id in self.manager.active_runs:
             self.manager.finish(run_id, succeeded=False, reason="DISPATCH_BLOCKED")
         if not await self.manager.wait_stopped(run_id):
@@ -214,20 +218,19 @@ class GraphScheduler:
         self.ready.clear()
 
     async def _drive(self, payload):
-        async with asyncio.timeout(max(0, self.run_state.deadline_ms - now_ms()) / 1000):
-            token, outputs = await self._activate(None, ExecutionToken(), initial=deepcopy(payload))
-            self._fan_out(self.plan.start_id, token, outputs)
-            while self.running:
-                nid = await self.done.get()
-                token, outputs = self.running.pop(nid).result()
-                if nid != self.plan.end_id:
-                    self._fan_out(nid, token, outputs)
-                self._launch(nid)
-            if self.joins:
-                raise GraphError("JOIN_UNSATISFIABLE")
-            if self.pending_end_result is None:
-                raise GraphError("END_NOT_REACHED")
-            return self.pending_end_result
+        token, outputs = await self._activate(None, ExecutionToken(), initial=deepcopy(payload))
+        self._fan_out(self.plan.start_id, token, outputs)
+        while self.running:
+            nid = await self.done.get()
+            token, outputs = self.running.pop(nid).result()
+            if nid != self.plan.end_id:
+                self._fan_out(nid, token, outputs)
+            self._launch(nid)
+        if self.joins:
+            raise GraphError("JOIN_UNSATISFIABLE")
+        if self.pending_end_result is None:
+            raise GraphError("END_NOT_REACHED")
+        return self.pending_end_result
 
     async def _activate(self, group, token, *, initial=None):
         nid, port = (group.target.node, group.target.port) if group else (self.plan.start_id, "")

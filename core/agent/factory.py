@@ -936,7 +936,12 @@ class AgentFactory:
             from core.resource.registry.agent_registry import AgentRegistry
 
             entry = await AgentRegistry().get(agent_id)
-            governance = (entry or {}).get("governance", {})
+            from core.resource.legacy_governance import MigrationRequired, execution_meta
+
+            try:
+                governance = execution_meta("agent", agent_id, entry).model_dump()
+            except MigrationRequired as exc:
+                return {**result, "error": str(exc)}
             code = path.read_bytes().decode("utf8")
             if governance.get("trust_level") == "trusted_boundary":
                 import hashlib

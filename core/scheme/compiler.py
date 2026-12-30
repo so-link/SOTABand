@@ -86,6 +86,7 @@ class GraphCompiler:
         agent_contracts=None,
         tool_contracts=None,
         agent_roles=None,
+        resource_errors=None,
     ):
         self.agents = agents
         self.tools = tools
@@ -94,6 +95,7 @@ class GraphCompiler:
         self.agent_contracts = agent_contracts or {}
         self.tool_contracts = tool_contracts or {}
         self.agent_roles = agent_roles or {}
+        self.resource_errors = resource_errors or {}
 
     def contract(self, kind, rid):
         value = (self.agent_contracts if kind == "agent" else self.tool_contracts).get(rid)
@@ -159,7 +161,7 @@ class _Compilation:
         self.tools.add(tid)
         meta = self.catalog.tools.get(tid)
         if meta is None:
-            self.report("MISSING_TOOL", f"缺失 Tool {tid}", node=node)
+            self.report("MISSING_TOOL", self.catalog.resource_errors.get(("tool", tid), f"缺失 Tool {tid}"), node=node)
             return False
         self.capabilities(node, tid, meta.requires_capabilities)
         if caller and meta.allowed_callers and caller not in meta.allowed_callers:
@@ -185,7 +187,7 @@ class _Compilation:
                 self.agent_nodes[nid] = rid
                 agent = self.catalog.agents.get(rid)
                 if agent is None:
-                    self.report("MISSING_AGENT", f"缺失 Agent {rid}", node=nid)
+                    self.report("MISSING_AGENT", self.catalog.resource_errors.get(("agent", rid), f"缺失 Agent {rid}"), node=nid)
                     continue
                 if self.catalog.agent_roles.get(rid) == "interactive":
                     self.report("INTERACTIVE_AGENT", f"interactive 智能体 {rid} 不可入图", node=nid)

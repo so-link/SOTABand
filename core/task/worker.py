@@ -113,7 +113,7 @@ def main(task_id: str) -> int:
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
             process = subprocess.Popen(
                 task["command"], cwd=task.get("cwd") or None, stdout=log, env=command_env,
-                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 start_new_session=sys.platform != "win32",
             )

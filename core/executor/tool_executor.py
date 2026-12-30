@@ -96,13 +96,16 @@ class ToolExecutor:
     @classmethod
     def _registry_gate(cls, tool_id, code):
         """普通工作台执行同样不接受签审后的内容漂移。"""
-        from core.resource.governance import ToolGovernanceMeta
+        from core.resource.legacy_governance import MigrationRequired, execution_meta
         from core.resource.registry.tool_registry import find_tool_entry
-        from core.security.trusted_boundary import load_manifests
+        from core.security.trusted_boundary import manifest_for_scan
         from core.user_paths import is_onboard_mode
 
         entry = find_tool_entry(tool_id)
-        meta = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
+        try:
+            meta = execution_meta("tool", tool_id, entry)
+        except MigrationRequired as exc:
+            return {"status": "failed", "code": "ACCESS_DENIED", "message": str(exc)}
         if is_onboard_mode() or cls.requires_gateway(tool_id, meta):
             return {
                 "status": "failed",
@@ -114,7 +117,7 @@ class ToolExecutor:
                 code,
                 resource_id=tool_id,
                 trust_level=meta.trust_level,
-                manifest=load_manifests(_settings.runtime.release_root).get(("tool", tool_id)),
+                manifest=manifest_for_scan(_settings.runtime.release_root, "tool", tool_id),
             )
         return cls._security_gate(code)
 
@@ -566,8 +569,8 @@ class ToolExecutor:
         from core.run.models import now_ms
 
         deadline = context.get("deadline_ms")
-        timeout = (deadline - now_ms()) / 1000 if deadline is not None else 60
-        if timeout <= 0:
+        timeout = (deadline - now_ms()) / 1000 if deadline is not None else None
+        if timeout is not None and timeout <= 0:
             return {"status": "rejected", "code": "DEADLINE", "dispatch_state": "not_dispatched"}
         _permits[ticket] = (asyncio.current_task(), tool_id, params, release, context)
         try:
@@ -664,6 +667,7 @@ class ToolExecutor:
             proc = await asyncio.create_subprocess_exec(
                 python_exe,
                 tmp_path,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=_cwd,
@@ -765,7 +769,7 @@ class ToolExecutor:
             _env, _cwd = cls._launch_env_cwd()
             proc = subprocess.run(
                 [python_exe, tmp_path],check=False,
-                capture_output=True, text=True, timeout=timeout,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
                 encoding='utf-8', errors='replace',
                 cwd=_cwd, env=_env,
             )

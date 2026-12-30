@@ -175,7 +175,7 @@ async def cron_options():
     from core.scheme.store import SchemeStore
     from core.user_paths import user_home
     agents = await AgentRegistry().list_all(get_current_user_id())
-    schemes = SchemeStore(user_home() / "schemes").load()
+    schemes = SchemeStore(user_home() / "schemes").load(problems=[])
     return {
         "tools": [
             {"id": t["id"], "name": t.get("name") or t["id"],

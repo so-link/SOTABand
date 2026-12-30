@@ -1835,6 +1835,7 @@ async def check_deps(tool_id: str):
         try:
             proc = await _asyncio.to_thread(
                 _sp.run,
+                stdin=_sp.DEVNULL,
                 check=False,
                 args=[python_exe, "-c", _probe, mod],
                 capture_output=True,

@@ -511,6 +511,7 @@ async def main():
                     current_execute = submit(msg)
 
     reader = asyncio.create_task(read_stdin())
+    reader.add_done_callback(lambda _: bus.disconnect())
     web = None
     try:
         await asyncio.sleep(0)  # 在 on_start 前运行读循环，初始化 RPC 的响应可直接唤醒 bus。

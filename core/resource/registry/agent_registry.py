@@ -26,6 +26,7 @@ from pathlib import Path
 from core.resource import paths
 from core.resource.governance import AgentGovernanceMeta, normalize, synced_spec, visible_entries
 from core.resource.json_store import write_json_atomic
+from core.resource.legacy_governance import protect_legacy_write
 from core.resource.registry.registry_base import BaseRegistry
 from core.user_context import (
     VISIBILITY_PRIVATE,
@@ -169,7 +170,8 @@ class AgentRegistry(BaseRegistry):
         visibility = resource.get("visibility") or VISIBILITY_PUBLIC
         if resource.get("contract") is not None and "raw_md" not in resource:
             resource = {**resource, "raw_md": ""}
-        resource = normalize(resource, AgentGovernanceMeta)
+        submitted = resource
+        resource = normalize(submitted, AgentGovernanceMeta)
         entry = {
             "governance": resource["governance"],
             "id": agent_id,
@@ -198,6 +200,11 @@ class AgentRegistry(BaseRegistry):
             data = self._read_scope(visibility)
             # 同名条目（含同层的 status=deleted 删除掩码）一律替换：重新注册
             # 意味着「我要用这个 Agent」，不能保留掩码把它继续藏起来。
+            for prior in data:
+                if prior.get("id") == agent_id and prior.get("status") != DELETED:
+                    previous = protect_legacy_write(prior, AgentGovernanceMeta, impl_dir)
+                    resource = normalize(submitted, AgentGovernanceMeta, previous=previous)
+                    entry["governance"] = resource["governance"]
             data = [e for e in data if e.get("id") != agent_id]
             data.append(entry)
             with synced_spec(impl_dir, entry, resource):
@@ -284,7 +291,8 @@ class AgentRegistry(BaseRegistry):
         系统身份（uid=100）的私有根就是系统根，``_read_scope(private)``
         读的正是公共 registry，就地编辑公共 Agent 的结果不变。
         """
-        updates = normalize(updates, AgentGovernanceMeta, partial=True)
+        submitted = updates
+        updates = normalize(submitted, AgentGovernanceMeta, partial=True)
         with _WRITE_LOCK:
             data = self._read_private()
             entry = next((e for e in data if e["id"] == resource_id), None)
@@ -295,6 +303,9 @@ class AgentRegistry(BaseRegistry):
                 entry.pop("source", None)
                 data.append(entry)
             impl_dir = self._get_impl_dir() / resource_id
+            if "governance" in updates or "raw_md" in updates or "contract" in updates:
+                previous = protect_legacy_write(entry, AgentGovernanceMeta, impl_dir)
+                updates = normalize(submitted, AgentGovernanceMeta, partial=True, previous=previous)
             with synced_spec(impl_dir, entry, updates):
                 entry.update(updates)
                 self._write_scope(data, VISIBILITY_PRIVATE)

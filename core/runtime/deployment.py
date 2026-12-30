@@ -1,5 +1,6 @@
 """Read-only deployment grants. Configuration cannot grant its own approval."""
 
+import logging
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -92,4 +93,16 @@ class Deployment(Declaration):
 
 def load_deployment(root: Path) -> Deployment:
     raw = read_policy(root, "deployment.json", {})
-    return Deployment.model_validate(raw)
+    deployment = Deployment.model_validate(raw)
+    if "capabilities" in deployment.model_fields_set:
+        return deployment
+    device = read_policy(root, "device.json", {})
+    if not isinstance(device, dict):
+        raise ValueError("device.json 必须是对象，请迁移至 deployment.json")  # noqa: TRY004 - configuration error
+    if "capabilities" not in device:
+        return deployment
+    deployment = Deployment.model_validate({**raw, "capabilities": device["capabilities"]})
+    logging.getLogger(__name__).warning(
+        "device.json 已弃用，当前使用旧 capabilities，请迁移至 deployment.json"
+    )
+    return deployment

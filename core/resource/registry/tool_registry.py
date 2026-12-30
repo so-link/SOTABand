@@ -23,6 +23,7 @@ from pathlib import Path
 from core.resource import paths
 from core.resource.governance import ToolGovernanceMeta, normalize, synced_spec, visible_entries
 from core.resource.json_store import write_json_atomic
+from core.resource.legacy_governance import protect_legacy_write
 from core.resource.registry.registry_base import BaseRegistry
 from core.user_context import VISIBILITY_PUBLIC, get_current_user_id, is_visible_to
 
@@ -269,7 +270,8 @@ class ToolRegistry(BaseRegistry):
         tool_id = resource.get("id", f"tool-{int(time.time())}")
         if resource.get("contract") is not None and "raw_md" not in resource:
             resource = {**resource, "raw_md": ""}
-        resource = normalize(resource, ToolGovernanceMeta)
+        submitted = resource
+        resource = normalize(submitted, ToolGovernanceMeta)
         entry = {
             "governance": resource["governance"],
             "id": tool_id,
@@ -302,6 +304,9 @@ class ToolRegistry(BaseRegistry):
             data = self._read_private()
             existing = [i for i, e in enumerate(data) if e["id"] == tool_id]
             if existing:
+                previous = protect_legacy_write(data[existing[0]], ToolGovernanceMeta, impl_dir)
+                resource = normalize(submitted, ToolGovernanceMeta, previous=previous)
+                entry["governance"] = resource["governance"]
                 data[existing[0]] = entry
             else:
                 data.append(entry)
@@ -393,7 +398,8 @@ class ToolRegistry(BaseRegistry):
         为基底落入私有目录再打补丁——这是「覆盖内置工具字段」的显式
         fork，仅由调用方主动 update 触发，不再由批量写回隐式发生。
         """
-        updates = normalize(updates, ToolGovernanceMeta, partial=True)
+        submitted = updates
+        updates = normalize(submitted, ToolGovernanceMeta, partial=True)
         with _WRITE_LOCK:
             data = self._read_private()
             entry = next((e for e in data if e["id"] == tool_id), None)
@@ -404,6 +410,9 @@ class ToolRegistry(BaseRegistry):
                 entry.pop("source", None)
                 data.append(entry)
             impl_dir = self._get_impl_dir() / tool_id
+            if "governance" in updates or "raw_md" in updates or "contract" in updates:
+                previous = protect_legacy_write(entry, ToolGovernanceMeta, impl_dir)
+                updates = normalize(submitted, ToolGovernanceMeta, partial=True, previous=previous)
             with synced_spec(impl_dir, entry, updates):
                 entry.update(updates)
                 self._write(data)

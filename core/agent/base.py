@@ -251,7 +251,15 @@ class BaseAgent(ABC):
 
     async def warmup_resident_tools(self) -> dict:
         """预热本 Agent 声明的常驻工具（Web 服务式 Agent 启动时调用）。"""
+        import inspect
+
+        from core.user_paths import is_onboard_mode
+
+        if is_onboard_mode() or in_graph_execution() or self.config.get("use_tool_gateway"):
+            return {}
         tool_ids = self.resident_tool_ids()
+        if inspect.isawaitable(tool_ids):
+            tool_ids = await tool_ids
         if not tool_ids:
             return {}
         return await self.get_tool_runtime().ensure_started(tool_ids)
@@ -345,8 +353,11 @@ class BaseAgent(ABC):
 
         # 1) 尝试常驻路径
         runtime = self._tool_runtime
+        worker = meta.execution_mode == "worker" and meta.trust_level == "standard"
+        if worker and runtime is None and self.role == AgentRole.WEB_SERVICE:
+            runtime = self.get_tool_runtime()
         result = None
-        if runtime is not None and meta.execution_mode == "worker" and meta.trust_level == "standard":
+        if worker and runtime is not None:
             try:
                 result = await runtime.call(tool_id, params)
             except (TimeoutError, OSError) as exc:

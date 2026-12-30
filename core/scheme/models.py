@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from core.resource.governance import Isolation
 from core.scheme.graph_models import GraphScheme
@@ -31,6 +31,7 @@ class ExecutionLimits(Model):
 
 
 class TaskScheme(Model):
+    _migration = PrivateAttr(default=None)
     scheme_id: str = Field(pattern=r"^[\w-]+$")
     name: str = ""
     version: str = "1"
@@ -54,7 +55,16 @@ def parse_scheme(raw):
         raise ValueError(f"不支持的方案 schema_version {version!r}")
     if version == 2:
         return GraphScheme.model_validate(raw)
-    return TaskScheme.model_validate({k: v for k, v in raw.items() if k != "schema_version"})
+    from core.scheme.legacy import migrate_legacy_scheme
+
+    return migrate_legacy_scheme({k: v for k, v in raw.items() if k != "schema_version"})
+
+
+def parse_scheme_with_report(raw):
+    from core.scheme.legacy import MigrationReport
+
+    scheme = parse_scheme(raw)
+    return scheme, getattr(scheme, "_migration", None) or MigrationReport()
 
 
 AnyScheme = TaskScheme | GraphScheme

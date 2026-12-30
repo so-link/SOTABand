@@ -569,7 +569,9 @@ yield self.emit_output("out",{"v":int(file.read_text())})""",
     assert h.manager.artifacts.list_for(h.rid)[0].name == "copy"
 
 
-async def test_rate_limit_fuse_and_bounded_trace(h):
+async def test_rate_limit_fuse_and_bounded_trace(h, monkeypatch):
+    from core.run import manager as module
+
     h.agent("a", spec=contract("out", "stop"))
 
     def doc(**limits):
@@ -591,12 +593,29 @@ async def test_rate_limit_fuse_and_bounded_trace(h):
     )
     journal = h.store.graph(h.rid)
     assert journal["omitted"] >= 10 and len(journal["activations"]) == 5
-    await h.run(
-        doc(timeout_ms=120, dispatch_rate_per_sec=0.01, dispatch_burst=1),
-        phase="TIMED_OUT",
-        error="DEADLINE",
-        callback=forever,
-    )
+    # Only measure the rate limiter here. Run admission and durable writes
+    # can consume the entire 120 ms on a busy host before the first dispatch.
+    now = module.now_ms
+    admitted = now()
+    first_dispatch = None
+
+    async def first(a):
+        nonlocal first_dispatch
+        if first_dispatch is None:
+            first_dispatch = now()
+        return await forever(a)
+
+    def clock():
+        return admitted if first_dispatch is None else admitted + (now() - first_dispatch)
+
+    monkeypatch.setattr(module, "now_ms", clock)
+    async with asyncio.timeout(5):
+        await h.run(
+            doc(timeout_ms=120, dispatch_rate_per_sec=0.01, dispatch_burst=1),
+            phase="TIMED_OUT",
+            error="DEADLINE",
+            callback=first,
+        )
     assert len([a for a in h.trace() if a["node_id"] == "A"]) == 1
 
 
@@ -641,7 +660,7 @@ async def test_remaining_tool_budgets(monkeypatch):
 
         await invoke({})
         await invoke({"deadline_ms": now_ms() + 400000})
-        assert calls[0] == 60 and 395 < calls[1] <= 400
+        assert calls[0] is None and 395 < calls[1] <= 400
         assert (await invoke({"deadline_ms": now_ms() - 1}))["code"] == "DEADLINE"
     finally:
         set_active_release(None)
@@ -771,3 +790,40 @@ async def test_same_alias_fifo_payload_order_and_independent_parallelism(h):
 
     result = await h.run(doc, callback=execute)
     assert order == [1, 2] and result == {"v": 1}
+
+
+async def test_node_timeout_is_not_run_timeout(h):
+    h.agent("a")
+
+    async def fail(_):
+        raise TimeoutError("node I/O")
+
+    await h.run(chain("A"), {"v": 1}, phase="FAILED", error="NODE_FAILED", callback=fail)
+    assert not any(t.get_coro().__qualname__.endswith("watch_deadline") for t in asyncio.all_tasks())
+
+
+async def test_deadline_wakes_early_and_drains_once(h, monkeypatch):
+    from core.run import manager as module
+
+    h.agent("a")
+    started = asyncio.Event()
+    cancelled = []
+
+    async def wait(_):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(True)
+
+    task = asyncio.create_task(h.prepare(chain("A"), {"v": 1}, callback=wait))
+    await asyncio.wait_for(started.wait(), 5)
+    deadline = h.manager.active_runs[h.rid].deadline_ms
+    clock = iter([deadline - 1, deadline - 1])
+    monkeypatch.setattr(module, "now_ms", lambda: next(clock, deadline))
+    # Simulate a replacement monitor waking just before the deadline.
+    await h.manager.watch_deadline(h.rid)
+    state = await asyncio.wait_for(task, 5)
+    assert (state.phase, state.termination_reason) == ("TIMED_OUT", "DEADLINE")
+    assert cancelled == [True]
+    assert not any(t.get_coro().__qualname__.endswith("watch_deadline") for t in asyncio.all_tasks())

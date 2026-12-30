@@ -15,6 +15,7 @@ from core.resource.governance import frontmatter
 from core.runtime.deployment import Deployment, Identifier, load_deployment
 from core.runtime.release import valid_release_resource_id
 from core.runtime.workbench_manager import workbench_runtime, workbench_validator
+from core.scheme.legacy import preserve_policy
 from core.scheme.models import AnyScheme, GraphScheme, parse_scheme
 from core.scheme.store import SchemeStore
 from core.security.trusted_boundary import load_manifests
@@ -32,9 +33,9 @@ def store():
     return SchemeStore(directory)
 
 
-def catalog():
+def catalog(problems=None):
     result = {}
-    for path, scheme in store().entries():
+    for path, scheme in store().entries(problems=problems if problems is not None else []):
         if scheme.scheme_id in result:
             raise HTTPException(409, f"方案 ID 重复 {scheme.scheme_id}")
         result[scheme.scheme_id] = path, scheme
@@ -58,13 +59,36 @@ async def validator(deployment=None):
     deployment = deployment or current_deployment()
     try:
         manifests = load_manifests(settings.runtime.release_root)
-    except (ValueError, OSError, TypeError):
-        # 无效签审由发布加载器拒绝，工作台仍可查看和修正方案。
-        manifests = None
+    except (ValueError, OSError, TypeError) as exc:
+        guard = await workbench_validator(deployment, None)
+        guard.approval_notes.append(f"请检查 trusted_boundaries.json: {str(exc).splitlines()[0]}")
+        return guard
     return await workbench_validator(deployment, manifests)
 
 
+def with_history(item, items):
+    previous = items.get(item.scheme_id)
+    report = getattr(previous[1], "_migration", None) if previous else None
+    if report is None or getattr(item, "_migration", None) is report:
+        return item
+    if isinstance(item, GraphScheme):
+        if report.errors:
+            raise HTTPException(422, list(report.errors))
+        return item
+    # A normal GET/PUT round trip cannot acknowledge removal of legacy policy.
+    if report.errors and not set(report.roles).issubset(item.roles):
+        raise HTTPException(422, list(report.errors))
+    incoming = item._migration
+    item = item.model_copy()
+    item._migration = report
+    restored = parse_scheme(preserve_policy(item))
+    if incoming and incoming != restored._migration:
+        raise HTTPException(422, "旧版策略与存档不一致，请核对后显式迁移")
+    return restored
+
+
 def check(item, items, guard):
+    item = with_history(item, items)
     candidate = item.model_copy(update={"enabled": True})
     others = [s for _, s in items.values() if s.enabled and s.scheme_id != item.scheme_id]
     errors = list(guard.issues([*others, candidate]))
@@ -87,13 +111,26 @@ def editing():
 
 
 def persist(item, items, guard, existing=None):
+    item = with_history(item, items)
     if item.enabled:
         report = check(item, items, guard)
         if not report["valid"]:
             raise HTTPException(422, report)
     if existing is None and (store().directory / f"{item.scheme_id}.json").exists():
         raise HTTPException(409, "方案文件已存在")
-    store().save(item, existing=existing)
+    keep_legacy = False
+    if getattr(item, "_migration", None):
+        if guard and not item._migration.errors:
+            try:
+                item = guard.resolve_legacy(item)
+            except ValueError:
+                keep_legacy = True
+            # Role aliases only apply to legacy V1. Preserve provenance until
+            # an operator replaces the tool's caller list with exact agent IDs.
+            keep_legacy |= guard.uses_role_alias(item)
+        else:
+            keep_legacy = True
+    store().save(item, existing=existing, keep_legacy=keep_legacy)
     return item
 
 
@@ -169,9 +206,12 @@ async def preview_deployment(draft: DeploymentDraft):
         raise HTTPException(422, "设备能力重复或被移除的服务仍被授权规则引用") from exc
 
     guard = await validator(deployment)
-    schemes = {s.scheme_id: s for _, s in catalog().values() if s.enabled}
+    items = catalog()
+    schemes = {s.scheme_id: s for _, s in items.values() if s.enabled}
     if draft.scheme:
-        schemes[draft.scheme.scheme_id] = draft.scheme.model_copy(update={"enabled": True})
+        schemes[draft.scheme.scheme_id] = with_history(draft.scheme, items).model_copy(
+            update={"enabled": True}
+        )
     notes = list(guard.service_notes(schemes))
     for scheme in schemes.values():
         notes.extend(f"{scheme.scheme_id} · {note}" for note in guard.notes(scheme))
@@ -184,7 +224,8 @@ async def preview_deployment(draft: DeploymentDraft):
 
 @router.get("")
 async def list_schemes():
-    items = catalog()
+    problems = []
+    items = catalog(problems)
     guard = await validator()
     return {
         "schemes": [
@@ -209,6 +250,7 @@ async def list_schemes():
             for _, s in items.values()
         ],
         "capabilities": sorted(guard.capabilities),
+        **({"warnings": problems} if problems else {}),
         "deployment": deployment_view(guard),
     }
 

@@ -132,6 +132,9 @@ def test_only_bad_rows_fall_back(workspace, caplog, kind, routes, model):
             assert entry["governance"]["trust_level"] == "trusted_boundary"
             continue
         assert any(entry["id"] in message for message in warnings)
+        if entry["id"] == "unknown":
+            assert entry["governance"]["trust_level"] == "trusted_boundary"
+            continue
         assert entry["governance"] == model().model_dump()
         if "raw_md" in entry:
             assert entry["raw_md"].endswith("# original")

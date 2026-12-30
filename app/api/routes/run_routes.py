@@ -105,7 +105,7 @@ async def runtime_overview():
         schemes = (
             SchemeStore(settings.runtime.release_root / "schemes") if board_mode() else store()
         )
-        enabled = sum(s.enabled for s in schemes.load())
+        enabled = sum(s.enabled for s in schemes.load(problems=[]))
     host = live.get("host") or {"alive": False, "ready": False}
     return {
         "host": host,
