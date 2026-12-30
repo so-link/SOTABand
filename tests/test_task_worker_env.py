@@ -177,6 +177,8 @@ def test_tool_venv_interpreter_loads_shared_lib(tmp_path):
 
 def test_uv_env_reads_cache_dir_from_dotenv(tmp_path, monkeypatch):
     """板卡根分区紧张时可由 .env 的 UV_CACHE_DIR 把 uv/pip 缓存改到 /userdata。"""
+    from pathlib import Path
+
     from core.resource import deps
 
     root = tmp_path / "proj"
@@ -193,7 +195,7 @@ def test_uv_env_reads_cache_dir_from_dotenv(tmp_path, monkeypatch):
 
     env = deps.uv_env()
     assert env["UV_CACHE_DIR"] == "/userdata/.uv-cache"
-    assert env["PIP_CACHE_DIR"] == "/userdata/.uv-cache/pip"
+    assert env["PIP_CACHE_DIR"] == str(Path("/userdata/.uv-cache") / "pip")
     assert env["UV_DEFAULT_INDEX"] == deps.DEFAULT_UV_INDEX
 
     # 宿主显式设置优先，不覆盖

@@ -32,6 +32,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "pillow>=10.0",
     "pytest>=8.0",
     "pytest-asyncio",
     "pytest-cov",

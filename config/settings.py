@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from core.resource.deps import CACHE_KEYS, resolve_cache_env
+
 
 # 自动加载项目根目录的 .env 文件
 def _strip_inline_comment(value: str) -> str:
@@ -62,13 +64,18 @@ def _load_dotenv() -> None:
         env_file = _ROOT / ".env"
         if not env_file.exists():
             return
-    with env_file.open(encoding="utf-8") as f:
+    for key, value in resolve_cache_env(os.environ, env_file).items():
+        if not os.getenv(key):
+            os.environ[key] = _file_values[key] = value
+    with env_file.open(encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, _, val = line.partition("=")
             key = key.strip()
+            if key in CACHE_KEYS:
+                continue
             if child and key.upper() in private:
                 continue
             if key and key not in {"SOTABAND_MODE", "SOTABAND_CHILD_PROCESS"} and key not in os.environ:

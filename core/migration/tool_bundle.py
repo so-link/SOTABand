@@ -402,8 +402,7 @@ def _build_bundle(
     # 触发重构条件: 平台引入共享库独立版本管理，或工具脱离 core 路由耦合需跨大版本分发
     export_warnings = (
         [
-            f"依赖平台共享库 {', '.join(shared_libs)}"
-            "（单工具包不含共享库，导入目标环境须为同版本平台）"
+            f"依赖平台共享库 {', '.join(shared_libs)}（单工具包不含共享库，导入目标环境须为同版本平台）"
         ]
         if shared_libs else []
     )

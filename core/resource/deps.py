@@ -99,7 +99,7 @@ def ensure_uv(python_exe: str, mirror: str = "") -> str:
     if mirror:
         argv += ["-i", mirror]
     r = subprocess.run(argv, check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=600)
+                       encoding="utf-8", errors="replace", timeout=600, env=uv_env())
     if r.returncode != 0:
         tail = (r.stderr or r.stdout or "").strip().splitlines()
         raise RuntimeError(
@@ -108,29 +108,33 @@ def ensure_uv(python_exe: str, mirror: str = "") -> str:
     return str(target) if target.is_file() else uv_bin()
 
 
-def _project_uv_cache_dir() -> str:
-    """从项目根 .env 读取 UV_CACHE_DIR（板卡根分区紧张时指向 /userdata）。"""
-    root = Path(__file__).resolve().parents[2]
-    env_file = root / ".env"
-    if not env_file.exists():
-        return ""
+CACHE_KEYS = ("UV_CACHE_DIR", "PIP_CACHE_DIR")
+
+
+def resolve_cache_env(env, env_file: Path) -> dict[str, str]:
+    """只解析缓存路径。保留 Windows 反斜杠和引号内的 #，宿主配置优先。"""
+    values = {key: env[key] for key in CACHE_KEYS if env.get(key)}
     try:
-        for line in env_file.read_text(encoding="utf-8-sig").splitlines():
-            t = line.strip()
-            if not t or t.startswith("#") or "=" not in t:
-                continue
-            k, _, v = t.partition("=")
-            if k.strip() != "UV_CACHE_DIR":
-                continue
-            val = v.strip()
-            if val.startswith(('"', "'")):
-                val = val[1:].partition(val[0])[0].strip()
-            else:
-                val = re.sub(r"\s+#.*$", "", val).strip()
-            return val
+        lines = env_file.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
-        return ""
-    return ""
+        lines = ()
+    for line in lines:
+        key, _, raw = line.partition("=")
+        key = key.strip()
+        if key not in CACHE_KEYS or key in values:
+            continue
+        raw = raw.strip()
+        if raw.startswith(("'", '"')):
+            value, end, tail = raw[1:].partition(raw[0])
+            if not end or (tail.strip() and not tail.strip().startswith("#")):
+                continue
+        else:
+            value = re.sub(r"\s+#.*$", "", raw).strip()
+        if value:
+            values[key] = value
+    if "UV_CACHE_DIR" in values:
+        values.setdefault("PIP_CACHE_DIR", str(Path(values["UV_CACHE_DIR"]) / "pip"))
+    return values
 
 
 def uv_env() -> dict:
@@ -143,10 +147,8 @@ def uv_env() -> dict:
     env = os.environ.copy()
     if not env.get("UV_DEFAULT_INDEX") and not env.get("UV_INDEX_URL"):
         env["UV_DEFAULT_INDEX"] = DEFAULT_UV_INDEX
-    cache_dir = env.get("UV_CACHE_DIR") or _project_uv_cache_dir()
-    if cache_dir:
-        env["UV_CACHE_DIR"] = cache_dir
-        env.setdefault("PIP_CACHE_DIR", cache_dir.rstrip("/\\") + "/pip")
+    if env.get("SOTABAND_MODE", "").strip().lower() != "onboard":
+        env.update(resolve_cache_env(env, Path(__file__).resolve().parents[2] / ".env"))
     return env
 
 
