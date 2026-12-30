@@ -26,9 +26,9 @@ def install(home, kind, rid, spec, code):
     root = home / (kind + "s")
     path = root / "implementations" / rid / (kind + ".py")
     path.parent.mkdir(parents=True)
-    path.write_text(code)
+    path.write_text(code, encoding="utf-8")
     registry = root / "registry.json"
-    rows = json.loads(registry.read_text()) if registry.exists() else []
+    rows = json.loads(registry.read_text(encoding="utf-8")) if registry.exists() else []
     row = {
         "id": rid,
         "owner": home.name,
@@ -38,10 +38,10 @@ def install(home, kind, rid, spec, code):
     }
     if kind == "agent":
         row.update(role="task")
-        path.with_name("spec.md").write_text("---\nrole: task\n---\n")
+        path.with_name("spec.md").write_text("---\nrole: task\n---\n", encoding="utf-8")
     else:
         row["governance"]["side_effect"] = "non_idempotent"
-    registry.write_text(json.dumps([*rows, row]))
+    registry.write_text(json.dumps([*rows, row]), encoding="utf-8")
 
 
 @pytest.fixture

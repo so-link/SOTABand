@@ -103,7 +103,7 @@ def test_k01_windows_lock_branch(monkeypatch, tmp_path):
 
 
 def test_k01_dependency_marker():
-    deps = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
+    deps = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
     marker = next(Requirement(d).marker for d in deps if d.startswith("pysqlite3-binary"))
     for platform, arch, expected in [
         ("linux", "x86_64", True),

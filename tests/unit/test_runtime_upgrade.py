@@ -153,7 +153,10 @@ async def test_web_dynamic_worker_reused_and_closed(home, monkeypatch):
         second = await agent.call_tool("count")
         assert first["status"] == second["status"] == "success"
         proc = agent.get_tool_runtime()._workers["count"]["proc"]
-        assert first["data"] == second["data"] == proc.pid
+        # Windows uv venv uses a launcher shim process, so child os.getpid()
+        # may differ from proc.pid while both calls still share one worker PID.
+        assert first["data"] == second["data"] and first["data"] != os.getpid()
+        assert proc.returncode is None
     finally:
         await agent.on_stop()
     assert proc.returncode is not None

@@ -40,7 +40,7 @@ def generated(tmp_path, monkeypatch):
         execute_body=AgentCodeBuilder()._build_task_body([]),
     )
     path = tmp_path / "agent.py"
-    path.write_text(code)
+    path.write_text(code, encoding="utf-8")
     cls = runpy.run_path(str(path))["Probe"]
     spec = AgentSpec("probe", "probe")
     spec.flow = [{"tool": "compute", "params": {}}]
