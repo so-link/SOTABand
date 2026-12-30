@@ -66,7 +66,7 @@ class ToolExecutor:
         """
         from core.security.code_scan import scan_code
 
-        scan = scan_code(code, resource_id=resource_id, trust_level=trust_level, manifest=manifest)
+        scan = scan_code(code, resource_kind="tool", resource_id=resource_id, trust_level=trust_level, manifest=manifest)
         if scan.ok:
             return None
         return {
@@ -75,33 +75,49 @@ class ToolExecutor:
             "security_scan": scan.to_dict(),
         }
 
+    @staticmethod
+    def deployed_gateway_tools() -> set[str]:
+        """只包含发布方的约束，与工具作者的声明分开。"""
+        from core.runtime.deployment import load_deployment
+        from core.security.trusted_boundary import load_manifests
+
+        root = _settings.runtime.release_root
+        ids = {acl.tool_id for acl in load_deployment(root).tool_acl}
+        ids.update(
+            m.resource_id for m in load_manifests(root).values()
+            if m.resource_kind == "tool" and "restricted" in m.approved_permissions
+        )
+        return ids
+
+    @classmethod
+    def requires_gateway(cls, tool_id, meta):
+        return meta.restricted or tool_id in cls.deployed_gateway_tools()
+
     @classmethod
     def _registry_gate(cls, tool_id, code):
         """普通工作台执行同样不接受签审后的内容漂移。"""
-        from core.resource.governance import ToolGovernanceMeta
+        from core.resource.legacy_governance import MigrationRequired, execution_meta
         from core.resource.registry.tool_registry import find_tool_entry
-        from core.security.trusted_boundary import load_manifests
+        from core.security.trusted_boundary import manifest_for_scan
         from core.user_paths import is_onboard_mode
 
         entry = find_tool_entry(tool_id)
-        meta = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
-        if meta.controlled and is_onboard_mode():
+        try:
+            meta = execution_meta("tool", tool_id, entry)
+        except MigrationRequired as exc:
+            return {"status": "failed", "code": "ACCESS_DENIED", "message": str(exc)}
+        if is_onboard_mode() or cls.requires_gateway(tool_id, meta):
             return {
                 "status": "failed",
-                "code": "POLICY_FORBIDDEN",
+                "code": "ACCESS_DENIED",
                 "message": "ToolGateway required",
             }
-        if meta.controlled:
-            logger.info(
-                "workbench_controlled_tool_debug",
-                extra={"tool_id": tool_id, "risk_level": meta.risk_level, "tool_class": meta.tool_class},
-            )
         if meta.trust_level == "trusted_boundary":
             return cls._security_gate(
                 code,
                 resource_id=tool_id,
                 trust_level=meta.trust_level,
-                manifest=load_manifests(_settings.runtime.release_root).get(tool_id),
+                manifest=manifest_for_scan(_settings.runtime.release_root, "tool", tool_id),
             )
         return cls._security_gate(code)
 
@@ -470,7 +486,7 @@ class ToolExecutor:
     def _parse_output(cls, stdout: str) -> dict:
         """解析子进程 stdout 输出为结构化结果"""
         if not stdout:
-            return {"status": "failed", "message": "无输出"}
+            return {"status":"failed","dispatch_state":"unknown","message":"无输出"}
         lines = stdout.strip().split("\n")
         # 从最后一行往前找 JSON
         for line in reversed(lines):
@@ -484,7 +500,7 @@ class ToolExecutor:
         try:
             return cls._strip_runtime_noise(json.loads(stdout))
         except json.JSONDecodeError:
-            return {"status": "failed", "message": stdout[:500]}
+            return {"status":"failed","dispatch_state":"unknown","message":stdout[:500]}
 
     # 解释器/第三方库启动阶段自行设置的环境变量（OpenBLAS 线程池、
     # MKL/OMP 等），不是工具行为，不应该混进用户可见的结果里。
@@ -535,19 +551,29 @@ class ToolExecutor:
             key: envelope[key]
             for key in (
                 "request_id",
-                "mission_id",
-                "step_id",
-                "alert_id",
+                "run_id",
+                "operation_id",
                 "deadline_ms",
-                "authority_epoch",
+                "instance_generation",
+                "scope",
                 "scheme_id",
+                "node_id",
+                "caller_kind",
+                "activation_id",
+                "execution_profile",
+                "execution_output_dir",
             )
             if key in envelope
         }
         context.update(caller_agent_id=caller_agent_id, caller_role=caller_role, tool_id=tool_id)
+        from core.run.models import now_ms
+
+        deadline = context.get("deadline_ms")
+        timeout = (deadline - now_ms()) / 1000 if deadline is not None else None
+        if timeout is not None and timeout <= 0:
+            return {"status": "rejected", "code": "DEADLINE", "dispatch_state": "not_dispatched"}
         _permits[ticket] = (asyncio.current_task(), tool_id, params, release, context)
         try:
-            timeout = 30 if release.tools[tool_id].risk_level == "SAFE" else None
             return await cls.execute(tool_id, params, timeout=timeout, _ticket=ticket)
         finally:
             _permits.pop(ticket, None)
@@ -597,7 +623,7 @@ class ToolExecutor:
             approval = {
                 "resource_id": tool_id,
                 "trust_level": release.tools[tool_id].trust_level,
-                "manifest": release.manifests.get(tool_id),
+                "manifest": release.manifests.get(("tool",tool_id)),
             }
         else:
             cls._resolve_file_params(params)
@@ -633,10 +659,15 @@ class ToolExecutor:
             if permit:
                 _env["SOTABAND_AGENT_ID"] = permit[4]["caller_agent_id"]
                 _env["SOTABAND_TOOL_CONTEXT"] = json.dumps(permit[4])
+                if permit[4].get("execution_profile") == "v2_graph":
+                    _cwd = permit[4]["execution_output_dir"]
+                    _env["SOTABAND_OUTPUT_DIR"] = _cwd
                 _env["SOTABAND_RESOURCE_SCOPE"] = json.dumps(release.scope)
+                _env["SOTABAND_API_PERMISSIONS"] = json.dumps(release.api_ids(None, tool=True))
             proc = await asyncio.create_subprocess_exec(
                 python_exe,
                 tmp_path,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=_cwd,
@@ -661,14 +692,17 @@ class ToolExecutor:
                 raise
 
             result = cls._parse_output(stdout.decode('utf-8', errors='replace'))
-            if proc.returncode != 0 and result.get("status") != "success":
+            if proc.returncode != 0:
+                result["dispatch_state"] = "unknown"
                 result.setdefault("stderr", stderr.decode('utf-8', errors='replace')[:500])
             # 按 tool_id 真实执行成功 → 使用次数 +1（沙箱测试/自动调试传
             # code 直接执行不走计数，避免把调试点击数算进真实使用）
             if from_registry and result.get("status") == "success":
                 cls._bump_usage(tool_id)
             # 产物文件登记：工具返回的 *_path 换成前端可用的 file_id
-            if result.get("status") == "success":
+            if result.get("status") == "success" and not (
+                permit and permit[4].get("execution_profile") == "v2_graph"
+            ):
                 cls._register_artifacts(result)
             return result
 
@@ -735,12 +769,13 @@ class ToolExecutor:
             _env, _cwd = cls._launch_env_cwd()
             proc = subprocess.run(
                 [python_exe, tmp_path],check=False,
-                capture_output=True, text=True, timeout=timeout,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
                 encoding='utf-8', errors='replace',
                 cwd=_cwd, env=_env,
             )
             result = cls._parse_output(proc.stdout.strip())
-            if proc.returncode != 0 and result.get("status") != "success":
+            if proc.returncode != 0:
+                result["dispatch_state"] = "unknown"
                 result.setdefault("stderr", proc.stderr[:500])
             # 按 tool_id 真实执行成功 → 使用次数 +1（与 execute() 一致）
             if from_registry and result.get("status") == "success":

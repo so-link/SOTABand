@@ -31,11 +31,149 @@ import io
 import json
 import re
 import time
+import unicodedata
 import zipfile
 from pathlib import Path, PureWindowsPath
 
+import yaml
+
 from core.resource import paths
+from core.resource.contract import ResourceContract
+from core.resource.governance import (
+    AgentGovernanceMeta,
+    ToolGovernanceMeta,
+    _render_spec,
+    frontmatter,
+    normalize,
+)
+from core.resource.legacy_governance import convert_fields, stored_entry
 from core.resource.registry.tool_registry import ToolRegistry
+
+
+def _python_source(data: bytes, rel: str) -> str:
+    try:
+        code = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{rel} 不是有效的 UTF-8 Python 源码") from exc
+    if code.startswith("\ufeff"):
+        raise ValueError(f"{rel} 必须使用无 BOM 的 UTF-8 Python 源码")
+    return code
+
+
+def _validate_members(names):
+    """在读 ZIP 索引或备份旧资源前拒绝跨平台路径歧义，包括文件与目录冲突。"""
+    from core.user_paths import safe_rel_path
+
+    files = set()
+    directories = set()
+    seen = set()
+    for name in names:
+        rel = name.removesuffix("/")
+        if safe_rel_path(rel) != rel:
+            raise ValueError(f"包内存在非法路径: {name!r}")
+        key = unicodedata.normalize("NFC", rel).casefold()
+        if key in seen or (key in directories and not name.endswith("/")):
+            raise ValueError(f"包内路径重复或冲突: {name!r}")
+        seen.add(key)
+        parent = key
+        while "/" in parent:
+            parent = parent.rpartition("/")[0]
+            if parent in files:
+                raise ValueError(f"包内文件与目录冲突: {name!r}")
+            directories.add(parent)
+        if not name.endswith("/"):
+            files.add(key)
+
+
+def _bundle_entry(zf: zipfile.ZipFile) -> dict:
+    # Legacy archives may omit the index. A corrupt index must not silently
+    # erase a contract which exists only in registry_entry.json.
+    if "registry_entry.json" not in zf.namelist():
+        return {}
+    entry = json.loads(zf.read("registry_entry.json"))
+    if isinstance(entry, dict):
+        return entry
+    raise ValueError("registry_entry.json 必须为对象")
+
+
+def _export_source(root: Path, kind: str, rid: str):
+    """Pin all three sources to the visible resource's root.
+
+    List views tolerate broken indices and fill absent governance with defaults.
+    Neither transformation is appropriate for comparing the original declarations.
+    """
+    base = root / (kind + "s")
+    rows = json.loads((base / "registry.json").read_bytes())
+    entry = next((r for r in rows if r.get("id") == rid), None)
+    if entry is None:
+        raise ValueError(f"导出时资源索引已变更: {rid}")
+    definition = base / "definitions" / f"{rid}.md"
+    impl = base / "implementations" / rid
+    return (
+        entry,
+        definition if definition.is_file() else None,
+        impl if (impl / f"{kind}.py").is_file() else None,
+    )
+
+
+def _bundle_specs(kind, entry, definition, files, *, prefix="", manifest_role=None):
+    """Validate all supplied declarations before backup, then mirror the V2 source.
+
+    On export filenames include implementations/<id>/, on import they are relative.
+    No-contract archives retain their original file layout and Markdown bytes.
+    """
+    entry = dict(entry) if isinstance(entry, dict) else {}
+    model = AgentGovernanceMeta if kind == "agent" else ToolGovernanceMeta
+    runtime = prefix + "spec.md"
+    _validate_members(name.removeprefix(prefix) for name, _ in files)
+    copies = [data for name, data in files if name == runtime]
+    docs = [data.decode("utf-8-sig") for data in (definition, *copies) if data]
+    index = dict(entry)
+    raw = index.pop("raw_md", None)
+    if raw is not None and not isinstance(raw, str):
+        raise ValueError("registry_entry.json 的 raw_md 必须为字符串")
+    if raw:
+        docs.append(raw)
+    try:
+        headers = [frontmatter(md) for md in docs]
+        checked = stored_entry(index, model, docs)
+    except yaml.YAMLError as exc:
+        raise ValueError("迁移包 YAML 规范无效") from exc
+    declarations = [h["contract"] for h in headers if "contract" in h]
+    if entry.get("contract") is not None:
+        declarations.append(entry["contract"])
+    if not declarations:
+        if prefix and any("governance" in header for header in headers):
+            # 仅投影显式字段。填充模型默认值或强制重试策略会与保留的 V1 原文冲突。
+            sparse = {}
+            for source in [*headers, index]:
+                if "governance" in source:
+                    sparse.update(convert_fields(source["governance"], model))
+            candidate = {**index, "governance": sparse}
+            if stored_entry(candidate, model, docs)["governance"] != checked["governance"]:
+                raise ValueError("迁移包治理声明无法无损导出")
+            entry["governance"] = sparse
+        return entry, definition
+    roles = [entry.get("role"), *(h.get("role") for h in headers), manifest_role]
+    if kind == "agent":
+        if "interactive" in roles:
+            raise ValueError("interactive Agent 不能声明 V2 contract")
+        entry["role"] = next((r for r in roles if r), "task")
+    parsed = [ResourceContract.parse(value, kind) for value in declarations]
+    if any(c != parsed[0] for c in parsed[1:]):
+        raise ValueError("迁移包 registry_entry.json 与 Markdown 的 contract 不一致")
+    # 先重绘已转换的旧治理段，避免 normalize 再次将合法旧字段作为新字段解析。
+    meta = model.model_validate(checked["governance"])
+    md = _render_spec(docs[0] if docs else "", meta)
+    entry = normalize({**entry, "governance": meta.model_dump(),
+                       "contract": declarations[0], "raw_md": md}, model)
+    if entry["governance"] != checked["governance"]:
+        raise ValueError("迁移包治理声明无法无损转换")
+    data = entry["raw_md"].encode("utf-8")
+    files[:] = [(name, b) for name, b in files if name != runtime]
+    files.append((runtime, data))
+    _validate_members(name.removeprefix(prefix) for name, _ in files)
+    return entry, data
 
 
 def _extract_shared_libs(code: str) -> set[tuple[str, str | None]]:
@@ -50,8 +188,11 @@ def _extract_shared_libs(code: str) -> set[tuple[str, str | None]]:
     refs: set[tuple[str, str | None]] = set()
     for node in ast.walk(tree):
         names: list[str] = []
-        if isinstance(node, ast.ImportFrom) and node.module:
-            names = [node.module]
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module == "resources.tools":
+                names = [f"resources.tools.{alias.name}" for alias in node.names]
+            else:
+                names = [node.module]
         elif isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]
         for name in names:
@@ -72,7 +213,7 @@ def _check_shared_libs(code: str, rel: str) -> None:
         return
     tools_root = Path(__file__).resolve().parents[2] / "resources" / "tools"
     missing = []
-    for lib, sub in sorted(refs):
+    for lib, sub in sorted(refs, key=lambda r: (r[0], r[1] or "")):
         base = tools_root / lib
         if not base.is_dir():
             missing.append(lib)
@@ -279,18 +420,16 @@ def _build_bundle(
     if not _ID_RE.match(tool_id):
         raise ValueError(f"非法的工具 id: {tool_id!r}")
 
+    _validate_members([tool_id])
     entry, origin = _find_entry(tool_id)
     if entry is None:
         raise ValueError(f"工具不存在: {tool_id}")
 
-    reg = _registry()
-    def_file = reg.find_def_file(tool_id)
-    impl_dir = reg.find_impl_dir(tool_id)
+    entry, def_file, impl_dir = _export_source(origin, "tool", tool_id)
     if def_file is None and impl_dir is None:
         raise ValueError(f"工具 {tool_id} 的定义文件与实现目录都不存在，无法导出")
 
     spec_bytes = def_file.read_bytes() if def_file else b""
-    spec_md = spec_bytes.decode("utf-8", errors="replace")
 
     payload: list[tuple[str, bytes]] = []
     skipped: list[dict] = []
@@ -303,12 +442,16 @@ def _build_bundle(
             skipped.append({"path": rel, "size": size, "reason": f"超过单文件上限 {MAX_FILE_MB}MB"})
             continue
         data = p.read_bytes()
-        if rel.endswith(".py"):
-            text = data.decode("utf-8", errors="replace")
+        if rel.lower().endswith(".py"):
+            text = _python_source(data, rel)
             shared_lib_names.update(lib for lib, _ in _extract_shared_libs(text))
         payload.append((f"implementations/{tool_id}/{rel}", data))
         total += len(data)
 
+    entry, spec_bytes = _bundle_specs(
+        "tool", entry, spec_bytes, payload, prefix=f"implementations/{tool_id}/"
+    )
+    spec_md = spec_bytes.decode("utf-8-sig")
     shared_libs = sorted(shared_lib_names)
     # TRADEOFF: 导出只记 shared_libs 并在摘要提示，不把 resources/tools/_* 打进包 |
     # 降低: 跨库打包破坏私有/内置边界、引发多工具版本覆盖冲突与路由表漂移 |
@@ -316,8 +459,7 @@ def _build_bundle(
     # 触发重构条件: 平台引入共享库独立版本管理，或工具脱离 core 路由耦合需跨大版本分发
     export_warnings = (
         [
-            f"依赖平台共享库 {', '.join(shared_libs)}"
-            "（单工具包不含共享库，导入目标环境须为同版本平台）"
+            f"依赖平台共享库 {', '.join(shared_libs)}（单工具包不含共享库，导入目标环境须为同版本平台）"
         ]
         if shared_libs else []
     )
@@ -325,6 +467,7 @@ def _build_bundle(
     if spec_bytes:
         payload.insert(0, (f"definitions/{tool_id}.md", spec_bytes))
 
+    _validate_members(arc for arc, _ in payload)
     file_manifest = [
         {"path": arc, "size": len(data), "sha256": _sha256(data)}
         for arc, data in payload
@@ -441,7 +584,8 @@ def _safe_member_path(name: str, tool_id: str) -> str | None:
         # 完整 name 上检查不到，必须在 rel 上再判一次。
         if PureWindowsPath(rel).drive:
             raise ValueError(f"包内存在非法路径: {name!r}")
-        return rel or None
+        _validate_members([rel])
+        return rel
     if name == f"definitions/{tool_id}.md":
         return None  # 单独处理
     raise ValueError(f"包内存在非预期路径: {name!r}")
@@ -480,10 +624,11 @@ def import_tool(
         raise ValueError(f"不是有效的 zip 迁移包: {e}") from e
 
     with zf:
-        names = zf.namelist()
+        names = [member.orig_filename for member in zf.infolist()]
         if len(names) > MAX_MEMBERS:
             raise ValueError(f"包内文件数超过 {MAX_MEMBERS} 上限")
 
+        _validate_members(names)
         try:
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         except KeyError as e:
@@ -504,19 +649,14 @@ def import_tool(
             raise ValueError(f"包内工具 id 非法: {tool_id!r}")
 
         # 目标：一律私有资源根
-        private_tools = paths.ensure_private_dirs("tools")
+        private_tools = paths.private_space_dir("tools")
         def_dir = private_tools / "definitions"
         impl_root = private_tools / "implementations"
-        def_dir.mkdir(parents=True, exist_ok=True)
-        impl_root.mkdir(parents=True, exist_ok=True)
         def_path = def_dir / f"{tool_id}.md"
         impl_dir = impl_root / tool_id
 
-        reg_entry = None
-        try:
-            reg_entry = json.loads(zf.read("registry_entry.json").decode("utf-8"))
-        except Exception:
-            reg_entry = None
+        _validate_members([tool_id])
+        reg_entry = _bundle_entry(zf)
 
         existing_entry, existing_origin = _find_entry(tool_id)
         # 公共层同 id 允许导入：resource_roots() 私有优先，私有副本遮蔽公共
@@ -563,6 +703,8 @@ def import_tool(
                 raise ValueError(f"解压后总量超过 {MAX_TOTAL_MB}MB 上限")
             plan.append((rel, data))
 
+        reg_entry, spec_bytes = _bundle_specs("tool", reg_entry, spec_bytes, plan)
+
         # 落盘前静态安全审查：与 /api/tool/import 同一闸门，被阻断的代码不落盘。
         from core.security.code_scan import check_undeclared_imports, scan_code
         from core.security.review import gate as _review_gate
@@ -570,9 +712,9 @@ def import_tool(
         _req_text = "\n".join(str(d) for d in (manifest.get("dependencies") or []))
         import_warnings: list[str] = []
         for rel, data in plan:
-            if not rel.endswith(".py"):
+            if not rel.lower().endswith(".py"):
                 continue
-            _code = data.decode("utf-8", errors="replace")
+            _code = _python_source(data, rel)
             _scan = scan_code(_code)
             if not _scan.ok:
                 raise ValueError(
@@ -593,6 +735,8 @@ def import_tool(
             # 「成功」，第一次执行才 ModuleNotFoundError。
             _check_shared_libs(_code, rel)
 
+        def_dir.mkdir(parents=True, exist_ok=True)
+        impl_root.mkdir(parents=True, exist_ok=True)
         stamp = _stamp()
         backups: list[str] = []
         if impl_dir.exists():

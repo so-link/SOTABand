@@ -19,7 +19,13 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from core.agent.activity import Activity
 from core.agent.base import AgentContext, AgentRole, current_context
-from core.agent.protocol import is_frame, make_frame
+from core.agent.protocol import (
+    FRAME_NODE_EXECUTE,
+    FRAME_NODE_REPLY,
+    FRAME_RUNTIME_CALL_RESPONSE,
+    is_frame,
+    make_frame,
+)
 from core.user_paths import current_uid, is_onboard_mode, set_exec_uid
 
 
@@ -167,7 +173,7 @@ async def main():
             if args.agent_id in ("interactive_agent", "interactive-agent") or not (
                 impl_path / "agent.py"
             ).resolve().is_relative_to(settings.runtime.release_root):
-                raise PermissionError("板端禁止加载该 Agent")
+                raise PermissionError("无头模式禁止加载该 Agent")
         agent = load_agent(impl_path, args.agent_id)
         agent.spec.allowed_http = args.allowed_http
         agent_loaded = True
@@ -231,6 +237,9 @@ async def main():
     bus = AgentBusClient(args.agent_id)
     bus.bind(writer)
     agent._bus = bus
+    graph_node = os.getenv("SOTABAND_GRAPH_NODE") == "1"
+    if graph_node:
+        agent.config["use_tool_gateway"] = True
 
     if is_onboard_mode():
         import threading
@@ -242,8 +251,8 @@ async def main():
 
         def report_denied(api_id):
             ctx = current_context.get()
-            mid = ctx.mission.get("mission_id") if ctx else None
-            frame = make_frame("o", "api_denied", api_id=api_id, mission_id=mid)
+            mid = ctx.run.get("run_id") if ctx else None
+            frame = make_frame("o", "api_denied", api_id=api_id, run_id=mid)
             # 同步 API 可运行于工作线程。调度到 IPC 所属循环，先于 RPC 返回写出。
             def enqueue():
                 writer.write((json.dumps(frame) + "\n").encode())
@@ -297,6 +306,9 @@ async def main():
                     # 只放在 result-summary 卡里，正文留给 LLM 小结。只收集
                     # 正文会让「某次小结没提到结论」的轮次整体丢失答案。
                     d = event.get("data") or {}
+                    if d.get("type") == "platform-confirm":
+                        # 仅回传操作编号，由宿主按委派身份恢复真正的确认卡。
+                        return {"ok": True, "result": {"pending_op_id": (d.get("data") or {}).get("op_id")}}
                     if d.get("type") == "result-summary":
                         if d.get("summary"):
                             card_summary = str(d["summary"])
@@ -339,21 +351,65 @@ async def main():
 
     def context(msg):
         data = msg.get("context") or {}
-        mission = dict(msg.get("mission") or data.get("mission") or {})
-        mission.setdefault("req_id", msg.get("req") or uuid.uuid4().hex)
+        run = dict(msg.get("run") or data.get("run") or {})
+        run.setdefault("req_id", msg.get("req") or uuid.uuid4().hex)
         caller = msg.get("from", "")
         uid = current_uid() if is_onboard_mode() else (
             str(msg.get("user_id") or data.get("user_id") or "0").strip() or "0")
         return AgentContext(
             agent_id=args.agent_id, session_id=data.get("session_id", f"rpc:{caller}"),
             user_id=uid, metadata={**(data.get("metadata") or {}), "from": caller},
-            mission=mission, caller_agent_id=caller,
+            run=run, caller_agent_id=caller,
+            entry_port=data.get("entry_port", "default"), node_id=run.get("node_id", ""),
+            instance_id=data.get("instance_id", ""), activation_id=run.get("activation_id", ""),
+            out_dir=Path(run["execution_output_dir"]) if msg.get("type") == FRAME_NODE_EXECUTE else None,
         )
+
+    async def node_work(msg, ctx):
+        outputs = {}
+        previous = Path.cwd()
+        try:
+            # Only dedicated processes own their cwd. Resident services also
+            # accept unrelated HTTP work and must use ctx.out_dir explicitly.
+            if graph_node:
+                os.chdir(ctx.out_dir)
+                os.environ["SOTABAND_OUTPUT_DIR"] = str(ctx.out_dir)
+            async with aclosing(agent.execute(ctx, **msg["params"])) as events:
+                async for event in events:
+                    name, data = event.get("event"), event.get("data")
+                    if name == "error":
+                        raise RuntimeError(str(data))
+                    if name == "result":
+                        if len(msg["exit_ports"]) != 1:
+                            raise ValueError("OUTPUT_CONTRACT_VIOLATION: ambiguous result")
+                        data = {msg["exit_ports"][0]: data}
+                    elif name != "node_outputs":
+                        if name != "done":
+                            await send_event(event)
+                        continue
+                    if not isinstance(data, dict) or outputs.keys() & data.keys():
+                        raise ValueError("OUTPUT_CONTRACT_VIOLATION: invalid or duplicate exit")
+                    outputs.update(data)
+            try:
+                json.dumps(outputs, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"OUTPUT_CONTRACT_VIOLATION: {exc}") from exc
+            reply = {"ok": True, "port_outputs": outputs}
+        except Exception as exc:  # noqa: BLE001 - all user exceptions require a terminal frame
+            reply = {"ok": False, "error": str(exc)[:2048]}
+        finally:
+            if graph_node:
+                os.chdir(previous)
+                os.environ.pop("SOTABAND_OUTPUT_DIR", None)
+        await send_event(make_frame("o", FRAME_NODE_REPLY, req=msg["req"], **reply))
 
     async def run_work(msg, ctx):
         await initialized.wait()
         set_exec_uid(ctx.user_id)
         os.environ["SOTABAND_USER_ID"] = ctx.user_id
+        if msg.get("type") == FRAME_NODE_EXECUTE:
+            await node_work(msg, ctx)
+            return
         if is_frame(msg):
             await bus.deliver(msg)
             return
@@ -375,7 +431,10 @@ async def main():
         def finish(done):
             if not ctx.cancel_event.is_set():
                 return
-            if msg.get("type") == "agent_call":
+            if msg.get("type") == FRAME_NODE_EXECUTE:
+                control(send_event(make_frame("o", FRAME_NODE_REPLY, req=msg["req"],
+                                              ok=False, error="cancelled")))
+            elif msg.get("type") == "agent_call":
                 control(send_event(make_frame("o", "agent_reply", req=msg["req"],
                                               ok=False, error="cancelled")))
             elif msg.get("action") == "execute":
@@ -398,16 +457,18 @@ async def main():
         await send_event({"event": "round_cancelled", "data": {"cleared": not pending}})
 
     async def reset(msg, matched):
-        mid = msg["mission_id"]
+        mid = msg["run_id"]
         await asyncio.gather(*matched, return_exceptions=True)
         try:
-            await bus.reset_mission(mid)
-            await agent.on_mission_reset(mid)
+            await bus.reset_run(mid)
+            reset_result = await agent.on_run_reset(mid)
+            if reset_result is False or (isinstance(reset_result,dict) and reset_result.get("ok") is not True):
+                raise RuntimeError("run_reset failed")
             result = {"ok": True}
         except Exception as exc:
             logging.getLogger(__name__).debug("任务复位失败", exc_info=True)
             result = {"ok": False, "error": str(exc)}
-        await send_event(make_frame("o", "mission_reset_ack", req=msg.get("req"), **result))
+        await send_event(make_frame("o", "run_reset_ack", req=msg.get("req"), **result))
 
     async def read_stdin():
         nonlocal current_execute
@@ -420,20 +481,22 @@ async def main():
                 continue
             if is_frame(msg):
                 kind = msg.get("type")
-                if kind in ("agent_call_response", "tool_gateway_response"):
+                if kind in ("agent_call_response", "tool_gateway_response", FRAME_RUNTIME_CALL_RESPONSE):
                     bus.resolve(msg)
                 elif kind == "platform_call_response":
                     bus.resolve_platform(msg)
+                elif kind == FRAME_NODE_EXECUTE:
+                    submit(msg)
                 elif kind in ("bus_message", "agent_call"):
                     if kind != "bus_message" or len(activity.tasks) < 512:
                         submit(msg)
                 elif kind == "cancel_scope":
-                    mid, rid = msg.get("mission_id"), msg.get("req_id")
+                    mid, rid = msg.get("run_id"), msg.get("req_id")
                     if mid or rid or msg.get("scope") == "all" or msg.get("all") is True:
-                        matched = activity.cancel(mission_id=mid, req_id=rid)
+                        matched = activity.cancel(run_id=mid, req_id=rid)
                         control(finish_cancel(msg, matched))
-                elif kind == "mission_reset" and msg.get("mission_id"):
-                    control(reset(msg, activity.cancel(mission_id=msg["mission_id"])))
+                elif kind == "run_reset" and msg.get("run_id"):
+                    control(reset(msg, activity.cancel(run_id=msg["run_id"])))
                 continue
 
             action = msg.get("action")
@@ -451,12 +514,13 @@ async def main():
                     current_execute = submit(msg)
 
     reader = asyncio.create_task(read_stdin())
+    reader.add_done_callback(lambda _: bus.disconnect())
     web = None
     try:
         await asyncio.sleep(0)  # 在 on_start 前运行读循环，初始化 RPC 的响应可直接唤醒 bus。
         await agent.on_start()
         bus.save_resident_handlers()
-        if agent.role == AgentRole.WEB_SERVICE or agent.spec.access_mode == "http":
+        if not graph_node and (agent.role == AgentRole.WEB_SERVICE or agent.spec.access_mode == "http"):
             if is_onboard_mode() and not args.allowed_http:
                 raise PermissionError("onboard 未批准 Agent HTTP 服务 (allowed_http)")
             from core.agent.web_server import WebServiceHost

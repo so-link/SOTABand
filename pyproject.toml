@@ -25,11 +25,14 @@ dependencies = [
     "openpyxl>=3.1",
     "pypdf>=5",
     # 部分 Linux 发行版自带 libsqlite3 过旧（缺 sqlite3_deserialize 符号），用自带新库的发行版兜底
-    "pysqlite3-binary>=0.5.3; sys_platform == 'linux'",
+    "pysqlite3-binary>=0.5.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    # Windows Python 默认不内置 IANA 时区库，cron 调度使用 ZoneInfo("Asia/Shanghai") 需要 tzdata
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "pillow>=10.0",
     "pytest>=8.0",
     "pytest-asyncio",
     "pytest-cov",

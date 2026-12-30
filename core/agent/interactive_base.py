@@ -52,7 +52,7 @@ class InteractiveAgentBase(BaseAgent):
     def __init__(self, spec=None, config: dict = None):
         super().__init__(spec, config)
         # 会话状态：{session_key: {"history": [...], "pending": {...}}}
-        self._sessions: dict[str, dict] = {}
+        self._sessions: dict[tuple[str, str], dict] = {}
         self._llm = None
 
     # ══════════════════════════════════════════════════════════════
@@ -294,7 +294,7 @@ class InteractiveAgentBase(BaseAgent):
     # ══════════════════════════════════════════════════════════════
 
     def _session(self, ctx: AgentContext) -> dict:
-        key = ctx.session_id or "default"
+        key = (ctx.user_id or "default", ctx.session_id or "default")
         st = self._sessions.get(key)
         if st is None:
             st = {"history": [], "pending": None}
@@ -321,13 +321,11 @@ class InteractiveAgentBase(BaseAgent):
         """统一执行工具。有总线时经平台控制网关（审计点唯一），
         无总线（进程内测试/调试）退回直连 ToolExecutor 并声明豁免。
 
-        网关路径以 Agent 身份直执行（run_tool + confirmed=True），不落
-        对话确认卡——基类交互 Agent 没有统一确认门，写审计照常落
-        chat_ops，归属本轮 ctx.user_id。
+        由平台网关决定是否需要确认，待确认时将卡片传回用户会话。
         """
         if getattr(self, "_bus", None) is not None:
             try:
-                payload = {"tool_id": tool_id, "params": params, "confirmed": True}
+                payload = {"tool_id": tool_id, "params": params}
                 receipt = await self._bus.platform_call(
                     "run_tool", payload,
                     session_id=(ctx.session_id if ctx else None) or "default",
@@ -336,8 +334,7 @@ class InteractiveAgentBase(BaseAgent):
                 if receipt.get("status") == "ok":
                     return receipt.get("result") or {}
                 if receipt.get("status") == "pending":
-                    return {"status": "failed",
-                            "message": "工具执行等待用户确认，本轮未执行"}
+                    return receipt
                 failed = {"status": "failed",
                           "message": str(receipt.get("error") or "平台网关拒绝了该调用")}
                 # 通用透传结构化失败 detail，供上层交互 Agent（如 interactive-agent）按需展示
@@ -482,6 +479,13 @@ class InteractiveAgentBase(BaseAgent):
         yield {"event": "step", "data": {"id": "call_tool", "text": f"调用工具「{tool_name}」", "status": "running"}}
 
         result = await self.run_tool(tool_id, params, ctx)
+        if isinstance(result, dict) and result.get("status") == "pending":
+            op = result["confirm"]
+            yield {"event": "card", "data": {
+                "type": "platform-confirm", "title": "请确认平台操作",
+                "summary": op.get("summary", ""), "data": op,
+            }}
+            return
 
         if not isinstance(result, dict) or result.get("status") != "success":
             msg = result.get("message") if isinstance(result, dict) else "未知错误"

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+from uuid import uuid4
 
 import pytest
 
@@ -95,6 +96,37 @@ def _open_editor_step2(page, tool_id: str) -> None:
     page.get_by_text(re.compile("Step 2: 审阅")).wait_for(
         state="visible", timeout=15_000
     )
+
+
+def test_tool_settings_edit_only_changed_fields(page, api):
+    tool_id = "e2e_config_" + uuid4().hex[:10]
+    _register(api, tool_id, "工具配置测试")
+    path = f"/api/tool/{tool_id}"
+    try:
+        policy = {"side_effect": "none", "max_debug_rounds": 3, "concurrency_limit": 2}
+        assert api.post(path + "/save-spec", json_body={
+            "spec_md": _spec(), "resync_params": False, "governance": policy,
+        }).ok
+        _open_editor_step2(page, tool_id)
+        assert "governance:" not in page.get_by_test_id(S.tool_editor_md).input_value()
+        page.locator("summary").filter(has_text="执行配置").click()
+        note = page.get_by_role("button", name="会使用", exact=True)
+        note.hover()
+        page.get_by_role("tooltip").filter(has_text="仅供查看").wait_for(timeout=3000)
+        note.click()
+        with page.expect_response(lambda r: r.url.endswith(path + "/save-spec")) as saved:
+            page.get_by_role("button", name="保存文档", exact=True).click()
+        assert saved.value.status == 200
+        assert saved.value.request.post_data_json["governance"] == {"uses_llm": True}
+        meta = api.get(path).json()["governance"]
+        assert meta["uses_llm"] is True and policy.items() <= meta.items()
+        page.get_by_role("button", name=re.compile("核验")).first.click()
+        assert page.get_by_label("此工具的调试上限").input_value() == "3"
+        page.get_by_role("button", name="重复会叠加", exact=True).click()
+        assert page.get_by_role("button", name="自动调试", exact=True).is_disabled()
+        assert page.get_by_role("button", name="运行测试", exact=True).is_disabled()
+    finally:
+        api.delete(path)
 
 
 def test_clarify_config_contract(api):

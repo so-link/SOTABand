@@ -1,4 +1,4 @@
-/** 定时任务视图 — 按 cron 计划周期执行工具 / Agent。
+/** 定时任务视图 — 按 cron 计划周期执行工具、Agent 或方案。
  *
  * 交互原则：凡能以选择完成的绝不要求手工输入——
  * - 调度频率用预设（每天/每周/工作日/每小时/每N分钟）+ 时刻下拉生成 cron，
@@ -8,9 +8,11 @@
  *   布尔→下拉、数值→数字框），默认值预填；
  * - 超时 / 错过策略 / 时区均为固定选项。
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { InputFields } from './SchemeRunDialog'
+import { initialValues, readFields } from '@/types/graph'
+import { useCallback, useEffect, useState } from 'react'
 import {
-  CalendarClock, Plus, Play, Pencil, Trash2, RefreshCw,
+  GitBranch, CalendarClock, Plus, Play, Pencil, Trash2, RefreshCw,
   ChevronDown, ChevronRight, Loader2, Wrench, Bot,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -148,7 +150,7 @@ const RUN_BADGE: Record<string, string> = {
   skipped: 'bg-maia-text-muted/15 text-maia-text-muted',
 }
 const RUN_LABEL: Record<string, string> = {
-  success: '成功', failed: '失败', timeout: '超时', running: '执行中', skipped: '跳过',
+  cancelled: '已取消', success: '成功', failed: '失败', timeout: '超时', running: '执行中', skipped: '跳过',
 }
 
 export function CronJobsView() {
@@ -169,7 +171,7 @@ export function CronJobsView() {
 
   useEffect(() => {
     reload()
-    cronApi.options().then(setOptions).catch(() => setOptions({ tools: [], agents: [], timezones: ['Asia/Shanghai'] }))
+    cronApi.options().then(setOptions).catch(() => setOptions({ tools: [], agents: [], schemes: [], timezones: ['Asia/Shanghai'] }))
   }, [reload])
 
   // 有执行中的 run 时轮询刷新历史与任务状态
@@ -226,7 +228,7 @@ export function CronJobsView() {
   }
 
   const targetName = (job: CronJob) => {
-    const pool = job.kind === 'tool' ? options?.tools : options?.agents
+    const pool = job.kind === 'scheme' ? options?.schemes : job.kind === 'tool' ? options?.tools : options?.agents
     return pool?.find((t) => t.id === job.target_id)?.name || job.target_id
   }
 
@@ -235,7 +237,7 @@ export function CronJobsView() {
       <div className="sticky top-0 z-10 flex items-center gap-2 px-4 h-11 bg-maia-surface border-b border-maia-border shrink-0">
         <CalendarClock className="h-4 w-4 text-cyan-500" />
         <span className="text-[14px] font-medium text-maia-text">定时任务</span>
-        <span className="text-[12px] text-maia-text-muted">按计划周期执行工具 / Agent</span>
+        <span className="text-[12px] text-maia-text-muted">按计划周期执行工具、Agent 或方案</span>
         <div className="flex-1" />
         <button onClick={reload} title="刷新"
           className="flex items-center gap-1 h-7 px-2 rounded-md text-[12px] text-maia-text-muted hover:text-maia-text hover:bg-maia-sidebar-hover transition-colors">
@@ -265,7 +267,7 @@ export function CronJobsView() {
                 className="shrink-0 text-maia-text-muted hover:text-maia-text">
                 {expanded === job.id ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
               </button>
-              {job.kind === 'tool' ? <Wrench className="h-3.5 w-3.5 text-amber-500 shrink-0" /> : <Bot className="h-3.5 w-3.5 text-purple-500 shrink-0" />}
+              {job.kind === 'scheme' ? <GitBranch size={14} className="text-maia-accent" /> : job.kind === 'tool' ? <Wrench className="h-3.5 w-3.5 text-amber-500 shrink-0" /> : <Bot className="h-3.5 w-3.5 text-purple-500 shrink-0" />}
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span className={cn('text-[13px] font-medium truncate', job.enabled ? 'text-maia-text' : 'text-maia-text-muted line-through')}>{job.name}</span>
@@ -311,6 +313,10 @@ export function CronJobsView() {
                     <span className="truncate text-maia-text-secondary" title={r.error || r.message}>
                       {r.error || r.message}
                     </span>
+                    {job.kind === 'scheme' && r.output_json && <details className="min-w-0 flex-1">
+                      <summary className="cursor-pointer text-maia-accent">图任务 ID 与结果</summary>
+                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{r.output_json}</pre>
+                    </details>}
                   </div>
                 ))}
               </div>
@@ -339,13 +345,11 @@ function JobForm({ job, options, onDone, onCancel }: {
   onDone: () => void
   onCancel: () => void
 }) {
-  const targets = useMemo(
-    () => (job?.kind === 'agent' ? options?.agents : options?.tools) ?? [],
-    [job?.kind, options],
-  )
   const [name, setName] = useState(job?.name || '')
-  const [kind, setKind] = useState<'tool' | 'agent'>(job?.kind || 'tool')
+  const [kind, setKind] = useState<CronJob['kind']>(job?.kind || 'tool')
   const [targetId, setTargetId] = useState(job?.target_id || '')
+  const targets = (kind === 'scheme' ? options?.schemes : kind === 'agent' ? options?.agents : options?.tools) ?? []
+  const graphFields = options?.schemes.find(t => t.id === targetId)?.fields ?? {}
   const [timezone, setTimezone] = useState(job?.timezone || 'Asia/Shanghai')
   const [timeout_, setTimeout_] = useState(job?.timeout ?? 600)
   const [misfire, setMisfire] = useState<'skip' | 'fire_once'>(job?.misfire || 'skip')
@@ -370,14 +374,21 @@ function JobForm({ job, options, onDone, onCancel }: {
   const cron = buildCron(freq, hour, minute, dow, dom, everyN, customCron)
 
   // 切换类型时清空目标；目标决定可用候选列表
-  const switchKind = (k: 'tool' | 'agent') => {
+  const switchKind = (k: CronJob['kind']) => {
     if (k === kind) return
-    setKind(k); setTargetId(''); setSpecFields([])
+    setKind(k); setTargetId(''); setSpecFields([]); setParamValues({})
+    setTimeout_(k === 'scheme' ? 0 : 600)
   }
 
   // 选定目标后拉 spec 渲染参数表单；名称自动预填
   useEffect(() => {
     if (!targetId) { setSpecFields([]); return }
+    if (kind === 'scheme') {
+      setSpecFields([])
+      const scheme = options?.schemes.find(t => t.id === targetId)
+      if (scheme && !name) setName(scheme.name + ' 定时任务')
+      return
+    }
     let cancelled = false
     const load = async () => {
       try {
@@ -397,7 +408,7 @@ function JobForm({ job, options, onDone, onCancel }: {
     load()
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [targetId, kind])
+  }, [targetId, kind, options])
 
   // 参数表单出现且无已有值时，用 spec 默认值预填
   useEffect(() => {
@@ -426,10 +437,14 @@ function JobForm({ job, options, onDone, onCancel }: {
       else params[f.name] = raw
     }
     // 无 spec 字段时（Agent 无输入表 / 编辑态未及解析）保留原始 params
-    const finalParams = specFields.length === 0 ? (job?.params ?? {}) : params
+    let finalParams = specFields.length === 0 ? (job?.params ?? {}) : params
+    if (kind === 'scheme') {
+      try { finalParams = readFields(graphFields, paramValues) }
+      catch (e) { setErr(String(e)); return }
+    }
     const payload: CronJobPayload = {
       name: name.trim(), kind, target_id: targetId, params: finalParams,
-      cron, timezone, enabled, timeout: timeout_, misfire,
+      cron, timezone, enabled, timeout: timeout_ || undefined, misfire,
     }
     setSaving(true)
     try {
@@ -456,7 +471,7 @@ function JobForm({ job, options, onDone, onCancel }: {
           <div className="flex items-center gap-2">
             <span className={label}>任务类型</span>
             <div className="flex rounded-md border border-maia-border overflow-hidden">
-              {([['tool', '执行工具', Wrench], ['agent', '执行 Agent', Bot]] as const).map(([k, txt, Icon]) => (
+              {([['tool', '执行工具', Wrench], ['agent', '执行 Agent', Bot], ['scheme', '方案', GitBranch]] as const).map(([k, txt, Icon]) => (
                 <button key={k} onClick={() => switchKind(k)}
                   className={cn('flex items-center gap-1.5 h-8 px-3 text-[13px] transition-colors',
                     kind === k ? 'bg-maia-accent text-white' : 'bg-maia-surface text-maia-text-muted hover:text-maia-text')}>
@@ -469,8 +484,12 @@ function JobForm({ job, options, onDone, onCancel }: {
           {/* 执行目标 */}
           <div className="flex items-center gap-2">
             <span className={label}>执行目标</span>
-            <select value={targetId} onChange={(e) => setTargetId(e.target.value)} className={cn(SELECT_CLS, 'flex-1')}>
-              <option value="">— 请选择{kind === 'tool' ? '工具' : ' Agent'} —</option>
+            <select value={targetId} onChange={(e) => {
+                const id = e.target.value
+                setTargetId(id)
+                if (kind === 'scheme') setParamValues(initialValues(options?.schemes.find(t => t.id === id)?.fields ?? {}))
+              }} className={cn(SELECT_CLS, 'flex-1')}>
+              <option value="">— 请选择{kind === 'scheme' ? '方案' : kind === 'tool' ? '工具' : ' Agent'} —</option>
               {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
             </select>
           </div>
@@ -528,6 +547,10 @@ function JobForm({ job, options, onDone, onCancel }: {
           </div>
 
           {/* 执行参数（按 spec 输入表自动渲染） */}
+          {kind === 'scheme' && targetId && <div className="rounded-lg border border-maia-border p-3 text-xs space-y-2">
+            <strong>开始节点 · 执行参数</strong>
+            <InputFields fields={graphFields} values={paramValues} change={setParamValues} />
+          </div>}
           {specFields.length > 0 && (
             <div className="rounded-lg border border-maia-border">
               <div className="px-3 py-1.5 text-[12px] font-medium text-maia-text-secondary bg-maia-bg/60 border-b border-maia-border">
@@ -576,9 +599,11 @@ function JobForm({ job, options, onDone, onCancel }: {
             <select value={timezone} onChange={(e) => setTimezone(e.target.value)} className={SELECT_CLS} title="时区">
               {(options?.timezones || ['Asia/Shanghai']).map((tz) => <option key={tz} value={tz}>{tz}</option>)}
             </select>
-            <select value={timeout_} onChange={(e) => setTimeout_(Number(e.target.value))} className={SELECT_CLS} title="单次执行超时">
+            {kind === 'scheme' ? <input type="number" min={1} className={SELECT_CLS} placeholder="沿用方案超时"
+              title="单次执行超时（秒），留空沿用方案设置" value={timeout_ || ''}
+              onChange={e => setTimeout_(Number(e.target.value))} /> : <select value={timeout_} onChange={(e) => setTimeout_(Number(e.target.value))} className={SELECT_CLS} title="单次执行超时">
               {TIMEOUT_OPTIONS.map((t) => <option key={t} value={t}>超时 {t >= 60 ? `${t / 60} 分钟` : `${t} 秒`}</option>)}
-            </select>
+            </select>}
             <select value={misfire} onChange={(e) => setMisfire(e.target.value as 'skip' | 'fire_once')} className={SELECT_CLS} title="错过执行点的策略">
               <option value="skip">错过则跳过</option>
               <option value="fire_once">错过补跑一次</option>

@@ -15,11 +15,9 @@
 import difflib
 import json
 import re
-import sys
-from pathlib import Path
-from typing import AsyncGenerator
+from collections.abc import AsyncGenerator
 
-from core.agent.base import BaseAgent, AgentContext, AgentRole
+from core.agent.base import AgentContext, AgentRole, BaseAgent
 
 
 class MessageRouterAgent(BaseAgent):
@@ -29,11 +27,11 @@ class MessageRouterAgent(BaseAgent):
     # 显式声明角色（工厂按源码中的 WEB_SERVICE 标记探测 service_ready）
     expected_role = AgentRole.WEB_SERVICE
 
-    def __init__(self, spec=None, config: dict = None):
+    def __init__(self, spec=None, config: dict | None = None):
         super().__init__(spec, config)
         self._llm = None
 
-    async def resident_tool_ids(self) -> list[str]:
+    def resident_tool_ids(self) -> list[str]:
         # 动态匹配整个工具空间，不固定常驻任何工具
         return []
 
@@ -217,7 +215,7 @@ class MessageRouterAgent(BaseAgent):
         try:
             reply = await self._get_llm().chat(
                 [{"role": "user", "content": prompt}], max_tokens=512, temperature=0)
-        except Exception:
+        except Exception:  # noqa: BLE001 - provider errors fall back to keyword search
             return None
         if not reply:
             return None
@@ -226,5 +224,5 @@ class MessageRouterAgent(BaseAgent):
             return None
         try:
             return json.loads(m.group(0))
-        except Exception:
+        except ValueError:
             return None

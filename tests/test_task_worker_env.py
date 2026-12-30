@@ -98,11 +98,13 @@ def test_submit_passes_worker_env(monkeypatch, tmp_path):
     monkeypatch.setattr(tmod, "task_runs_dir", lambda: tmp_path / "runs")
     monkeypatch.setattr(tmod, "task_registry_file", lambda: tmp_path / "tasks.json")
     (tmp_path / "tasks.json").write_text("[]", encoding="utf-8")
-    monkeypatch.setattr(tmod, "subprocess", types.SimpleNamespace(Popen=fake_popen))
+    monkeypatch.setattr(tmod, "subprocess", types.SimpleNamespace(Popen=fake_popen, DEVNULL=-3))
 
     task = tmod.TaskManager().submit(
         name="t", command=["python", "-c", "pass"], owner="1000")
 
+    assert captured["stdin"] == captured["stdout"] == captured["stderr"] == -3
+    assert captured["close_fds"]
     assert task["owner"] == "1000"
     assert captured.get("env", {}).get("SOTABAND_USER_ID") == "1000"
 
@@ -175,6 +177,8 @@ def test_tool_venv_interpreter_loads_shared_lib(tmp_path):
 
 def test_uv_env_reads_cache_dir_from_dotenv(tmp_path, monkeypatch):
     """板卡根分区紧张时可由 .env 的 UV_CACHE_DIR 把 uv/pip 缓存改到 /userdata。"""
+    from pathlib import Path
+
     from core.resource import deps
 
     root = tmp_path / "proj"
@@ -191,9 +195,25 @@ def test_uv_env_reads_cache_dir_from_dotenv(tmp_path, monkeypatch):
 
     env = deps.uv_env()
     assert env["UV_CACHE_DIR"] == "/userdata/.uv-cache"
-    assert env["PIP_CACHE_DIR"] == "/userdata/.uv-cache/pip"
+    assert env["PIP_CACHE_DIR"] == str(Path("/userdata/.uv-cache") / "pip")
     assert env["UV_DEFAULT_INDEX"] == deps.DEFAULT_UV_INDEX
 
     # 宿主显式设置优先，不覆盖
     monkeypatch.setenv("UV_CACHE_DIR", "/custom/cache")
     assert deps.uv_env()["UV_CACHE_DIR"] == "/custom/cache"
+
+
+def test_cache_priority_and_windows_literals(tmp_path):
+    from core.resource.deps import resolve_cache_env
+
+    config = tmp_path / ".env"
+    config.write_text(
+        'UV_CACHE_DIR="D:\\cache # 1" # 注释\nPIP_CACHE_DIR=win#cache  # 注释\n',
+        encoding="utf-8-sig",
+    )
+    assert resolve_cache_env({}, config) == {
+        "UV_CACHE_DIR": r"D:\cache # 1", "PIP_CACHE_DIR": "win#cache",
+    }
+    host = {"UV_CACHE_DIR": "a", "PIP_CACHE_DIR": "b"}
+    assert resolve_cache_env(host, config) == host
+    assert resolve_cache_env({"UV_CACHE_DIR": "host"}, config)["PIP_CACHE_DIR"] == "win#cache"

@@ -131,7 +131,11 @@ def _call_tool(tool_name: str, **params) -> dict:
             break
     if tool_dir is None:
         return {"status": "failed", "message": f"Tool '{tool_name}' (id={tool_id}) not found"}
+    from core.executor.tool_executor import ToolExecutor
     tool_file = tool_dir / "tool.py"
+    blocked = ToolExecutor._registry_gate(tool_id, tool_file.read_bytes().decode("utf-8"))
+    if blocked is not None:
+        return blocked
     py_exe = sys.executable
     for _rel in (("bin", "python"), ("Scripts", "python.exe")):
         _cand = tool_dir.joinpath(".venv", *_rel)
@@ -141,7 +145,7 @@ def _call_tool(tool_name: str, **params) -> dict:
     script = f"import json, sys; sys.path.insert(0, {str(_PROJECT_ROOT)!r}); exec(open({str(tool_file)!r}, encoding='utf-8').read()); print(json.dumps(execute(**{params!r}), default=str, ensure_ascii=False))"
     # encoding/errors 必须显式：工具输出是含中文的 UTF-8 JSON，
     # Windows 下 text=True 默认按 GBK 解码会直接 UnicodeDecodeError
-    proc = _sp.run([py_exe, "-c", script], capture_output=True, text=True,
+    proc = _sp.run([py_exe, "-c", script], stdin=_sp.DEVNULL, capture_output=True, text=True,
                    encoding="utf-8", errors="replace", timeout=30)
     try:
         return json.loads(proc.stdout.strip())

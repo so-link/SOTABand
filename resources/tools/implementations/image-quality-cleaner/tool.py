@@ -96,6 +96,7 @@ def _resolve_path(path: str) -> str:
 
 # === 头部结束，以下由 LLM 生成 ===
 
+from core.resource.tool_files import replace_work_file
 from resources.tools._yolo.datasets import (
     CfgError as _CfgError,
     entry_path as _entry_path,
@@ -299,13 +300,13 @@ def _move_to_excluded(img: Path, lbl, work: Path, rule: str, restore_items: list
     ex_lbl_dir.mkdir(parents=True, exist_ok=True)
 
     dst_img = _unique_dst(ex_img_dir / img.name)
-    os.replace(img, dst_img)
+    replace_work_file(work, img, dst_img)
     rel_img = str(img.relative_to(work)) if img.is_relative_to(work) else img.name
 
     rel_lbl = ""
     if lbl is not None and lbl.is_file():
         dst_lbl = _unique_dst(ex_lbl_dir / f"{dst_img.stem}.txt")
-        os.replace(lbl, dst_lbl)
+        replace_work_file(work, lbl, dst_lbl)
         rel_lbl = str(lbl.relative_to(work)) if lbl.is_relative_to(work) else f"labels/{lbl.name}"
 
     restore_items.append({"stem": dst_img.stem, "from": rel_img, "label_from": rel_lbl,
@@ -551,12 +552,10 @@ def _mode_restore(kwargs) -> dict:
             skipped.append({"stem": item.get("stem"), "reason": "目标位置已被占用"})
             remaining.append(item)
             continue
-        dst_img.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(ex_img, dst_img)
+        replace_work_file(work, ex_img, dst_img)
         if ex_lbl is not None and ex_lbl.is_file():
             dst_lbl = work / rel_lbl
-            dst_lbl.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(ex_lbl, dst_lbl)
+            replace_work_file(work, ex_lbl, dst_lbl)
         restored += 1
 
     _write_json(work / EXCLUDED_DIR / RESTORE_FILE, {"version": 1, "items": remaining})
@@ -592,7 +591,7 @@ def _rewrite_exif(img: Path) -> None:
         except OSError:
             pass
         raise
-    os.replace(tmp, img)
+    replace_work_file(img.parent, tmp, img)
 
 
 def execute(**kwargs) -> dict[str, Any]:

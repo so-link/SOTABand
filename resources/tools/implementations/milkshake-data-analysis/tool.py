@@ -119,8 +119,10 @@ def execute(**kwargs) -> Dict[str, Any]:
             test_rmse = float(np.sqrt(mean_squared_error(y_test, y_test_pred)))
 
             # 保存模型
+            from core.resource.tool_files import ensure_tool_directory
+
             model_dir = "./models"
-            os.makedirs(model_dir, exist_ok=True)
+            ensure_tool_directory(model_dir)
             model_path = os.path.join(model_dir, f"model_{model_type}.pkl")
             joblib.dump(model, model_path)
 

@@ -36,12 +36,12 @@ class Activity:
             task.cancel()
         return task
 
-    def cancel(self, *, mission_id=None, req_id=None):
+    def cancel(self, *, run_id=None, req_id=None):
         matched = []
         for task, ctx in self.tasks.items():
-            if task.done() or (mission_id and ctx.mission.get("mission_id") != mission_id):
+            if task.done() or (run_id and ctx.run.get("run_id") != run_id):
                 continue
-            if req_id and ctx.mission.get("req_id") != req_id:
+            if req_id and ctx.run.get("req_id") != req_id:
                 continue
             ctx.cancel_event.set()
             if not task.cancelling():

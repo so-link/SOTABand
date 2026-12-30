@@ -130,7 +130,7 @@
     },
     {
       "file": "frontend/src/components/center-panel/TaskMonitorView.tsx",
-      "change": "根容器新增 task-monitor-view（PR #29 起为真实任务监控页，替换原占位视图）",
+      "change": "任务监控根容器 task-monitor-view、工具调用 run-operation 与产物 run-artifact",
       "intent": "任务监控页挂载判定与接口到 DOM 对账范围",
       "impact": "仅新增 DOM 属性；无行为变化"
     },

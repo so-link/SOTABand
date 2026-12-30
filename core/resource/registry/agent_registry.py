@@ -24,8 +24,9 @@ import time
 from pathlib import Path
 
 from core.resource import paths
-from core.resource.governance import AgentGovernanceMeta, normalize, visible_entries
+from core.resource.governance import AgentGovernanceMeta, normalize, synced_spec, visible_entries
 from core.resource.json_store import write_json_atomic
+from core.resource.legacy_governance import protect_legacy_write
 from core.resource.registry.registry_base import BaseRegistry
 from core.user_context import (
     VISIBILITY_PRIVATE,
@@ -167,7 +168,10 @@ class AgentRegistry(BaseRegistry):
     async def register(self, resource: dict) -> str:
         agent_id = resource.get("id", f"agent-{int(time.time())}")
         visibility = resource.get("visibility") or VISIBILITY_PUBLIC
-        resource = normalize(resource, AgentGovernanceMeta)
+        if resource.get("contract") is not None and "raw_md" not in resource:
+            resource = {**resource, "raw_md": ""}
+        submitted = resource
+        resource = normalize(submitted, AgentGovernanceMeta)
         entry = {
             "governance": resource["governance"],
             "id": agent_id,
@@ -177,7 +181,7 @@ class AgentRegistry(BaseRegistry):
             "status": "active",
             "spec_path": f"definitions/{agent_id}.md",
             "impl_path": f"implementations/{agent_id}/",
-            "tools": resource.get("required_tools", []),
+            "tools": resource.get("tools", resource.get("required_tools", [])),
             "tags": resource.get("tags", []),
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "health": "healthy",
@@ -189,19 +193,22 @@ class AgentRegistry(BaseRegistry):
         }
 
         # public 落共享根（全员可见），private 落当前用户的私有根
+        if resource.get("contract"):
+            entry["contract"] = resource["contract"]
+        impl_dir = self._get_impl_dir(visibility) / agent_id
         with _WRITE_LOCK:
             data = self._read_scope(visibility)
             # 同名条目（含同层的 status=deleted 删除掩码）一律替换：重新注册
             # 意味着「我要用这个 Agent」，不能保留掩码把它继续藏起来。
+            for prior in data:
+                if prior.get("id") == agent_id and prior.get("status") != DELETED:
+                    previous = protect_legacy_write(prior, AgentGovernanceMeta, impl_dir)
+                    resource = normalize(submitted, AgentGovernanceMeta, previous=previous)
+                    entry["governance"] = resource["governance"]
             data = [e for e in data if e.get("id") != agent_id]
             data.append(entry)
-            self._write_scope(data, visibility)
-
-        # 保存 MD 规范文档——与 registry 条目同根（内置根随仓库分发，运行期不写）
-        if "raw_md" in resource:
-            spec_path = self._get_spec_dir(visibility) / f"{agent_id}.md"
-            spec_path.parent.mkdir(parents=True, exist_ok=True)
-            spec_path.write_text(resource["raw_md"],encoding="utf8")
+            with synced_spec(impl_dir, entry, resource):
+                self._write_scope(data, visibility)
 
         return agent_id
 
@@ -284,19 +291,21 @@ class AgentRegistry(BaseRegistry):
         系统身份（uid=100）的私有根就是系统根，``_read_scope(private)``
         读的正是公共 registry，就地编辑公共 Agent 的结果不变。
         """
-        updates = normalize(updates, AgentGovernanceMeta, partial=True)
+        submitted = updates
+        updates = normalize(submitted, AgentGovernanceMeta, partial=True)
         with _WRITE_LOCK:
-            data = self._read_scope(VISIBILITY_PRIVATE)
-            for e in data:
-                if e["id"] == resource_id:
-                    e.update(updates)
-                    self._write_scope(data, VISIBILITY_PRIVATE)
+            data = self._read_private()
+            entry = next((e for e in data if e["id"] == resource_id), None)
+            if entry is None:
+                entry = next((e for e in self._read() if e["id"] == resource_id), None)
+                if entry is None:
                     return
-            base = next((e for e in self._read() if e["id"] == resource_id), None)
-            if base is None:
-                return  # 资源不存在，不创建空条目
-            forked = dict(base)
-            forked.pop("source", None)  # 派生字段不落盘（命中的根是运行时算出的）
-            forked.update(updates)
-            data.append(forked)
-            self._write_scope(data, VISIBILITY_PRIVATE)
+                entry.pop("source", None)
+                data.append(entry)
+            impl_dir = self._get_impl_dir() / resource_id
+            if "governance" in updates or "raw_md" in updates or "contract" in updates:
+                previous = protect_legacy_write(entry, AgentGovernanceMeta, impl_dir)
+                updates = normalize(submitted, AgentGovernanceMeta, partial=True, previous=previous)
+            with synced_spec(impl_dir, entry, updates):
+                entry.update(updates)
+                self._write_scope(data, VISIBILITY_PRIVATE)

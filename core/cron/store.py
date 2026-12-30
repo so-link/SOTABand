@@ -113,7 +113,7 @@ def create(job: dict[str, Any], uid: str | None = None) -> dict[str, Any]:
                 job.get("timezone") or "Asia/Shanghai",
                 1 if job.get("enabled", True) else 0,
                 job.get("owner") or "",
-                int(job.get("timeout") or 600),
+                int(job.get("timeout") or (0 if job["kind"] == "scheme" else 600)),
                 job.get("misfire") or "skip",
                 job.get("next_run_at"),
                 now,
@@ -233,14 +233,14 @@ def run_start(job_id: str, trigger: str = "schedule", uid: str | None = None) ->
 
 
 def run_finish(run_id: str, status: str, message: str = "", output: Any = None,
-               error: str = "", uid: str | None = None) -> None:
+               error: str = "", uid: str | None = None, *, graph: bool = False) -> None:
     text = ""
     if output is not None:
         try:
             text = json.dumps(output, ensure_ascii=False, default=str)
         except (TypeError, ValueError):
             text = str(output)
-        if len(text) > OUTPUT_MAX_CHARS:
+        if len(text) > OUTPUT_MAX_CHARS and not graph:
             text = text[:OUTPUT_MAX_CHARS] + "…（已截断）"
     with _lock(uid):
         _db(uid).execute(

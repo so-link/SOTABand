@@ -106,16 +106,16 @@ def test_cancel_blocks_confirm():
 
 def test_pending_for_returns_public_view():
     op = _new_op(session="vis")
-    view = confirm.pending_for("vis")
+    view = confirm.pending_for("vis", owner="alice")
     assert view and view["op_id"] == op.op_id
     assert "token" in view and "fingerprint" in view and "expires_at" in view
-    assert confirm.pending_for("other-session") is None
+    assert confirm.pending_for("other-session", owner="alice") is None
 
 
 def test_finish_caches_result_for_idempotency():
     op = _new_op()
     confirm.finish(op.op_id, "executed", result={"dataset_id": "d1"})
-    cached = confirm.cached_result(op.op_id)
+    cached = confirm.cached_result(op.op_id, owner=op.owner, token=op.token)
     assert cached and cached["status"] == "executed"
 
 
@@ -332,7 +332,7 @@ def test_pending_card_requires_audit_receipt(monkeypatch):
             "run_tool", {"tool_id": "any-tool", "params": {"a": 1}},
             owner="alice", session_id="s-strict-card"))
         assert r["status"] == "error" and "审计" in r["error"]
-        assert confirm.pending_for("s-strict-card") is None
+        assert confirm.pending_for("s-strict-card", owner="alice") is None
     finally:
         tool.handler = original_handler
 
@@ -429,3 +429,24 @@ def test_read_path_audit_stays_lenient(monkeypatch):
         assert r["status"] == "ok"
     finally:
         _reg._REGISTRY.pop("strict_demo_read", None)
+
+
+async def test_same_session_separate_pending_and_authenticated_replay():
+    first = _new_op(session="same", owner="alice")
+    other = _new_op(session="same", owner="bob")
+    for op in (first, other):
+        assert gateway.pending_op("same", owner=op.owner)["op_id"] == op.op_id
+    confirm.mark_confirmed(first.op_id, owner=first.owner, token=first.token)
+    confirm.finish(first.op_id, "failed", error="x", detail={"private": 1})
+    for owner, token, fp in [
+        (other.owner, first.token, first.fp),
+        (first.owner, other.token, first.fp),
+        (first.owner, first.token, "different"),
+    ]:
+        receipt = await gateway.confirm_op(first.op_id, owner=owner, token=token, fingerprint=fp)
+        assert receipt["status"] == "error"
+        assert "detail" not in receipt and "result" not in receipt
+    replay = await gateway.confirm_op(first.op_id, owner=first.owner, token=first.token)
+    assert replay["idempotent"] and replay["detail"] == {"private": 1}
+    assert gateway.pending_op("same", owner="bob")["op_id"] == other.op_id
+    confirm.cancel(other.op_id, other.owner)

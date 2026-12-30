@@ -28,6 +28,7 @@ class GenerateCodeRequest(BaseModel):
 class RegisterAgentRequest(BaseModel):
     """注册 Agent"""
 
+    contract: dict | None = None
     governance: AgentGovernanceMeta | None = None
     spec_md: str = Field(alias="specMd")
     code: str = ""

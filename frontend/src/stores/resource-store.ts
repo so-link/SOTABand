@@ -35,6 +35,7 @@ interface ResourceState {
   cachedDatasetForDetail: DataResource | null
   dataResources: DataResource[]
   toolResources: ToolResource[]
+  debugMaxRounds?: number
   modelResources: Resource[]
   agentResources: AgentResource[]
   taskResources: Resource[]
@@ -188,6 +189,7 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
     cachedDatasetForDetail: null,
     dataResources: [],
     toolResources: [],
+    debugMaxRounds: undefined,
     modelResources: [],
     agentResources: [],
     taskResources: [],
@@ -240,8 +242,10 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
     // 工具
     if (toolResult.status === 'fulfilled' && Array.isArray(toolResult.value?.tools)) {
       set({
+        debugMaxRounds: toolResult.value.debug_max_rounds,
         toolResources: toolResult.value.tools.map((t: Record<string, unknown>) => ({
           governance: t.governance as ToolResource['governance'],
+          deploymentRequiresGateway: Boolean(t.deployment_requires_gateway),
           id: t.id as string, name: (t.name as string) || (t.id as string), description: '', type: 'tool' as const,
           category: ((t.type as string) === 'api-wrapper' ? 'model-wrapper' : 'builtin') as ToolResource['category'],
           version: (t.version as string) || '0.1.0', status: 'active' as const, createdAt: (t.created_at as string) || '',
@@ -330,8 +334,9 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
     try {
       const result = await toolApi.list()
       if (Array.isArray(result.tools)) {
-        set({ toolResources: result.tools.map((t: Record<string, unknown>) => ({
+        set({ debugMaxRounds: result.debug_max_rounds, toolResources: result.tools.map((t: Record<string, unknown>) => ({
           governance: t.governance as ToolResource['governance'],
+          deploymentRequiresGateway: Boolean(t.deployment_requires_gateway),
           id: t.id as string, name: (t.name as string) || (t.id as string), description: '', type: 'tool' as const,
           category: ((t.type as string) === 'api-wrapper' ? 'model-wrapper' : 'builtin') as ToolResource['category'],
           version: (t.version as string) || '0.1.0', status: 'active' as const, createdAt: (t.created_at as string) || '',

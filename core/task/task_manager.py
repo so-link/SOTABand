@@ -192,7 +192,10 @@ class TaskManager:
                 cwd=str(Path(__file__).resolve().parents[2]),
                 env=_worker_env(owner_id),
                 creationflags=creationflags,
-                close_fds=os.name != "nt",
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
             )
         except OSError as exc:
             self._update(task_id, {
@@ -251,7 +254,7 @@ class TaskManager:
                 if os.name == "nt":
                     target = worker_pid or command_pid
                     subprocess.run(["taskkill", "/PID", str(target), "/T", "/F"], check=False,
-                                   capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                   stdin=subprocess.DEVNULL, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 else:
                     if command_pid:
                         os.killpg(int(command_pid), 15)

@@ -1,24 +1,30 @@
 import { create } from 'zustand'
 import { schemeApi } from '@/services/api/scheme'
-import { newScheme, type SchemeRow, type TaskScheme, type Validation } from '@/types/scheme'
+import {
+  newScheme,
+  type DeploymentView,
+  type SchemeRow,
+  type AnyScheme,
+  type Validation,
+} from '@/types/scheme'
 
 type Command = 'save' | 'validate' | 'delete'
 interface SchemeState {
   rows: SchemeRow[]
   capabilities: string[]
-  draft: TaskScheme | null
+  deployment: DeploymentView | null
+  draft: AnyScheme | null
   creating: boolean
   dirty: boolean
   busy: boolean
   report: Validation | null
   error: string
   notice: string
-  cooldownDraft: string | null
   revision: number
   load: () => Promise<void>
   open: (id: string) => Promise<void>
   begin: (copy: boolean) => void
-  edit: (patch: Partial<TaskScheme>) => void
+  edit: (patch: Partial<AnyScheme>) => void
   run: (command: Command) => Promise<void>
   toggleRow: (row: Pick<SchemeRow, 'scheme_id' | 'enabled'>) => Promise<void>
   reset: () => void
@@ -26,6 +32,7 @@ interface SchemeState {
 const empty = {
   rows: [],
   capabilities: [],
+  deployment: null,
   draft: null,
   creating: false,
   dirty: false,
@@ -34,7 +41,6 @@ const empty = {
   error: '',
   notice: '',
   revision: 0,
-  cooldownDraft: null,
 }
 export const useSchemeStore = create<SchemeState>((set, get) => {
   let seq = 0
@@ -51,11 +57,10 @@ export const useSchemeStore = create<SchemeState>((set, get) => {
       if (key === seq) set({ busy: false })
     }
   }
-  const select = (draft: TaskScheme | null, rows: SchemeRow[]) => ({
+  const select = (draft: AnyScheme | null, rows: SchemeRow[]) => ({
     draft,
     dirty: false,
     creating: false,
-    cooldownDraft: null,
     revision: get().revision + 1,
     report: rows.find((r) => r.scheme_id === draft?.scheme_id)?.validation ?? null,
   })
@@ -67,11 +72,11 @@ export const useSchemeStore = create<SchemeState>((set, get) => {
     },
     load: () =>
       perform(async () => {
-        const { schemes: rows, capabilities } = await schemeApi.list()
+        const { schemes: rows, ...environment } = await schemeApi.list()
         const draft = get().draft
-        if (draft && get().dirty) return { rows, capabilities }
+        if (draft && get().dirty) return { rows, ...environment, report: null }
         const id = rows.find((s) => s.scheme_id === draft?.scheme_id)?.scheme_id ?? rows[0]?.scheme_id
-        return { rows, capabilities, ...select(id ? await schemeApi.get(id) : null, rows) }
+        return { rows, ...environment, ...select(id ? await schemeApi.get(id) : null, rows) }
       }),
     open: (id) => perform(async () => select(await schemeApi.get(id), get().rows)),
     begin: (copy) => {
@@ -84,16 +89,16 @@ export const useSchemeStore = create<SchemeState>((set, get) => {
     },
     edit: (patch) => {
       const draft = get().draft
-      if (draft) set({ draft: { ...draft, ...patch }, dirty: true, report: null, notice: '', error: '' })
+      if (draft) set({ draft: { ...draft, ...patch } as AnyScheme, dirty: true, report: null, notice: '', error: '' })
     },
     toggleRow: (row) =>
       perform(async () => {
         if (get().dirty) throw new Error('请先保存修改')
         const next = await schemeApi.enable(row.scheme_id, !row.enabled)
-        const { schemes: rows, capabilities } = await schemeApi.list()
+        const { schemes: rows, ...environment } = await schemeApi.list()
         return {
           rows,
-          capabilities,
+          ...environment,
           ...select(next, rows),
           notice: next.enabled ? '方案已启用' : '方案已停用',
         }
@@ -105,13 +110,13 @@ export const useSchemeStore = create<SchemeState>((set, get) => {
         const id = draft.scheme_id
         if (!/^[\p{L}\p{N}_-]+$/u.test(id)) throw new Error('方案 ID 仅可使用文字、数字、下划线或短横线')
         if (command === 'validate') return { report: await schemeApi.validate(draft) }
-        let next: TaskScheme | null = null
+        let next: AnyScheme | null = null
         if (command === 'delete') await schemeApi.remove(id)
         else next = await schemeApi.save(draft, creating)
-        const { schemes: rows, capabilities } = await schemeApi.list()
+        const { schemes: rows, ...environment } = await schemeApi.list()
         if (!next && rows.length) next = await schemeApi.get(rows[0].scheme_id)
         const notice = command === 'delete' ? '方案已删除' : '方案已保存'
-        return { rows, capabilities, ...select(next, rows), notice }
+        return { rows, ...environment, ...select(next, rows), notice }
       }),
   }
 })

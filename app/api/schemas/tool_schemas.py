@@ -2,7 +2,7 @@
 
 from pydantic import BaseModel, Field
 
-from core.resource.governance import ToolGovernanceMeta
+from core.resource.governance import ToolGovernancePatch
 
 
 class GenerateToolSpecRequest(BaseModel):
@@ -52,7 +52,8 @@ class GenerateToolCodeRequest(BaseModel):
 
 class RegisterToolRequest(BaseModel):
     """注册工具"""
-    governance: ToolGovernanceMeta | None = None
+    contract: dict | None = None
+    governance: ToolGovernancePatch | None = None
     spec_md: str = Field(alias="specMd")
     code: str = ""
     tool_id: str = Field(alias="toolId")
@@ -88,4 +89,5 @@ class ModifyAndDebugRequest(BaseModel):
 
 class ExecuteToolRequest(BaseModel):
     """调用工具"""
+    entry_port: str | None = None
     params: dict = Field(default_factory=dict)

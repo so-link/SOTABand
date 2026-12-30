@@ -18,6 +18,7 @@ import shutil
 from pathlib import Path
 
 from core.resource import paths
+from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta, normalize, spec_text
 from core.user_paths import SYSTEM_UID, current_uid
 
 # 复制/哈希时排除的目录：虚拟环境、缓存与**运行时元数据**不属于资源内容。
@@ -229,6 +230,16 @@ def compare_line(space: str, resource_id: str) -> dict:
     return {"base_available": base_available, "files": files}
 
 
+def spec_patch(space: str, resource_id: str, *, root: Path | None = None,
+               previous: dict | None = None) -> dict:
+    """Rebuild the V2 index from the canonical document, including contract removal."""
+    md = spec_text(_impl_dir(root or paths.private_root(), space, resource_id))
+    if md is None or ("contract" not in md and not (previous or {}).get("contract")):
+        return {}
+    model = AgentGovernanceMeta if space == "agents" else ToolGovernanceMeta
+    return normalize({"raw_md": md}, model, partial=True)
+
+
 def sync_files(space: str, resource_id: str, rels: list[str],
                force: bool = False) -> dict:
     """把上游指定文件同步到私有副本。
@@ -252,6 +263,26 @@ def sync_files(space: str, resource_id: str, rels: list[str],
     loc_root = paths.private_root()
 
     report: dict = {"synced": [], "skipped": [], "conflicts": []}
+    # A V2 spec is one logical file. Resolve either path against the editor
+    # source, then update both copies and their fork bases together.
+    definition = f"{space}/definitions/{resource_id}.md"
+    runtime = f"{space}/implementations/{resource_id}/spec.md"
+    pair = (definition, runtime)
+    master = definition if definition in ups else runtime
+    paired = False
+    if any(r in pair and r in ups for r in rels):
+        upstream = spec_patch(space, resource_id, root=up_root)
+        paired = bool(upstream.get("contract") or spec_patch(space, resource_id).get("contract"))
+        if paired:
+            rels = [r for r in rels if r not in pair] + [master]
+            for other in pair:
+                if other == master or force:
+                    continue
+                local = _sha(loc_root / other)
+                if local not in (None, _sha(bases.get(other)), _sha(ups[master])):
+                    report["conflicts"].append({"path": other, "reason": "local_modified"})
+                    rels.remove(master)
+
     for rel in rels:
         if not isinstance(rel, str) or rel not in ups:
             report["skipped"].append({"path": str(rel), "reason": "not_in_upstream"})
@@ -284,13 +315,15 @@ def sync_files(space: str, resource_id: str, rels: list[str],
             report["conflicts"].append({"path": rel, "reason": "local_modified"})
             continue
 
-        l.parent.mkdir(parents=True, exist_ok=True)
-        l.write_bytes(u.read_bytes())
-        # 基准跟着更新：下次对比以这次同步到的上游内容为准
-        bp = base_root / _strip_space(rel, space)
-        bp.parent.mkdir(parents=True, exist_ok=True)
-        bp.write_bytes(u.read_bytes())
-        report["synced"].append(rel)
+        content = u.read_bytes()
+        for target in pair if paired and rel == master else (rel,):
+            dest = loc_root / target
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+            bp = base_root / _strip_space(target, space)
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            bp.write_bytes(content)
+            report["synced"].append(target)
 
     report["base_available"] = bool(bases)
     return report
