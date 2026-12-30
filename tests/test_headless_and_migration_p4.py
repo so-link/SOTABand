@@ -548,3 +548,68 @@ async def test_scheduled_graph_result_and_stop(workbench_client, stop):
             assert final["result"]["text"] == "中文" * 5000
     finally:
         await scheduler.shutdown()
+
+
+@pytest.mark.parametrize("retry", ["never", "before_dispatch"])
+def test_v1_sparse_governance_round_trip(homes, retry):
+    from core.resource.legacy_governance import execution_meta
+
+    data = package("tool", {}, "registry")
+    del data["registry_entry.json"]["contract"]
+    md = ("---\r\ngovernance:\r\n  side_effect: non_idempotent\r\n"
+          f"  retry_policy: {retry}\r\n---\r\n原始正文").encode("utf-8-sig")
+    data["definitions/sample.md"] = md
+    tool_bundle.import_tool(bundle_bytes=archive(data))
+    original = execution_meta("tool", "sample")
+    assert original.side_effect == "non_idempotent" and original.retry_policy == "never"
+    payload, _, _ = tool_bundle.build_bundle_bytes("sample")
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        assert zf.read("definitions/sample.md") == md
+        assert json.loads(zf.read("registry_entry.json"))["governance"] == {
+            "side_effect": "non_idempotent", "retry_policy": retry,
+        }
+    result = tool_bundle.import_tool(bundle_bytes=payload, overwrite=True)
+    assert Path(result["def_path"]).read_bytes() == md
+    assert execution_meta("tool", "sample") == original
+
+
+@pytest.mark.parametrize("kind", ["tool", "agent"])
+def test_v2_legacy_governance_and_conflicts_before_backup(homes, kind):
+    load = tool_bundle.import_tool if kind == "tool" else agent_bundle.import_agent
+    data = package(kind, PORTS if kind == "tool" else VAL, "registry")
+    if kind == "tool":
+        old, field, expected = "retryable: true", "retry_policy", "never"
+    else:
+        old, field, expected = "state_isolation: per_mission", "state_isolation", "per_run"
+    data["definitions/sample.md"] = f"---\ngovernance: {{{old}}}\n---\n正文"
+    load(bundle_bytes=archive(data))
+    row = synced(homes / "1001", kind, "sample")
+    assert row["governance"][field] == expected
+    data["implementations/sample/spec.md"] = "---\ngovernance: {trust_level: standard}\n---\n"
+    data["registry_entry.json"]["governance"] = {"trust_level": "trusted_boundary"}
+    with pytest.raises(ValueError, match="治理声明冲突"):
+        load(bundle_bytes=archive(data), overwrite=True)
+    assert not list(homes.rglob("*.bak.*"))
+    assert synced(homes / "1001", kind, "sample") == row
+
+
+@pytest.mark.parametrize("kind", ["agent", "tool"])
+@pytest.mark.parametrize("path", ["aux.txt", "sub//file", " sub", "SPEC.md", "invalid.py"])
+def test_bad_member_rejected_before_install(homes, kind, path):
+    load = tool_bundle.import_tool if kind == "tool" else agent_bundle.import_agent
+    data = package(kind, PORTS if kind == "tool" else VAL, "registry")
+    data[f"implementations/sample/{path}"] = b"\xff"
+    with pytest.raises(ValueError):
+        load(bundle_bytes=archive(data))
+    assert not list(homes.rglob("sample"))
+
+
+@pytest.mark.parametrize("kind", ["agent", "tool"])
+def test_invalid_source_on_export(homes, kind):
+    load = tool_bundle.import_tool if kind == "tool" else agent_bundle.import_agent
+    dump = tool_bundle.build_bundle_bytes if kind == "tool" else agent_bundle.build_bundle_bytes
+    data = package(kind, PORTS if kind == "tool" else VAL, "registry")
+    result = load(bundle_bytes=archive(data))
+    (Path(result["impl_dir"]) / "other.py").write_bytes(b"\xff")
+    with pytest.raises(ValueError, match="other.py.*UTF-8"):
+        dump("sample")

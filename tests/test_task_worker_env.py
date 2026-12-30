@@ -201,3 +201,19 @@ def test_uv_env_reads_cache_dir_from_dotenv(tmp_path, monkeypatch):
     # 宿主显式设置优先，不覆盖
     monkeypatch.setenv("UV_CACHE_DIR", "/custom/cache")
     assert deps.uv_env()["UV_CACHE_DIR"] == "/custom/cache"
+
+
+def test_cache_priority_and_windows_literals(tmp_path):
+    from core.resource.deps import resolve_cache_env
+
+    config = tmp_path / ".env"
+    config.write_text(
+        'UV_CACHE_DIR="D:\\cache # 1" # 注释\nPIP_CACHE_DIR=win#cache  # 注释\n',
+        encoding="utf-8-sig",
+    )
+    assert resolve_cache_env({}, config) == {
+        "UV_CACHE_DIR": r"D:\cache # 1", "PIP_CACHE_DIR": "win#cache",
+    }
+    host = {"UV_CACHE_DIR": "a", "PIP_CACHE_DIR": "b"}
+    assert resolve_cache_env(host, config) == host
+    assert resolve_cache_env({"UV_CACHE_DIR": "host"}, config)["PIP_CACHE_DIR"] == "win#cache"

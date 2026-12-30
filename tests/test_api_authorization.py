@@ -208,7 +208,8 @@ def test_chat_send_ignores_client_user_id(client, tokens, monkeypatch):
 
     captured: dict = {}
 
-    async def fake_execute_stream(agent_id, params=None, context=None, timeout=None):
+    async def fake_execute_stream(agent_id, params=None, context=None, timeout=None, *, chat_entry=False):
+        assert chat_entry is True
         captured["context"] = context
         yield {"event": "done", "data": {"messageId": "m1"}}
 
@@ -623,7 +624,8 @@ def test_chat_send_rejects_file_path_outside_user_home(client, tokens, monkeypat
     """附件 filePath 指向他人/系统目录 → 400；目录内路径与 file_id 放行。"""
     import app.api.routes.chat_routes as cr
 
-    async def fake_execute_stream(agent_id, params=None, context=None, timeout=None):
+    async def fake_execute_stream(agent_id, params=None, context=None, timeout=None, *, chat_entry=False):
+        assert chat_entry is True
         yield {"event": "done", "data": {"messageId": "m1"}}
 
     monkeypatch.setattr(cr.agent_factory, "is_running", lambda _aid: True)

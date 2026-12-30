@@ -322,7 +322,8 @@ def test_confirm_history_pairing_placeholder_logic():
 
 # ── 1. 统一确认门（预匹配路径不再直执行） ─────────────────────
 
-def test_direct_match_requires_confirmation(monkeypatch):
+@pytest.mark.parametrize("arguments", [{"city": "广州"}, {}])
+def test_direct_match_requires_confirmation(monkeypatch, arguments):
     """预匹配唯一候选 + 参数齐全 → 不直接执行，先发确认卡并登记 pending。"""
     agent = _bare_agent()
     audited = []
@@ -351,8 +352,11 @@ def test_direct_match_requires_confirmation(monkeypatch):
         return []
     monkeypatch.setattr(agent, "_check_missing_params", fake_check)
 
+    extracted = []
+
     async def fake_extract(q, tid, paths, mode=None):
-        return {"city": "广州"}
+        extracted.append(q)
+        return dict(arguments)
     monkeypatch.setattr(agent, "_extract_params", fake_extract)
 
     executed = []
@@ -380,7 +384,7 @@ def test_direct_match_requires_confirmation(monkeypatch):
     entry = agent._pending_confirm["0", "s1"]
     assert entry["kind"] == "workspace-exec"
     assert entry["op_id"]
-    assert entry["arguments"] == {"city": "广州"}
+    assert entry["arguments"] == arguments
     assert entry["expires_at"] > time.time()
 
     # —— 第二轮：模糊回复不触发执行 ——
@@ -413,7 +417,8 @@ def test_direct_match_requires_confirmation(monkeypatch):
     assert executed and executed[-1]["id"] == "t-weather"
     # 确认门放行后经网关执行（confirmed=True 让网关跳过二次确认）
     assert executed[-1]["confirmed"] is True
-    assert executed[-1]["params"] == {"city": "广州"}
+    assert executed[-1]["params"] == arguments
+    assert len(extracted) == 1
     assert ("0", "s1") not in agent._pending_confirm
 
     statuses = [a["status"] for a in audited]
@@ -1309,3 +1314,11 @@ def test_long_topic_abandon_clears_paired_request_against_late_receipt(monkeypat
         content="（平台操作回执）", kind="platform_receipt",
         receipt={"tool": "start_agent", "status": "ok", "summary": "启动天气Agent", "result": {}}))
     assert dispatched == [], f"已放弃的旧提问被迟到回执重派给 Agent：{dispatched}"
+
+
+@pytest.mark.parametrize("value", [True, False])
+async def test_model_cannot_set_confirmation(value):
+    agent = _bare_agent(bus=object())
+    call = {"name": "run_tool", "arguments": {"tool_id": "t", "confirmed": value}}
+    result = await agent._run_platform_tool(call, types.SimpleNamespace(), ("0", "s"))
+    assert result["status"] == "error" and "confirmed" in result["error"]

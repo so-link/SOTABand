@@ -429,3 +429,24 @@ def test_read_path_audit_stays_lenient(monkeypatch):
         assert r["status"] == "ok"
     finally:
         _reg._REGISTRY.pop("strict_demo_read", None)
+
+
+async def test_same_session_separate_pending_and_authenticated_replay():
+    first = _new_op(session="same", owner="alice")
+    other = _new_op(session="same", owner="bob")
+    for op in (first, other):
+        assert gateway.pending_op("same", owner=op.owner)["op_id"] == op.op_id
+    confirm.mark_confirmed(first.op_id, owner=first.owner, token=first.token)
+    confirm.finish(first.op_id, "failed", error="x", detail={"private": 1})
+    for owner, token, fp in [
+        (other.owner, first.token, first.fp),
+        (first.owner, other.token, first.fp),
+        (first.owner, first.token, "different"),
+    ]:
+        receipt = await gateway.confirm_op(first.op_id, owner=owner, token=token, fingerprint=fp)
+        assert receipt["status"] == "error"
+        assert "detail" not in receipt and "result" not in receipt
+    replay = await gateway.confirm_op(first.op_id, owner=first.owner, token=first.token)
+    assert replay["idempotent"] and replay["detail"] == {"private": 1}
+    assert gateway.pending_op("same", owner="bob")["op_id"] == other.op_id
+    confirm.cancel(other.op_id, other.owner)

@@ -118,3 +118,14 @@ def test_export_plain_or_comment_tool_has_no_shared_libs_warning(tmp_path, monke
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
     assert manifest["shared_libs"] == []
+
+
+def test_mixed_package_and_submodule_imports():
+    from core.migration.tool_bundle import _extract_shared_libs
+
+    code = "from resources.tools import _yolo as y\nimport resources.tools._yolo.datasets"
+    assert _extract_shared_libs(code) == {("_yolo", None), ("_yolo", "datasets")}
+    assert not _extract_shared_libs("from .resources.tools import _missing")
+    _check_shared_libs(code, "tool.py")
+    with pytest.raises(ValueError, match="共享库"):
+        _check_shared_libs("from resources.tools import _missing as m", "tool.py")

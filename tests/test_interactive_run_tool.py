@@ -152,3 +152,15 @@ async def test_execute_and_reply_passes_params_without_tool_specific_injection()
     assert seen["params"] == {"action": "stop"}
     assert "progress_token" not in seen["params"]
     assert all("tool" not in s and "run" not in s for s in steps)
+
+
+async def test_base_agent_pending_card_and_user_isolation():
+    op = {"op_id": "p", "summary": "确认"}
+    bus = _Bus(receipt={"status": "pending", "confirm": op})
+    agent = _agent(bus=bus)
+    other = AgentContext(agent_id=CTX.agent_id, session_id=CTX.session_id, user_id="other")
+    assert agent._session(CTX) is not agent._session(other)
+    events = [ev async for ev in agent._execute_and_reply(CTX, {"id": "t"}, {}, agent._session(CTX))]
+    assert events[-1]["data"]["type"] == "platform-confirm"
+    assert events[-1]["data"]["data"] == op
+    assert len(bus.calls) == 1 and "confirmed" not in bus.calls[0]["args"]
