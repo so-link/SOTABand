@@ -208,7 +208,7 @@ class AgentBusClient:
         fut = loop.create_future()
         self._pending[req] = fut
         sent = await self._send(make_frame(
-            "o", "platform_call", req=req, tool=tool, args=args or {},
+            "o", "platform_call", req=req, run=self._run(), tool=tool, args=args or {},
             session_id=session_id, user_id=user_id, src=self.agent_id))
         if not sent:
             self._pending.pop(req, None)
@@ -250,7 +250,7 @@ class AgentBusClient:
         from core.user_paths import current_uid
 
         return await self._send(make_frame(
-            "o", FRAME_WORKSPACE_AUDIT, session_id=session_id,
+            "o", FRAME_WORKSPACE_AUDIT, run=self._run(), session_id=session_id,
             op_id=op_id,
             owner=current_uid(),
             tool=tool, args=args or {}, risk=risk,
@@ -272,6 +272,7 @@ class AgentBusClient:
             fut.set_result({
                 "ok": bool(frame.get("ok")),
                 "result": frame.get("result"),
+                **({"confirm": frame["confirm"]} if "confirm" in frame else {}),
                 "error": frame.get("error"),
             })
 

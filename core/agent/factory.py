@@ -149,6 +149,9 @@ class AgentInstanceRecord:
     routes: dict[asyncio.Task, dict] = field(default_factory=dict)
     service_routes: set[asyncio.Task] = field(default_factory=set)
     caller_uids: dict[str, str] = field(default_factory=dict)
+    caller_sessions: dict[str, str] = field(default_factory=dict)
+    execute_session: str = ""
+    chat_entry: bool = False
     subscriptions: set[str] = field(default_factory=set)
     # 每个控制请求有独立的应答通道，绝不与普通事件争抢或共用丢弃策略。
     controls: dict[str, asyncio.Queue] = field(default_factory=dict)
@@ -338,6 +341,10 @@ class AgentFactory:
     async def _route_frame(self, src: str, frame: dict):
         rec = self._instances.get(src)
         kind, req = frame.get("type"), frame.get("req")
+        if kind in ("platform_call", "workspace_audit") and rec and (rec.graph_node or rec.node_handlers):
+            if kind == "platform_call":
+                await self._platform_error(rec, req, "V2_BUS_DISABLED")
+            return
         if (rec and kind in ("bus_subscribe", "bus_publish", "agent_call")
                 and (rec.graph_node or (frame.get("run") or {}).get("req_id") in rec.node_handlers)):
             if kind == "agent_call":
@@ -384,8 +391,8 @@ class AgentFactory:
                 ))
             else:
                 self._launch_route(rec, self._runtime_call(rec, frame), frame, service=True)
-        elif kind == "platform_call":
-            self._launch_route(rec, self._handle_platform_call(src, frame), frame)
+        elif kind == "platform_call" and rec:
+            self._launch_route(rec, self._handle_platform_call(src, frame, rec), frame)
         elif kind == "api_denied" and rec and self._api_denial_handler:
             self._api_denial_handler(rec.agent_id, frame)
         elif kind == "workspace_audit" and not is_onboard_mode():
@@ -432,27 +439,50 @@ class AgentFactory:
         if self._current(rec):
             await self._deliver(rec.instance_id, response)
 
-    def _handle_workspace_audit(self, frame: dict, src: str = ""):
-        """把子进程的工作空间工具生命周期事件写入审计表（chat_ops）。
+    def _platform_identity(self, rec, frame):
+        """主进程登记的 (用户, 会话, 是否为聊天入口)。RPC 与直接执行不能借用彼此的身份。"""
+        if (not rec or not self._current(rec) or rec.state != "ready"
+                or rec.proc.returncode is not None or rec.graph_node or rec.node_handlers):
+            return None
+        run = frame.get("run")
+        parent = run.get("req_id") if isinstance(run, dict) else None
+        if not isinstance(parent, str) or not parent:
+            return None
+        if parent in rec.caller_uids:
+            uid = rec.caller_uids[parent]
+            session = rec.caller_sessions.get(parent)
+            if uid and session and parent != rec.execute_req:
+                return uid, session, False
+        elif parent == rec.execute_req:
+            uid = self._exec_uid.get(rec.instance_id)
+            if uid and rec.execute_session:
+                return uid, rec.execute_session, rec.chat_entry
+        return None
 
-        审计唯一入口在主进程（core.chat_control.audit 模块注释）。审计归属
-        以主进程登记表（execute 投递时写入的本轮 user_id）为准——帧内
-        owner 字段经子进程可写的 stdout 通道传回，不可信，仅作为无登记
-        记录时的回退。归属不符不丢事件：照常落库并在 error 标注伪造嫌疑，
-        审计的可追溯性优先于拦截。
-        """
+    async def _platform_error(self, rec, req, error):
+        from core.agent.protocol import FRAME_PLATFORM_CALL_RESPONSE
+
+        if self._current(rec):
+            await self._deliver(rec.instance_id, make_frame(
+                "i", FRAME_PLATFORM_CALL_RESPONSE, req=req, result={"status": "error", "error": error}))
+
+    def _handle_workspace_audit(self, frame: dict, src: str = ""):
+        """按活动轮次归属审计，标注与主进程身份不符的自报字段。"""
+        identity = self._platform_identity(self._instances.get(src), frame)
+        if not identity or is_onboard_mode():
+            return
+        bound, session_id, _ = identity
         try:
             from core.chat_control import audit
             claimed = str(frame.get("owner") or "default")
-            bound = self._exec_uid.get(src) if src else None
-            owner = bound or claimed
+            owner = bound
             forged = ""
             if bound and claimed and claimed != bound:
                 forged = f"[身份告警] 帧内 owner={claimed} 与执行身份 {bound} 不符（疑似伪造）"
                 print(f"[agent_factory] workspace_audit {forged}")
             audit.record(
                 op_id=str(frame.get("op_id") or ""),
-                session_id=str(frame.get("session_id") or "default"),
+                session_id=session_id,
                 owner=owner,
                 tool=str(frame.get("tool") or ""),
                 args=frame.get("args") or {},
@@ -466,7 +496,7 @@ class AgentFactory:
         except Exception:
             logger.exception("workspace_audit 落库失败")
 
-    async def _handle_platform_call(self, src: str, frame: dict):
+    async def _handle_platform_call(self, src: str, frame: dict, source=None):
         """把子进程的 platform_call 帧交给 core.chat_control 网关并回执结果。
 
         身份以主进程登记表（execute 投递时写入的本轮 user_id）为准，由
@@ -476,15 +506,20 @@ class AgentFactory:
         """
         from core.agent.protocol import FRAME_PLATFORM_CALL_RESPONSE, make_frame
         req = frame.get("req")
-        source = self._instances.get(src)
-        if is_onboard_mode():
-            await self._deliver(src, make_frame("i", FRAME_PLATFORM_CALL_RESPONSE, req=req,
-                                result={"status": "error", "error": "onboard 禁止平台操作"}))
+        source = source or self._instances.get(src)
+        if not source or source.instance_id != src or not self._current(source):
             return
+        if is_onboard_mode():
+            return await self._platform_error(source, req, "onboard 禁止平台操作")
+        if source.graph_node or source.node_handlers:
+            return await self._platform_error(source, req, "V2_BUS_DISABLED")
+        identity = self._platform_identity(source, frame)
+        if not identity:
+            return await self._platform_error(source, req, "缺少有效的执行轮次身份")
+        bound, session_id, chat_entry = identity
         try:
             from core.chat_control import gateway
             claimed = str(frame.get("user_id") or "").strip()
-            bound = self._exec_uid.get(src)
             # 身份交叉校验与下面计算 owner 的规则对普通 platform_call 与 cancel_op 完全一致
             if bound and claimed and claimed not in gateway.PLACEHOLDER_IDENTITIES and claimed != bound:
                 print(f"[agent_factory] platform_call 身份伪造: {src} 自报 uid={claimed}，"
@@ -492,7 +527,7 @@ class AgentFactory:
                 result = {"status": "error", "tool": frame.get("tool"),
                           "error": "平台调用身份与当前执行轮次不符，已拒绝"}
             else:
-                owner = bound if bound else gateway.resolve_owner(claimed)
+                owner = bound
                 if frame.get("action") == "cancel_op":
                     # 会话内取消待办时联动取消网关 pending 单：owner 用上一步校验后的执行身份，
                     # gateway.cancel_op 内部再核 op.owner，跨用户取消会被网关拒绝。
@@ -503,14 +538,14 @@ class AgentFactory:
                     result = await gateway.platform_call(
                         str(frame.get("tool", "")), frame.get("args") or {},
                         owner=owner,
-                        session_id=str(frame.get("session_id") or "default"),
-                        allow_pre_confirmed=True,
+                        session_id=session_id,
+                        allow_pre_confirmed=chat_entry and frame.get("tool") == "run_tool",
                     )
         except Exception as e:
             logger.debug("platform_call failed", exc_info=True)
             result = {"status": "error", "tool": frame.get("tool"),
                       "error": f"网关异常: {type(e).__name__}: {e}"}
-        if source and not self._current(source):
+        if self._platform_identity(source, frame) != identity:
             return
         await self._deliver(src, make_frame(
             "i", FRAME_PLATFORM_CALL_RESPONSE, req=req, result=result))
@@ -591,17 +626,27 @@ class AgentFactory:
 
     async def _proxy_call(self, src: str, frame: dict, source=None):
         to = str(frame.get("to", ""))
+        if not source or not self._current(source):
+            return
         if to == src:
             result = {"ok": False, "error": "不能调用自身"}
         else:
-            uid = self._exec_uid.get(src) or frame.get("user_id")
-            if source:
-                parent = (frame.get("run") or {}).get("req_id")
-                uid = source.caller_uids.get(parent) or self._exec_uid.get(src) or source.owner_uid
+            identity = self._platform_identity(source, frame)
+            uid = identity[0] if identity else source.owner_uid
             result = await self.call_agent(src, to, frame.get("method"), frame.get("params"),
                                            frame.get("timeout") or 60, uid,
                                            run=frame.get("run"), source=source)
-        if not source or self._current(source):
+            payload = result.get("result")
+            if identity and identity[2] and isinstance(payload, dict) and "pending_op_id" in payload:
+                from core.chat_control import gateway
+
+                pending = gateway.pending_op(identity[1], owner=identity[0])
+                if (self._platform_identity(source, frame) == identity and pending
+                        and pending["op_id"] == payload["pending_op_id"]):
+                    result = {"ok": True, "confirm": pending}
+                else:
+                    result = {"ok": False, "error": "委派操作的确认已失效"}
+        if self._current(source):
             await self._deliver(src, make_frame("i", "agent_call_response", frame.get("req"), **result))
 
     async def call_agent(self, from_agent: str, to: str, method: str,
@@ -628,6 +673,10 @@ class AgentFactory:
                          user_id=current_uid() if is_onboard_mode() else caller_uid,
                          run=env, to=to)
         fwd["from"] = env["caller_agent_id"]
+        parent_identity = self._platform_identity(source, {"run": run})
+        session_id = parent_identity[1] if parent_identity else f"rpc:{from_agent}"
+        if parent_identity:
+            fwd["context"] = {"session_id": session_id}
         fut = asyncio.get_running_loop().create_future()
         self._bus_pending[req] = target, fut
         waiting = {"run": env}
@@ -649,7 +698,13 @@ class AgentFactory:
                     if not self._current(target):
                         return {"ok": False, "error": "目标已退出"}
                     target.queued.pop(req, None)
-                    target.caller_uids[env["req_id"]] = fwd["user_id"] or "0"
+                    if env["req_id"] in target.caller_uids or env["req_id"] == target.execute_req:
+                        return {"ok": False, "error": "重复的执行请求"}
+                    if parent_identity and self._platform_identity(source, {"run": run}) != parent_identity:
+                        return {"ok": False, "error": "调用轮次已失效"}
+                    if fwd["user_id"] and (not source or parent_identity):
+                        target.caller_uids[env["req_id"]] = str(fwd["user_id"])
+                        target.caller_sessions[env["req_id"]] = session_id
                 dispatched = True
                 if not await self._deliver(to, fwd):
                     return {"ok": False, "error": f"目标 Agent '{to}' 通道不可用"}
@@ -673,6 +728,7 @@ class AgentFactory:
                 target.queued.pop(req, None)
                 if dispatched:
                     target.caller_uids.pop(env["req_id"], None)
+                    target.caller_sessions.pop(env["req_id"], None)
             self._bus_pending.pop(req, None)
 
     async def bus_publish(self, channel: str, message: dict | None = None,
@@ -1371,8 +1427,9 @@ class AgentFactory:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
+        rec = self._instances.get(agent_id)
         task = loop.create_task(
-            self._interrupt_round_impl(agent_id, reason, restart, force, self._instances.get(agent_id)))
+            self._interrupt_round_impl(agent_id, reason, restart, force, rec, rec.execute_req if rec else None))
         self._interrupt_tasks[agent_id] = task
         return task
 
@@ -1452,14 +1509,14 @@ class AgentFactory:
             return {"agent_id": agent_id, "ok": False, "mode": "error",
                     "reason": str(e)}
 
-    async def _interrupt_round_impl(self, agent_id, reason, restart, force, rec):
+    async def _interrupt_round_impl(self, agent_id, reason, restart, force, rec, execute_req):
         try:
             if not rec or not self._current(rec):
                 return {"agent_id": agent_id, "ok": True, "mode": "not_running"}
             if not force:
                 try:
                     ack = await self.cancel_scope(
-                        agent_id, req_id=rec.execute_req, timeout=max(1, _runtime_limit("AGENT_CANCEL_GRACE", 10)))
+                        agent_id, req_id=execute_req, expected=rec, timeout=max(1, _runtime_limit("AGENT_CANCEL_GRACE", 10)))
                     if ack.get("stage") == "stopped":
                         return {"agent_id": agent_id, "ok": True, "mode": "cancel", "reason": reason}
                 except TimeoutError:
@@ -1493,6 +1550,7 @@ class AgentFactory:
         params: dict | None = None,
         context: dict | None = None,
         timeout: float = 120,
+        *, chat_entry: bool = False,
     ) -> AsyncGenerator[dict, None]:
         """向 Agent 子进程发送任务（支持任意参数），流式读取响应。
 
@@ -1543,7 +1601,16 @@ class AgentFactory:
             if is_onboard_mode():
                 ctx["user_id"] = current_uid()
             ctx["run"] = dict(ctx.get("run") or {})
-            rec.execute_req = ctx["run"].setdefault("req_id", self._next_req())
+            expected_path = PROJECT_ROOT / "resources/agents/implementations/interactive_agent/agent.py"
+            if chat_entry and (is_onboard_mode() or rec.agent_id != "interactive-agent"
+                               or rec.instance_id != rec.agent_id
+                               or (PROJECT_ROOT / rec.impl_path / "agent.py").resolve() != expected_path):
+                yield {"event": "error", "data": {"message": "默认交互 Agent 实现不匹配"}}
+                return
+            execute_req = ctx["run"].setdefault("req_id", self._next_req())
+            rec.execute_req = execute_req
+            rec.execute_session = str(ctx.get("session_id") or "default")
+            rec.chat_entry = chat_entry
             # 投递前登记本轮执行身份：后续 platform_call / workspace_audit /
             # agent_call 帧的身份一律以此为准（帧内自报字段不可信）。
             self._exec_uid[agent_id] = str(ctx.get("user_id") or "default")
@@ -1600,8 +1667,11 @@ class AgentFactory:
                     self._schedule_interrupt(
                         agent_id, f"轮次结束于 {outcome['why']}",
                         force=outcome["why"] == "dead")
-                elif outcome["why"] == "done":
+                if self._current(rec) and rec.execute_req == execute_req:
+                    self._exec_uid.pop(agent_id, None)
                     rec.execute_req = None
+                    rec.execute_session = ""
+                    rec.chat_entry = False
         finally:
             rec.queued.pop(ticket, None)
             lock.release()

@@ -74,6 +74,13 @@ SYSTEM_PROMPT = """你是 SOTABand Engine 的交互 Agent，一个多智能体�
 - 保持友好、专业的语气"""
 
 
+SessionKey = tuple[str, str]
+
+
+def _session_key(ctx: AgentContext) -> SessionKey:
+    return ctx.user_id or "default", ctx.session_id or "default"
+
+
 class InteractiveAgent(BaseAgent):
     """交互 Agent — 开机自启，处理所有用户对话输入"""
 
@@ -110,14 +117,14 @@ class InteractiveAgent(BaseAgent):
         )
         super().__init__(spec, config=spec.config)
         self.llm = llm_client or create_llm_client()
-        self._sessions: dict[str, list[dict]] = {}
-        self._pending_calls: dict[str, dict] = {}
-        self._pending_confirm: dict[str, dict] = {}
-        self._pending_modes: dict[str, dict] = {}
-        self._pending_agents: dict[str, dict] = {}
+        self._sessions: dict[SessionKey, list[dict]] = {}
+        self._pending_calls: dict[SessionKey, dict] = {}
+        self._pending_confirm: dict[SessionKey, dict] = {}
+        self._pending_modes: dict[SessionKey, dict] = {}
+        self._pending_agents: dict[SessionKey, dict] = {}
         # 待续跑的 Agent 请求：{session_key: {"agent_id","request"}}，
         # 用户确认 start_agent 后在回执轮继续派发（不回“已启动”就结束）。
-        self._pending_agent_request: dict[str, dict] = {}
+        self._pending_agent_request: dict[SessionKey, dict] = {}
 
     async def execute(
         self, ctx: AgentContext, **kwargs
@@ -136,7 +143,7 @@ class InteractiveAgent(BaseAgent):
                 # 用户在 start_agent 平台确认卡上点了「取消」：网关 op 已在路由层取消，这里只清子进程内存
                 # 重投待办（不调 LLM、不产出正文/卡片故路由层不落库任何消息）。按 op_id 匹配防止迟到
                 # 的旧取消通知误清新一轮待办（receipt 未带 op_id 时兼容清理本会话当前项）。
-                _sk = ctx.session_id or "default"
+                _sk = _session_key(ctx)
                 _pend = self._pending_agents.get(_sk)
                 _req_op = str(receipt.get("op_id") or "")
                 if _pend and (not _req_op or str(_pend.get("op_id") or "") == _req_op):
@@ -146,7 +153,7 @@ class InteractiveAgent(BaseAgent):
                 return
             try:
                 async for event in self._explain_platform_receipt(
-                    ctx, receipt, ctx.session_id or "default"):
+                    ctx, receipt, _session_key(ctx)):
                     yield event
             except Exception as e:
                 yield {"event": "error",
@@ -168,7 +175,7 @@ class InteractiveAgent(BaseAgent):
         # 否则空串会流进 Agent/工具匹配与 LLM 调用（匹配器拿空查询什么也找不到）。
         # 注意不能覆盖 pending 分支 —— 那里要用「空 content + 附件」直接当参数值。
         if not content.strip() and attachments:
-            _sk = ctx.session_id or "default"
+            _sk = _session_key(ctx)
             if not self._pending_calls.get(_sk):
                 content = "（用户只上传了附件，没有文字说明；请结合附件内容理解其意图并继续。）"
 
@@ -193,12 +200,12 @@ class InteractiveAgent(BaseAgent):
         # 解析附件中的数据集路径
         dataset_paths = self._resolve_dataset_paths(attachments)
 
-        session_key = ctx.session_id or "default"
+        session_key = _session_key(ctx)
 
         # 前置状态机：模式选择 / 工具确认 / 参数收集 三者互斥，同一时刻最多一个生效
         selected_mode_id = None
         matched_tool = None
-        skip_param_extract = {}
+        skip_param_extract = None
         # 工具是否来自「多候选确认」流程：此时用户回复是选工具而非选模式，
         # 不能拿它去推断模式（见 ② 分支与模式提示处的处理）
         tool_from_confirm = False
@@ -617,7 +624,7 @@ class InteractiveAgent(BaseAgent):
 
             # 参数（pending 已收集或重新提取）
             yield {"event": "step", "data": {"id": "extract_params", "text": "正在分析参数", "status": "running"}}
-            if skip_param_extract:
+            if skip_param_extract is not None:
                 params = skip_param_extract
             else:
                 params = await self._extract_params_for_mode(
@@ -995,7 +1002,7 @@ class InteractiveAgent(BaseAgent):
     _EXEC_CANCEL_WORDS = ("取消", "取消执行", "算了", "不执行", "不用了", "cancel")
     _EXEC_CONFIRM_WORDS = ("确认", "确认执行", "确定", "同意", "执行", "confirm", "yes")
 
-    async def _purge_expired_confirm(self, session_key: str, owner: str):
+    async def _purge_expired_confirm(self, session_key: SessionKey, owner: str):
         """丢弃超时的工作空间工具确认（TTL 与网关 confirm.py 的 15 分钟对齐）。
 
         旧 pending 不过期的话，其缓存的 LLM 参数可能被很久之后一条恰好
@@ -1041,7 +1048,7 @@ class InteractiveAgent(BaseAgent):
             return "confirm"
         return None
 
-    async def _audit_workspace_op(self, *, op_id: str, session_key: str, owner: str,
+    async def _audit_workspace_op(self, *, op_id: str, session_key: SessionKey, owner: str,
                                   tool: str, args: dict, status: str,
                                   result: dict | None = None, error: str = "",
                                   duration_ms: int | None = None) -> None:
@@ -1055,12 +1062,12 @@ class InteractiveAgent(BaseAgent):
         try:
             if getattr(self, "_bus", None) is not None:
                 await self._bus.workspace_audit(
-                    op_id=op_id or "", session_id=session_key, owner=owner,
+                    op_id=op_id or "", session_id=session_key[1], owner=owner,
                     tool=tool, args=args or {}, risk="write", status=status,
                     result=result, error=error, duration_ms=duration_ms)
                 return
             from core.chat_control import audit
-            audit.record(op_id=op_id or "", session_id=session_key, owner=owner,
+            audit.record(op_id=op_id or "", session_id=session_key[1], owner=owner,
                          tool=tool, args=args or {}, risk="write", status=status,
                          result=result, error=error, duration_ms=duration_ms,
                          uid=owner)
@@ -1070,7 +1077,7 @@ class InteractiveAgent(BaseAgent):
     def _new_workspace_op_id(self) -> str:
         return f"wop_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
 
-    async def _create_workspace_exec_pending(self, session_key: str, owner: str,
+    async def _create_workspace_exec_pending(self, session_key: SessionKey, owner: str,
                                              tool_info: dict, params: dict,
                                              mode: str | None) -> dict:
         """登记一个待确认的工作空间工具执行（确认门的 pending 状态 + 审计 pending）。"""
@@ -1232,7 +1239,7 @@ class InteractiveAgent(BaseAgent):
         except Exception:
             return []
 
-    async def _run_workspace_tool(self, tc: dict, ctx: AgentContext, session_key: str,
+    async def _run_workspace_tool(self, tc: dict, ctx: AgentContext, session_key: SessionKey,
                                   confirmed: bool = False) -> dict:
         """执行 LLM function calling 指定的工作空间工具。
 
@@ -1253,7 +1260,7 @@ class InteractiveAgent(BaseAgent):
                                             confirmed=confirmed)
 
     async def _exec_via_gateway(self, tool_id: str, params: dict,
-                                ctx: AgentContext, session_key: str,
+                                ctx: AgentContext, session_key: SessionKey,
                                 confirmed: bool = False) -> dict:
         """经平台网关 run_tool 执行工具，返回 ToolExecutor 同构结果。
 
@@ -1269,11 +1276,12 @@ class InteractiveAgent(BaseAgent):
                                                   timeout=None)
             except Exception as e:  # noqa: BLE001
                 return {"status": "failed", "message": f"工具执行异常: {str(e)[:300]}"}
-        run_args = {"tool_id": tool_id, "params": params,
-                    "confirmed": bool(confirmed)}
+        run_args = {"tool_id": tool_id, "params": params}
+        if confirmed:
+            run_args["confirmed"] = True
         receipt = await self._bus.platform_call(
             "run_tool", run_args,
-            session_id=ctx.session_id or session_key,
+            session_id=ctx.session_id or "default",
             user_id=ctx.user_id or "default",
         )
         if receipt.get("status") == "pending":
@@ -1289,7 +1297,7 @@ class InteractiveAgent(BaseAgent):
             failed["data"] = receipt.get("detail")
         return failed
 
-    async def _run_platform_tool(self, tc: dict, ctx: AgentContext, session_key: str) -> dict:
+    async def _run_platform_tool(self, tc: dict, ctx: AgentContext, session_key: SessionKey) -> dict:
         """执行单个平台工具调用，返回结构化结果（不抛异常）。
 
         子进程不直接碰 registry/文件系统——一律经总线帧交主进程网关执行，
@@ -1303,11 +1311,13 @@ class InteractiveAgent(BaseAgent):
                     "error": f"工具参数不是合法 JSON，无法执行: {args[:200]}。请生成正确的 JSON 参数后重试。"}
         if not isinstance(args, dict):
             args = {}
+        if "confirmed" in args:
+            return {"status": "error", "error": "模型调用不得指定 confirmed"}
         if self._bus is None:
             return {"status": "error", "error": "平台通道不可用（Agent 未运行在子进程模式下）"}
         return await self._bus.platform_call(
             name, args,
-            session_id=ctx.session_id or session_key,
+            session_id=ctx.session_id or "default",
             user_id=ctx.user_id or "default",
         )
 
@@ -1374,7 +1384,7 @@ class InteractiveAgent(BaseAgent):
         return s.strip()
 
     async def _explain_platform_receipt(
-        self, ctx: AgentContext, receipt: dict, session_key: str
+        self, ctx: AgentContext, receipt: dict, session_key: SessionKey
     ) -> AsyncGenerator[dict, None]:
         """把平台操作的网关回执解读成自然语言发给用户。
 
@@ -1646,7 +1656,7 @@ class InteractiveAgent(BaseAgent):
         except Exception as e:
             return {"status": "error", "error": f"{type(e).__name__}: {e}"}
 
-    async def _dispatch_to_agent(self, agent_entry: dict, request: str, session_key: str,
+    async def _dispatch_to_agent(self, agent_entry: dict, request: str, session_key: SessionKey,
                                  user_id: str = "", start_wait_s: float = 5.0):
         """把用户请求转发给指定 Agent（经主进程 RPC），聚合结果后返回。
 
@@ -1690,7 +1700,7 @@ class InteractiveAgent(BaseAgent):
                    "data": {"id": "start_agent", "text": f"「{name}」未运行，发起启动", "status": "running"}}
             r = await self._bus.platform_call(
                 "start_agent", {"agent_id": aid},
-                session_id=session_key, user_id=user_id or "default")
+                session_id=session_key[1], user_id=user_id or "default")
             if isinstance(r, dict) and r.get("status") == "pending" and r.get("confirm"):
                 # 启动是写操作，仍需用户确认；保留原请求以便确认后补提交；同时记下网关 op_id，
                 # 供用户文字「取消」时经总线调用 gateway.cancel_op 真正取消待确认单。
@@ -1749,6 +1759,13 @@ class InteractiveAgent(BaseAgent):
             # 本次已拿到 Agent 结果：待办请求（启动后待重投）不再需要，
             # 否则用户下一条消息会被 pending 逻辑再次重投一遍原提问。
             self._pending_agents.pop(session_key, None)
+            if resp.get("confirm"):
+                op = resp["confirm"]
+                yield {"event": "card", "data": {
+                    "type": "platform-confirm", "title": "请确认平台操作",
+                    "summary": op.get("summary", ""), "data": op,
+                }}
+                return
             result = resp.get("result") or {}
             text = result.get("text") if isinstance(result, dict) else json.dumps(result, ensure_ascii=False, default=str)
             text = (text or "").strip() or "（该 Agent 未返回文本结果）"

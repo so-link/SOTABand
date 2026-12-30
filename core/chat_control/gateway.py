@@ -234,15 +234,10 @@ async def confirm_op(op_id: str, *, owner: str, token: str,
                      fingerprint: str | None = None,
                      emit: Callable[[dict], Awaitable[None]] | None = None) -> dict:
     """用户点「确认」→ 校验 → 执行 → 结果。幂等：重复确认返回首次结果。"""
-    cached = confirm.cached_result(op_id)
-    if cached:
-        out = {"status": cached.get("status", "ok"), "op_id": op_id,
-               "result": cached.get("result"), "idempotent": True}
-        if cached.get("detail") is not None:
-            out["detail"] = cached.get("detail")
-        return out
-
     try:
+        cached = confirm.cached_result(op_id, owner=owner, token=token, fingerprint=fingerprint)
+        if cached:
+            return {**cached, "op_id": op_id, "idempotent": True}
         op = confirm.mark_confirmed(op_id, owner=owner, token=token,
                                    fingerprint_=fingerprint)
     except confirm.ConfirmError as e:
@@ -316,8 +311,8 @@ def cancel_op(op_id: str, *, owner: str) -> dict:
         else {"status": "error", "op_id": op_id, "error": msg}
 
 
-def pending_op(session_id: str) -> dict | None:
-    return confirm.pending_for(session_id)
+def pending_op(session_id: str, *, owner: str) -> dict | None:
+    return confirm.pending_for(session_id, owner=owner)
 
 
 def tool_schemas() -> list[dict]:

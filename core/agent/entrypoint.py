@@ -306,6 +306,9 @@ async def main():
                     # 只放在 result-summary 卡里，正文留给 LLM 小结。只收集
                     # 正文会让「某次小结没提到结论」的轮次整体丢失答案。
                     d = event.get("data") or {}
+                    if d.get("type") == "platform-confirm":
+                        # 仅回传操作编号，由宿主按委派身份恢复真正的确认卡。
+                        return {"ok": True, "result": {"pending_op_id": (d.get("data") or {}).get("op_id")}}
                     if d.get("type") == "result-summary":
                         if d.get("summary"):
                             card_summary = str(d["summary"])
