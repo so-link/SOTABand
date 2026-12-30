@@ -146,7 +146,7 @@ def spec_documents(root: Path, kind, rid):
         if path.is_file():
             if not path.resolve().is_relative_to(root.resolve()):
                 raise ValueError("spec outside release")
-            yield path.read_bytes().decode("utf8")
+            yield path.read_bytes().decode("utf-8-sig")
 
 
 def execution_entries(kind, entries):
