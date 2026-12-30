@@ -180,7 +180,7 @@ def mark_confirmed(op_id: str, owner: str, token: str,
 
 
 def finish(op_id: str, status: str, result: dict | None = None,
-           error: str = "") -> None:
+           error: str = "", detail: Any = None) -> None:
     """执行收尾：记录终态并缓存结果供幂等返回。"""
     now = time.time()
     with _lock:
@@ -190,7 +190,10 @@ def finish(op_id: str, status: str, result: dict | None = None,
             op.result = result
             op.error = error
             op.events.append((status, now))
-            _results[op_id] = (now, {"status": status, "result": result, "error": error})
+            payload: dict[str, Any] = {"status": status, "result": result, "error": error}
+            if detail is not None:
+                payload["detail"] = detail
+            _results[op_id] = (now, payload)
             _ops.pop(op_id, None)
 
 

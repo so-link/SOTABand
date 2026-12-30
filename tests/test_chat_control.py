@@ -180,7 +180,7 @@ def test_run_tool_confirmed_flag_bypasses_second_confirm():
     calls = []
 
     async def _fake_run_tool(args, ctx):
-        calls.append((args.tool_id, args.params))
+        calls.append((args.tool_id, args.params, getattr(args, "run", None)))
         return {"status": "success", "output_format": "text", "message": "ok", "data": {}}
 
     # monkeypatch 无法替换「模块内直接引用」的名称，这里直接改注册表登记的
@@ -195,19 +195,37 @@ def test_run_tool_confirmed_flag_bypasses_second_confirm():
             owner="alice", session_id="u-rt"))
         assert r1["status"] == "pending" and calls == []
 
-        # 带 confirmed=True → 直接执行（handler 收到的是剥离该内部字段后的参数）
-        r2 = run_coro(gateway.platform_call(
+        # 外部入口（HTTP / 未登记帧）自报 confirmed=True → 直接拒绝，不执行
+        r_ext = run_coro(gateway.platform_call(
             "run_tool", {"tool_id": "any-tool", "params": {"a": 1}, "confirmed": True},
             owner="alice", session_id="u-rt"))
+        assert r_ext["status"] == "error" and "confirmed" in r_ext["error"]
+        assert calls == []
+
+        # 可信内部 Agent 帧带 confirmed=True → 直接执行（handler 收到剥离后的参数）
+        r2 = run_coro(gateway.platform_call(
+            "run_tool", {"tool_id": "any-tool", "params": {"a": 1}, "confirmed": True},
+            owner="alice", session_id="u-rt", allow_pre_confirmed=True))
         assert r2["status"] == "ok", r2
         assert calls and calls[0][0] == "any-tool"
+        assert calls[0][2] is None
+
+        # 进度运行标识已收归工具自有参数 progress_token，平台 run 字段不再透传
+        r3 = run_coro(gateway.platform_call(
+            "run_tool", {"tool_id": "any-tool", "params": {"a": 1},
+                         "confirmed": True, "run": "r-abc"},
+            owner="alice", session_id="u-rt", allow_pre_confirmed=True))
+        assert r3["status"] == "error" and "参数校验失败" in r3["error"]
+        assert calls[-1][2] is None
     finally:
         tool.handler = original_handler
 
     # LLM 可见 schema 里不能暴露 confirmed
     for s in reg.schemas():
         if s["function"]["name"] == "run_tool":
-            assert "confirmed" not in (s["function"]["parameters"].get("properties") or {})
+            props = s["function"]["parameters"].get("properties") or {}
+            assert "confirmed" not in props
+            assert "run" not in props
 
 
 def test_read_tool_never_creates_pending():
@@ -354,6 +372,41 @@ def test_confirm_execute_requires_audit_receipt(monkeypatch):
         assert executed == []
     finally:
         tool.handler = original_handler
+
+
+def test_confirm_failure_passes_detail_and_caches_it():
+    """确认执行失败透传 detail；幂等重试缓存也带 detail。"""
+    async def _fake_run_tool(args, ctx):
+        return {"error": "执行失败: bad params",
+                "detail": {"field": "p", "expected": {"min": 0}}}
+
+    tool = reg.get("run_tool")
+    original_handler = tool.handler
+    tool.handler = _fake_run_tool
+    try:
+        r1 = run_coro(gateway.platform_call(
+            "run_tool", {"tool_id": "any-tool", "params": {"a": 1}},
+            owner="alice", session_id="s-detail-exec"))
+        assert r1["status"] == "pending"
+        card = r1["confirm"]
+        r2 = run_coro(gateway.confirm_op(
+            card["op_id"], owner="alice", token=card["token"],
+            fingerprint=card["fingerprint"]))
+        assert r2["status"] == "error"
+        assert r2["detail"] == {"field": "p", "expected": {"min": 0}}
+        r3 = run_coro(gateway.confirm_op(
+            card["op_id"], owner="alice", token=card["token"],
+            fingerprint=card["fingerprint"]))
+        assert r3.get("idempotent") is True
+        assert r3["detail"] == {"field": "p", "expected": {"min": 0}}
+    finally:
+        tool.handler = original_handler
+
+
+def test_failure_detail_falls_back_to_data():
+    assert gateway._failure_detail({"error": "x", "data": {"a": 1}}) == {"a": 1}
+    assert gateway._failure_detail({"error": "x", "detail": {}, "data": {"a": 1}}) == {}
+    assert gateway._failure_detail({"error": "x"}) is None
 
 
 def test_read_path_audit_stays_lenient(monkeypatch):

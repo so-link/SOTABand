@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -107,11 +108,45 @@ def ensure_uv(python_exe: str, mirror: str = "") -> str:
     return str(target) if target.is_file() else uv_bin()
 
 
+def _project_uv_cache_dir() -> str:
+    """从项目根 .env 读取 UV_CACHE_DIR（板卡根分区紧张时指向 /userdata）。"""
+    root = Path(__file__).resolve().parents[2]
+    env_file = root / ".env"
+    if not env_file.exists():
+        return ""
+    try:
+        for line in env_file.read_text(encoding="utf-8-sig").splitlines():
+            t = line.strip()
+            if not t or t.startswith("#") or "=" not in t:
+                continue
+            k, _, v = t.partition("=")
+            if k.strip() != "UV_CACHE_DIR":
+                continue
+            val = v.strip()
+            if val.startswith(('"', "'")):
+                val = val[1:].partition(val[0])[0].strip()
+            else:
+                val = re.sub(r"\s+#.*$", "", val).strip()
+            return val
+    except OSError:
+        return ""
+    return ""
+
+
 def uv_env() -> dict:
-    """uv 子进程环境：未配置任何索引时默认走清华镜像"""
+    """uv 子进程环境：未配置索引时默认走清华镜像；支持 .env 指定缓存目录。
+
+    TRADEOFF: 允许 .env 的 UV_CACHE_DIR 覆盖默认用户缓存目录 | 降低: 板卡根分区
+    仅剩 2.9G 时 uv 全局缓存撑爆根分区 | 增加: .env 多一个部署配置项，需保证
+    指向的目录可写 | 触发重构条件: 平台改为统一指定部署数据根时
+    """
     env = os.environ.copy()
     if not env.get("UV_DEFAULT_INDEX") and not env.get("UV_INDEX_URL"):
         env["UV_DEFAULT_INDEX"] = DEFAULT_UV_INDEX
+    cache_dir = env.get("UV_CACHE_DIR") or _project_uv_cache_dir()
+    if cache_dir:
+        env["UV_CACHE_DIR"] = cache_dir
+        env.setdefault("PIP_CACHE_DIR", cache_dir.rstrip("/\\") + "/pip")
     return env
 
 

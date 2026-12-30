@@ -398,6 +398,12 @@ def serve(mode: str, skip_tools: bool, rebuild_frontend: bool, mirror: str | Non
             shutil.copy(ROOT / ".env.example", ROOT / ".env")
             sys.exit(1)
         fail("未找到 .env 和 .env.example，无法确定 LLM 配置")
+    # 板卡部署时根分区可能很小（实测剩 2.9G），允许 .env 把 uv/pip 缓存改到 /userdata；
+    # 宿主已显式设置时以宿主为准，不覆盖。
+    cache_dir = (env_cfg.get("UV_CACHE_DIR") or "").strip()
+    if cache_dir and not os.environ.get("UV_CACHE_DIR"):
+        os.environ["UV_CACHE_DIR"] = cache_dir
+        os.environ.setdefault("PIP_CACHE_DIR", cache_dir.rstrip("/\\") + "/pip")
 
     host = env_cfg.get("SOTABAND_API_HOST", "127.0.0.1")
     api_port = int(env_cfg.get("SOTABAND_API_PORT", "8201"))

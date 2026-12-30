@@ -102,3 +102,55 @@ async def test_no_bus_direct_exception_becomes_failed():
     agent = _agent(direct_exc=RuntimeError("boom"))
     out = await agent.run_tool("t", {}, CTX)
     assert out["status"] == "failed" and "boom" in out["message"]
+
+
+@pytest.mark.asyncio
+async def test_error_receipt_keeps_detail():
+    detail = {"text": "{\"steps\": []}"}
+    bus = _Bus(receipt={"status": "error", "error": "执行失败: x", "detail": detail})
+    agent = _agent(bus=bus)
+    out = await agent.run_tool("t", {}, CTX)
+    assert out == {"status": "failed", "message": "执行失败: x", "detail": detail}
+
+
+@pytest.mark.asyncio
+async def test_no_bus_failure_aligns_detail_from_data():
+    agent = _agent(direct_result={"status": "failed", "message": "执行失败: x",
+                                  "data": {"field": "p"}})
+    out = await agent.run_tool("t", {}, CTX)
+    assert out["status"] == "failed" and out["detail"] == {"field": "p"}
+
+
+@pytest.mark.asyncio
+async def test_run_tool_does_not_pass_run_to_gateway():
+    bus = _Bus(receipt={"status": "ok", "result": {"status": "success"}})
+    agent = _agent(bus=bus)
+    await agent.run_tool("calc-square", {"n": 5}, CTX)
+    assert bus.calls[0]["args"] == {"tool_id": "calc-square", "params": {"n": 5},
+                                    "confirmed": True}
+
+    agent2 = _agent(direct_result={"status": "success"})
+    out = await agent2.run_tool("t", {}, CTX)
+    assert out == {"status": "success"}
+
+
+@pytest.mark.asyncio
+async def test_execute_and_reply_passes_params_without_tool_specific_injection():
+    agent = _agent()
+    seen = {}
+
+    async def fake_run_tool(tool_id, params, ctx=None):
+        seen["tool_id"] = tool_id
+        seen["params"] = params
+        return {"status": "success", "output_format": "file", "message": "ok", "data": {}}
+
+    agent.run_tool = fake_run_tool
+    tool = {"id": "ptz-closed-loop-control", "name": "云台控制"}
+    events = [e async for e in agent._execute_and_reply(CTX, tool, {"action": "stop"}, {})]
+    steps = [e["data"] for e in events
+             if e["event"] == "step" and e["data"].get("id") == "call_tool"]
+    assert [s["status"] for s in steps] == ["running", "done"]
+    assert seen["tool_id"] == "ptz-closed-loop-control"
+    assert seen["params"] == {"action": "stop"}
+    assert "progress_token" not in seen["params"]
+    assert all("tool" not in s and "run" not in s for s in steps)
