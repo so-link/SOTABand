@@ -1,5 +1,7 @@
 # 部署说明
 
+升级旧方案、设备能力与签审配置前，请阅读 [V1 升级指南](onboard-v1-upgrade.md)。
+
 ## 两种部署形态
 
 - **源码机器 / 开发联调**：`python scripts/serve.py dev|start`（系统需 Python ≥ 3.11，首次装依赖需网络；构建前端需 Node ≥ 18）。

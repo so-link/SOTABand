@@ -84,7 +84,7 @@ class PendingOp:
 _lock = threading.Lock()
 _ops: dict[str, PendingOp] = {}
 # 幂等结果缓存：op_id → 首次执行结果（终态后从 _ops 摘除，缓存保留一段时间）
-_results: dict[str, tuple[float, dict]] = {}
+_results: dict[str, tuple[float, dict, str, str, str]] = {}
 
 RESULT_CACHE_TTL = 3600
 
@@ -105,7 +105,7 @@ def create(*, tool: str, args: dict, risk: str, summary: str, args_view: dict,
     with _lock:
         _purge_locked(now)
         for other in _ops.values():
-            if (other.session_id == session_id and other.status == "pending"):
+            if other.owner == owner and other.session_id == session_id and other.status == "pending":
                 other.status = "superseded"
                 other.events.append(("superseded", now))
         _ops[op.op_id] = op
@@ -117,12 +117,12 @@ def get(op_id: str) -> PendingOp | None:
         return _ops.get(op_id)
 
 
-def pending_for(session_id: str) -> dict | None:
+def pending_for(session_id: str, *, owner: str) -> dict | None:
     """当前会话待确认操作（供刷新后前端恢复卡片）。"""
     now = time.time()
     with _lock:
         for op in _ops.values():
-            if op.session_id != session_id or op.status != "pending":
+            if op.owner != owner or op.session_id != session_id or op.status != "pending":
                 continue
             if now > op.expires_at:
                 op.status = "expired"
@@ -171,19 +171,14 @@ def mark_confirmed(op_id: str, owner: str, token: str,
             raise ConfirmError("确认已超时（15 分钟），请重新发起")
         if op.status != "pending":
             raise ConfirmError(f"操作已处于 {op.status} 状态，不能重复确认")
-        if op.owner != owner:
-            raise ConfirmError("无权确认他人的操作")
-        if not secrets.compare_digest(op.token, token or ""):
-            raise ConfirmError("确认令牌不匹配")
-        if fingerprint_ and fingerprint_ != op.fp:
-            raise ConfirmError("确认内容与原请求不一致，已拒绝执行")
+        _authorize(op.owner, op.token, op.fp, owner, token, fingerprint_)
         op.status = "confirmed"
         op.events.append(("confirmed", now))
         return op
 
 
 def finish(op_id: str, status: str, result: dict | None = None,
-           error: str = "") -> None:
+           error: str = "", detail: Any = None) -> None:
     """执行收尾：记录终态并缓存结果供幂等返回。"""
     now = time.time()
     with _lock:
@@ -193,11 +188,24 @@ def finish(op_id: str, status: str, result: dict | None = None,
             op.result = result
             op.error = error
             op.events.append((status, now))
-            _results[op_id] = (now, {"status": status, "result": result, "error": error})
+            payload: dict[str, Any] = {"status": status, "result": result, "error": error}
+            if detail is not None:
+                payload["detail"] = detail
+            _results[op_id] = (now, payload, op.owner, op.token, op.fp)
             _ops.pop(op_id, None)
 
 
-def cached_result(op_id: str) -> dict | None:
+def _authorize(expected_owner, expected_token, fp, owner, token, fingerprint_):
+    if expected_owner != owner:
+        raise ConfirmError("无权确认他人的操作")
+    if not token or not token.isascii() or not secrets.compare_digest(expected_token, token):
+        raise ConfirmError("确认令牌不匹配")
+    if fingerprint_ is not None and fingerprint_ != fp:
+        raise ConfirmError("确认内容与原请求不一致，已拒绝执行")
+
+
+def cached_result(op_id: str, *, owner: str, token: str,
+                  fingerprint: str | None = None) -> dict | None:
     now = time.time()
     with _lock:
         hit = _results.get(op_id)
@@ -206,6 +214,7 @@ def cached_result(op_id: str) -> dict | None:
         if now - hit[0] > RESULT_CACHE_TTL:
             _results.pop(op_id, None)
             return None
+        _authorize(hit[2], hit[3], hit[4], owner, token, fingerprint)
         return hit[1]
 
 
@@ -217,6 +226,6 @@ def _purge_locked(now: float) -> None:
             _ops.pop(oid, None)
         elif op.status in TERMINAL:
             _ops.pop(oid, None)
-    for oid, (ts, _) in list(_results.items()):
+    for oid, (ts, *_) in list(_results.items()):
         if now - ts > RESULT_CACHE_TTL:
             _results.pop(oid, None)

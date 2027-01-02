@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 # 直连 PyPI 不通的部署环境默认走清华镜像；外部已设置则不覆盖
@@ -57,9 +59,8 @@ UV_INSTALL_HINT = (
 def uv_bin() -> str:
     """返回 uv 可执行文件路径；未安装时抛 RuntimeError（附安装指引）。
 
-    支持 ``SOTABAND_UV`` 环境变量显式指定路径；服务进程 PATH 不含
-    ``~/.local/bin`` 时按常规安装位置兜底探测；发布包布局下再兜底
-    ``<项目根父目录>/runtime/uv``（包内自带 uv，无需联网安装）。
+    依次检查 ``SOTABAND_UV``、PATH、发布包布局 ``<项目根父目录>/runtime/uv``、
+    当前解释器目录和 ``~/.local/bin``。
     """
     override = os.environ.get("SOTABAND_UV", "").strip()
     if override:
@@ -69,14 +70,11 @@ def uv_bin() -> str:
     found = shutil.which("uv")
     if found:
         return found
-    bundled = _runtime_root() / ("uv.exe" if os.name == "nt" else "uv")
-    if bundled.exists():
-        return str(bundled)
-    local = Path.home() / ".local" / "bin"
-    for name in ("uv", "uv.exe"):
-        cand = local / name
-        if cand.exists():
-            return str(cand)
+    for directory in (_runtime_root(), Path(sys.executable).parent, Path.home() / ".local" / "bin"):
+        for name in ("uv", "uv.exe"):
+            cand = directory / name
+            if cand.is_file():
+                return str(cand)
     raise RuntimeError(UV_INSTALL_HINT)
 
 
@@ -155,30 +153,66 @@ def ensure_uv(python_exe: str, mirror: str = "") -> str:
         return uv_bin()
     except RuntimeError:
         pass
+    # serve.py 的解释器可能与运行工具检查脚本的目标解释器不同。
+    target = Path(python_exe).parent / ("uv.exe" if os.name == "nt" else "uv")
+    if target.is_file():
+        return str(target)
     _check_install_allowed()
     argv = [python_exe, "-m", "pip", "install", "uv"]
     if mirror:
         argv += ["-i", mirror]
     argv += uv_source_args()
-    r = subprocess.run(argv, check=False, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=600)
+    r = subprocess.run(argv, check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=600, env=uv_env())
     if r.returncode != 0:
         tail = (r.stderr or r.stdout or "").strip().splitlines()
         raise RuntimeError(
             "自动安装 uv 失败：" + (tail[-1] if tail else "未知错误")
             + "\n请手动安装后重试: pip install uv")
-    # pip 可能刚把 uv 装进用户/venv 的 bin 目录，刷新 PATH 再找一次
-    for cand in (Path(python_exe).parent / ("uv.exe" if os.name == "nt" else "uv"),):
-        if cand.exists():
-            return str(cand)
-    return uv_bin()
+    return str(target) if target.is_file() else uv_bin()
+
+
+CACHE_KEYS = ("UV_CACHE_DIR", "PIP_CACHE_DIR")
+
+
+def resolve_cache_env(env, env_file: Path) -> dict[str, str]:
+    """只解析缓存路径。保留 Windows 反斜杠和引号内的 #，宿主配置优先。"""
+    values = {key: env[key] for key in CACHE_KEYS if env.get(key)}
+    try:
+        lines = env_file.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        lines = ()
+    for line in lines:
+        key, _, raw = line.partition("=")
+        key = key.strip()
+        if key not in CACHE_KEYS or key in values:
+            continue
+        raw = raw.strip()
+        if raw.startswith(("'", '"')):
+            value, end, tail = raw[1:].partition(raw[0])
+            if not end or (tail.strip() and not tail.strip().startswith("#")):
+                continue
+        else:
+            value = re.sub(r"\s+#.*$", "", raw).strip()
+        if value:
+            values[key] = value
+    if "UV_CACHE_DIR" in values:
+        values.setdefault("PIP_CACHE_DIR", str(Path(values["UV_CACHE_DIR"]) / "pip"))
+    return values
 
 
 def uv_env() -> dict:
-    """uv 子进程环境：未配置任何索引时默认走清华镜像"""
+    """uv 子进程环境：未配置索引时默认走清华镜像；支持 .env 指定缓存目录。
+
+    TRADEOFF: 允许 .env 的 UV_CACHE_DIR 覆盖默认用户缓存目录 | 降低: 板卡根分区
+    仅剩 2.9G 时 uv 全局缓存撑爆根分区 | 增加: .env 多一个部署配置项，需保证
+    指向的目录可写 | 触发重构条件: 平台改为统一指定部署数据根时
+    """
     env = os.environ.copy()
     if not env.get("UV_DEFAULT_INDEX") and not env.get("UV_INDEX_URL"):
         env["UV_DEFAULT_INDEX"] = DEFAULT_UV_INDEX
+    if env.get("SOTABAND_MODE", "").strip().lower() != "onboard":
+        env.update(resolve_cache_env(env, Path(__file__).resolve().parents[2] / ".env"))
     return env
 
 
@@ -250,7 +284,7 @@ def create_tool_venv(tool_dir: Path, specs: list[str] | None = None,
     def _run(argv: list[str]):
         _check_install_allowed()
         return subprocess.run(
-            [uv] + argv, capture_output=True, text=True,
+            [uv] + argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             check=False, env=uv_env(), timeout=timeout,
         )
@@ -327,7 +361,7 @@ def freeze_requirements(tool_dir: Path) -> None:
     try:
         r = subprocess.run(
             [uv, "pip", "freeze", "--python", str(venv_py)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
             check=False, env=uv_env(), timeout=60,
         )
         if r.returncode == 0 and r.stdout.strip():

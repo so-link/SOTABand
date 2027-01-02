@@ -1,12 +1,12 @@
 from dataclasses import dataclass
 
-from core.scheme.models import TaskScheme
+from core.scheme.models import AnyScheme
 
 
 @dataclass(frozen=True)
 class MatchResult:
     code: str
-    scheme: TaskScheme | None = None
+    scheme: AnyScheme | None = None
 
     @property
     def allowed(self):
@@ -15,7 +15,7 @@ class MatchResult:
 
 class SchemeMatcher:
     def __init__(self, schemes):
-        self.schemes = tuple(s for s in schemes if s.enabled)
+        self.schemes = tuple(s for s in schemes if s.enabled and s.trigger_types)
 
     def match(self, trigger_type):
         matches = [s for s in self.schemes if trigger_type in s.trigger_types]

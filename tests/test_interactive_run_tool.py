@@ -4,7 +4,7 @@
 chat_ops 审计；这里用假总线锁定路由契约：
 
 - ok 回执 → 解包 result 返回
-- pending 回执（写操作等确认）→ 本轮不执行，返回 failed
+- pending 回执（写操作等确认）→ 本轮不执行，保留 pending
 - error 回执 → 透传 error 文案
 - 总线异常 → 兜底 failed，不抛
 - 无总线 → 退回直连 call_tool（进程内调试豁免，声明一次）
@@ -60,8 +60,7 @@ async def test_bus_path_routes_through_gateway():
     assert out == {"status": "success", "data": {"square": 25}}
     (call,) = bus.calls
     assert call["tool"] == "run_tool"
-    assert call["args"] == {"tool_id": "calc-square", "params": {"n": 5},
-                            "confirmed": True}
+    assert call["args"] == {"tool_id": "calc-square", "params": {"n": 5}}
     # 归属必须来自本轮 ctx，而不是帧内自报的缺省值
     assert call["session_id"] == "s1" and call["user_id"] == "u7"
 
@@ -71,7 +70,7 @@ async def test_pending_receipt_does_not_execute():
     bus = _Bus(receipt={"status": "pending", "op_id": "op-1"})
     agent = _agent(bus=bus)
     out = await agent.run_tool("t", {}, CTX)
-    assert out["status"] == "failed" and "确认" in out["message"]
+    assert out == {"status": "pending", "op_id": "op-1"}
 
 
 @pytest.mark.asyncio
@@ -102,3 +101,66 @@ async def test_no_bus_direct_exception_becomes_failed():
     agent = _agent(direct_exc=RuntimeError("boom"))
     out = await agent.run_tool("t", {}, CTX)
     assert out["status"] == "failed" and "boom" in out["message"]
+
+
+@pytest.mark.asyncio
+async def test_error_receipt_keeps_detail():
+    detail = {"text": "{\"steps\": []}"}
+    bus = _Bus(receipt={"status": "error", "error": "执行失败: x", "detail": detail})
+    agent = _agent(bus=bus)
+    out = await agent.run_tool("t", {}, CTX)
+    assert out == {"status": "failed", "message": "执行失败: x", "detail": detail}
+
+
+@pytest.mark.asyncio
+async def test_no_bus_failure_aligns_detail_from_data():
+    agent = _agent(direct_result={"status": "failed", "message": "执行失败: x",
+                                  "data": {"field": "p"}})
+    out = await agent.run_tool("t", {}, CTX)
+    assert out["status"] == "failed" and out["detail"] == {"field": "p"}
+
+
+@pytest.mark.asyncio
+async def test_run_tool_does_not_pass_run_to_gateway():
+    bus = _Bus(receipt={"status": "ok", "result": {"status": "success"}})
+    agent = _agent(bus=bus)
+    await agent.run_tool("calc-square", {"n": 5}, CTX)
+    assert bus.calls[0]["args"] == {"tool_id": "calc-square", "params": {"n": 5}}
+
+    agent2 = _agent(direct_result={"status": "success"})
+    out = await agent2.run_tool("t", {}, CTX)
+    assert out == {"status": "success"}
+
+
+@pytest.mark.asyncio
+async def test_execute_and_reply_passes_params_without_tool_specific_injection():
+    agent = _agent()
+    seen = {}
+
+    async def fake_run_tool(tool_id, params, ctx=None):
+        seen["tool_id"] = tool_id
+        seen["params"] = params
+        return {"status": "success", "output_format": "file", "message": "ok", "data": {}}
+
+    agent.run_tool = fake_run_tool
+    tool = {"id": "ptz-closed-loop-control", "name": "云台控制"}
+    events = [e async for e in agent._execute_and_reply(CTX, tool, {"action": "stop"}, {})]
+    steps = [e["data"] for e in events
+             if e["event"] == "step" and e["data"].get("id") == "call_tool"]
+    assert [s["status"] for s in steps] == ["running", "done"]
+    assert seen["tool_id"] == "ptz-closed-loop-control"
+    assert seen["params"] == {"action": "stop"}
+    assert "progress_token" not in seen["params"]
+    assert all("tool" not in s and "run" not in s for s in steps)
+
+
+async def test_base_agent_pending_card_and_user_isolation():
+    op = {"op_id": "p", "summary": "确认"}
+    bus = _Bus(receipt={"status": "pending", "confirm": op})
+    agent = _agent(bus=bus)
+    other = AgentContext(agent_id=CTX.agent_id, session_id=CTX.session_id, user_id="other")
+    assert agent._session(CTX) is not agent._session(other)
+    events = [ev async for ev in agent._execute_and_reply(CTX, {"id": "t"}, {}, agent._session(CTX))]
+    assert events[-1]["data"]["type"] == "platform-confirm"
+    assert events[-1]["data"]["data"] == op
+    assert len(bus.calls) == 1 and "confirmed" not in bus.calls[0]["args"]

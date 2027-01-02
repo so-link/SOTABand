@@ -20,9 +20,10 @@ import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 
-from core.agent.base import current_context
+from core.agent.base import current_context, in_graph_execution
 from core.agent.protocol import (
     FRAME_BUS_MESSAGE,
+    FRAME_RUNTIME_CALL,
     FRAME_TOOL_GATEWAY_CALL,
     make_frame,
 )
@@ -51,8 +52,8 @@ class AgentBusClient:
     def save_resident_handlers(self):
         self._resident_handlers = self._handlers.copy()
 
-    async def reset_mission(self, mission_id):
-        channels = self._subscriptions.pop(mission_id, set())
+    async def reset_run(self, run_id):
+        channels = self._subscriptions.pop(run_id, set())
         retained = set().union(*self._subscriptions.values())
         for ch in channels - retained:
             self._handlers.pop(ch, None)
@@ -61,9 +62,9 @@ class AgentBusClient:
             await self._send(make_frame("o", "bus_unsubscribe", channels=list(channels - retained)))
 
     @staticmethod
-    def _mission():
+    def _run():
         ctx = current_context.get()
-        return dict(ctx.mission) if ctx else {}
+        return dict(ctx.run) if ctx else {}
 
     def bind(self, writer, handlers: dict[str, Callable[[dict], Awaitable[None]]] | None = None):
         """绑定 stdout writer 与消息处理回调（{channel: async fn(message)}）。"""
@@ -96,16 +97,20 @@ class AgentBusClient:
 
     async def subscribe(self, channels: list[str]) -> bool:
         """向主进程登记订阅（订阅表在主进程，进程退出自动失效）。"""
-        mission_id = self._mission().get("mission_id", "")
-        self._subscriptions.setdefault(mission_id, set()).update(channels)
+        if in_graph_execution():
+            raise PermissionError("V2_BUS_DISABLED")
+        run_id = self._run().get("run_id", "")
+        self._subscriptions.setdefault(run_id, set()).update(channels)
         return await self._send(make_frame(
             "o", "bus_subscribe", channels=list(channels)))
 
     async def publish(self, channel: str, message: dict | None = None) -> bool:
         """发布消息到频道（尽力而为，不保证有人接收）。"""
+        if in_graph_execution():
+            raise PermissionError("V2_BUS_DISABLED")
         return await self._send(make_frame(
             "o", "bus_publish", channel=channel, message=message or {},
-            src=self.agent_id, mission=self._mission()))
+            src=self.agent_id, run=self._run()))
 
     async def call_agent(self, target: str, method: str,
                          params: dict | None = None,
@@ -117,6 +122,8 @@ class AgentBusClient:
         覆写身份，杜绝沿用上一轮残留 uid。不能读 os.environ：那是进程级
         快照，并发 RPC 与 execute 会互相覆盖。
         """
+        if in_graph_execution():
+            raise PermissionError("V2_BUS_DISABLED")
         import os
 
         from core.user_paths import current_uid, exec_uid, is_onboard_mode
@@ -130,22 +137,56 @@ class AgentBusClient:
                                    params=params or {}, user_id=uid)
 
     async def tool_gateway_call(
-        self, tool_id: str, params: dict, timeout: float = 60, *, step_id: str | None = None
+        self, tool_id: str, params: dict, timeout: float | None = None, *, operation_id: str | None = None,
+        entry_port: str | None = None,
     ) -> dict:
-        return await self._request(
-            FRAME_TOOL_GATEWAY_CALL, timeout, tool_id=tool_id, params=params, step_id=step_id
+        ctx = current_context.get()
+        budget = ctx.remaining_budget_ms() if ctx else None
+        if budget is not None:
+            if budget <= 0:
+                return {"ok": False, "error": "DEADLINE"}
+            timeout = budget / 1000
+        fields = {"tool_id": tool_id, "params": params, "operation_id": operation_id}
+        if entry_port is not None:
+            fields["entry_port"] = entry_port
+        try:
+            async with asyncio.timeout(timeout if budget is not None else None):
+                return await self._request(FRAME_TOOL_GATEWAY_CALL, timeout, **fields)
+        except TimeoutError:
+            return {"ok": False, "error": "DEADLINE"}
+
+    async def runtime_call(self, operation: str, params: dict, timeout: float = 10) -> dict:
+        """Use the service control channel. The host supplies the caller identity."""
+        return await self._request(FRAME_RUNTIME_CALL, timeout, operation=operation, params=params)
+
+    async def start_run(self, event_id, event_type, payload, timeout=10):
+        return await self.runtime_call(
+            "run.start", {"event_id": event_id, "event_type": event_type, "payload": payload}, timeout
         )
 
-    async def _request(self, kind: str, timeout: float, **fields):
+    async def cancel_run(self, run_id, reason="CANCELLED", timeout=10):
+        return await self.runtime_call("run.cancel", {"run_id": run_id, "reason": reason}, timeout)
+
+    async def run_status(self, run_id, timeout=10):
+        return await self.runtime_call("run.status", {"run_id": run_id}, timeout)
+
+    async def _request(self, kind: str, timeout: float | None, **fields):
         req = self._next_req()
         fut = asyncio.get_running_loop().create_future()
         self._pending[req] = fut
         try:
+            if kind == FRAME_RUNTIME_CALL:
+                async with asyncio.timeout(timeout):
+                    if not await self._send(make_frame("o", kind, req=req, **fields)):
+                        return {"ok": False, "error": "CHANNEL_CLOSED"}
+                    return await fut
             sent = await self._send(make_frame(
                 "o", kind, req=req, src=self.agent_id, timeout=timeout,
-                mission=self._mission(), **fields))
+                run=self._run(), **fields))
             if not sent:
                 return {"ok": False, "error": "通信通道不可用（stdout 已关闭）"}
+            if timeout is None:
+                return await fut
             return await asyncio.wait_for(fut, timeout=timeout + 5)
         except TimeoutError:
             return {"ok": False, "error": f"调用超时（{timeout}s）"}
@@ -167,7 +208,7 @@ class AgentBusClient:
         fut = loop.create_future()
         self._pending[req] = fut
         sent = await self._send(make_frame(
-            "o", "platform_call", req=req, tool=tool, args=args or {},
+            "o", "platform_call", req=req, run=self._run(), tool=tool, args=args or {},
             session_id=session_id, user_id=user_id, src=self.agent_id))
         if not sent:
             self._pending.pop(req, None)
@@ -209,7 +250,7 @@ class AgentBusClient:
         from core.user_paths import current_uid
 
         return await self._send(make_frame(
-            "o", FRAME_WORKSPACE_AUDIT, session_id=session_id,
+            "o", FRAME_WORKSPACE_AUDIT, run=self._run(), session_id=session_id,
             op_id=op_id,
             owner=current_uid(),
             tool=tool, args=args or {}, risk=risk,
@@ -218,6 +259,12 @@ class AgentBusClient:
 
     # ── entrypoint 内部：接收主进程帧 ──
 
+    def disconnect(self):
+        self._writer = None
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_result({"ok": False, "error": "CHANNEL_CLOSED"})
+
     def resolve(self, frame: dict) -> None:
         """唤醒 call_agent 的等待（收到 agent_call_response 帧时调用）。"""
         fut = self._pending.get(frame.get("req"))
@@ -225,6 +272,7 @@ class AgentBusClient:
             fut.set_result({
                 "ok": bool(frame.get("ok")),
                 "result": frame.get("result"),
+                **({"confirm": frame["confirm"]} if "confirm" in frame else {}),
                 "error": frame.get("error"),
             })
 

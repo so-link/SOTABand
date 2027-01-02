@@ -1,0 +1,6 @@
+# Tool template header imports requests; business logic uses stdlib only.
+# Keep this file ASCII: pip decodes requirements with the process locale (GBK on zh-CN Windows).
+requests==2.34.2
+# Temporary read-only HM telemetry WebSocket overlay (see _robot/hmtd_ws.py);
+# undocumented gateway web-console channel, remove when official local read API lands.
+websocket-client==1.9.2

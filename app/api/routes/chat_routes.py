@@ -203,6 +203,7 @@ async def chat_send(request: ChatRequest):
         try:
             async for event in agent_factory.execute_stream(
                 DEFAULT_INTERACTIVE_AGENT_ID,
+                chat_entry=True,
                 params={
                     "content": request.content,
                     "attachments": attachments,
@@ -383,7 +384,7 @@ async def platform_cancel_endpoint(request: PlatformConfirmRequest):
 async def platform_pending_endpoint(session_id: str = "default"):
     """查询会话当前的待确认操作（前端刷新后恢复卡片）。"""
     from core.chat_control import gateway
-    pending = gateway.pending_op(session_id)
+    pending = gateway.pending_op(session_id, owner=_platform_owner())
     return {"pending": pending}
 
 

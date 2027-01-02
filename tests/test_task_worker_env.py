@@ -98,11 +98,13 @@ def test_submit_passes_worker_env(monkeypatch, tmp_path):
     monkeypatch.setattr(tmod, "task_runs_dir", lambda: tmp_path / "runs")
     monkeypatch.setattr(tmod, "task_registry_file", lambda: tmp_path / "tasks.json")
     (tmp_path / "tasks.json").write_text("[]", encoding="utf-8")
-    monkeypatch.setattr(tmod, "subprocess", types.SimpleNamespace(Popen=fake_popen))
+    monkeypatch.setattr(tmod, "subprocess", types.SimpleNamespace(Popen=fake_popen, DEVNULL=-3))
 
     task = tmod.TaskManager().submit(
         name="t", command=["python", "-c", "pass"], owner="1000")
 
+    assert captured["stdin"] == captured["stdout"] == captured["stderr"] == -3
+    assert captured["close_fds"]
     assert task["owner"] == "1000"
     assert captured.get("env", {}).get("SOTABAND_USER_ID") == "1000"
 
@@ -115,6 +117,8 @@ def test_tool_venv_interpreter_loads_shared_lib(tmp_path):
     不存在就临时建一个不带 pip、不继承系统 site-packages 的），真实执行
     `dataset-prepare/tool.py` 的路径初始化段；cwd 不在项目根、`PYTHONPATH` 被剔除，
     共享库若只能靠主解释器或继承路径可达，这条会直接 `ModuleNotFoundError`。
+    同时验证 04 动作适配共享库 `_robot`（含 `config.py` 的 `.env.robot.local` 解析）在独立
+    解释器下也只依赖标准库与 `SOTABAND_ROOT` 可达。
     """
     import os
     import subprocess
@@ -147,7 +151,8 @@ def test_tool_venv_interpreter_loads_shared_lib(tmp_path):
     probe.write_text(
         "import os, sys\nfrom pathlib import Path\n" + header
         + "\nimport resources.tools._yolo.datasets as _d\n"
-        + "print('SHARED_LIB_OK', _d.__file__)\n",
+        + "import resources.tools._robot.config as _rc\n"
+        + "print('SHARED_LIB_OK', _d.__file__, _rc.__file__)\n",
         encoding="utf-8")
 
     env = {k: v for k, v in os.environ.items()
@@ -168,3 +173,47 @@ def test_tool_venv_interpreter_loads_shared_lib(tmp_path):
     assert "SHARED_LIB_OK" in out, f"独立 venv 里共享库 import 失败：\n{out[-2000:]}"
     assert "ModuleNotFoundError" not in out and "ImportError" not in out, out[-2000:]
     assert str(root) in out, "共享库不是从注入的 SOTABAND_ROOT 加载的"
+
+
+def test_uv_env_reads_cache_dir_from_dotenv(tmp_path, monkeypatch):
+    """板卡根分区紧张时可由 .env 的 UV_CACHE_DIR 把 uv/pip 缓存改到 /userdata。"""
+    from pathlib import Path
+
+    from core.resource import deps
+
+    root = tmp_path / "proj"
+    (root / "core" / "resource").mkdir(parents=True)
+    fake_deps = root / "core" / "resource" / "deps.py"
+    fake_deps.write_text("", encoding="utf-8")
+    (root / ".env").write_text(
+        "# 部署缓存\nUV_CACHE_DIR=/userdata/.uv-cache  # 根分区仅剩 2.9G\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(deps, "__file__", str(fake_deps), raising=False)
+    for key in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "UV_DEFAULT_INDEX", "UV_INDEX_URL"):
+        monkeypatch.delenv(key, raising=False)
+
+    env = deps.uv_env()
+    assert env["UV_CACHE_DIR"] == "/userdata/.uv-cache"
+    assert env["PIP_CACHE_DIR"] == str(Path("/userdata/.uv-cache") / "pip")
+    assert env["UV_DEFAULT_INDEX"] == deps.DEFAULT_UV_INDEX
+
+    # 宿主显式设置优先，不覆盖
+    monkeypatch.setenv("UV_CACHE_DIR", "/custom/cache")
+    assert deps.uv_env()["UV_CACHE_DIR"] == "/custom/cache"
+
+
+def test_cache_priority_and_windows_literals(tmp_path):
+    from core.resource.deps import resolve_cache_env
+
+    config = tmp_path / ".env"
+    config.write_text(
+        'UV_CACHE_DIR="D:\\cache # 1" # 注释\nPIP_CACHE_DIR=win#cache  # 注释\n',
+        encoding="utf-8-sig",
+    )
+    assert resolve_cache_env({}, config) == {
+        "UV_CACHE_DIR": r"D:\cache # 1", "PIP_CACHE_DIR": "win#cache",
+    }
+    host = {"UV_CACHE_DIR": "a", "PIP_CACHE_DIR": "b"}
+    assert resolve_cache_env(host, config) == host
+    assert resolve_cache_env({"UV_CACHE_DIR": "host"}, config)["PIP_CACHE_DIR"] == "win#cache"

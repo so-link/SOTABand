@@ -134,16 +134,16 @@ def test_cancel_blocks_confirm():
 
 def test_pending_for_returns_public_view():
     op = _new_op(session="vis")
-    view = confirm.pending_for("vis")
+    view = confirm.pending_for("vis", owner="alice")
     assert view and view["op_id"] == op.op_id
     assert "token" in view and "fingerprint" in view and "expires_at" in view
-    assert confirm.pending_for("other-session") is None
+    assert confirm.pending_for("other-session", owner="alice") is None
 
 
 def test_finish_caches_result_for_idempotency():
     op = _new_op()
     confirm.finish(op.op_id, "executed", result={"dataset_id": "d1"})
-    cached = confirm.cached_result(op.op_id)
+    cached = confirm.cached_result(op.op_id, owner=op.owner, token=op.token)
     assert cached and cached["status"] == "executed"
 
 
@@ -208,7 +208,7 @@ def test_run_tool_confirmed_flag_bypasses_second_confirm():
     calls = []
 
     async def _fake_run_tool(args, ctx):
-        calls.append((args.tool_id, args.params))
+        calls.append((args.tool_id, args.params, getattr(args, "run", None)))
         return {"status": "success", "output_format": "text", "message": "ok", "data": {}}
 
     # monkeypatch 无法替换「模块内直接引用」的名称，这里直接改注册表登记的
@@ -223,19 +223,37 @@ def test_run_tool_confirmed_flag_bypasses_second_confirm():
             owner="alice", session_id="u-rt"))
         assert r1["status"] == "pending" and calls == []
 
-        # 带 confirmed=True → 直接执行（handler 收到的是剥离该内部字段后的参数）
-        r2 = run_coro(gateway.platform_call(
+        # 外部入口（HTTP / 未登记帧）自报 confirmed=True → 直接拒绝，不执行
+        r_ext = run_coro(gateway.platform_call(
             "run_tool", {"tool_id": "any-tool", "params": {"a": 1}, "confirmed": True},
             owner="alice", session_id="u-rt"))
+        assert r_ext["status"] == "error" and "confirmed" in r_ext["error"]
+        assert calls == []
+
+        # 可信内部 Agent 帧带 confirmed=True → 直接执行（handler 收到剥离后的参数）
+        r2 = run_coro(gateway.platform_call(
+            "run_tool", {"tool_id": "any-tool", "params": {"a": 1}, "confirmed": True},
+            owner="alice", session_id="u-rt", allow_pre_confirmed=True))
         assert r2["status"] == "ok", r2
         assert calls and calls[0][0] == "any-tool"
+        assert calls[0][2] is None
+
+        # 进度运行标识已收归工具自有参数 progress_token，平台 run 字段不再透传
+        r3 = run_coro(gateway.platform_call(
+            "run_tool", {"tool_id": "any-tool", "params": {"a": 1},
+                         "confirmed": True, "run": "r-abc"},
+            owner="alice", session_id="u-rt", allow_pre_confirmed=True))
+        assert r3["status"] == "error" and "参数校验失败" in r3["error"]
+        assert calls[-1][2] is None
     finally:
         tool.handler = original_handler
 
     # LLM 可见 schema 里不能暴露 confirmed
     for s in reg.schemas():
         if s["function"]["name"] == "run_tool":
-            assert "confirmed" not in (s["function"]["parameters"].get("properties") or {})
+            props = s["function"]["parameters"].get("properties") or {}
+            assert "confirmed" not in props
+            assert "run" not in props
 
 
 def test_read_tool_never_creates_pending():
@@ -342,7 +360,7 @@ def test_pending_card_requires_audit_receipt(monkeypatch):
             "run_tool", {"tool_id": "any-tool", "params": {"a": 1}},
             owner="alice", session_id="s-strict-card"))
         assert r["status"] == "error" and "审计" in r["error"]
-        assert confirm.pending_for("s-strict-card") is None
+        assert confirm.pending_for("s-strict-card", owner="alice") is None
     finally:
         tool.handler = original_handler
 
@@ -384,6 +402,41 @@ def test_confirm_execute_requires_audit_receipt(monkeypatch):
         tool.handler = original_handler
 
 
+def test_confirm_failure_passes_detail_and_caches_it():
+    """确认执行失败透传 detail；幂等重试缓存也带 detail。"""
+    async def _fake_run_tool(args, ctx):
+        return {"error": "执行失败: bad params",
+                "detail": {"field": "p", "expected": {"min": 0}}}
+
+    tool = reg.get("run_tool")
+    original_handler = tool.handler
+    tool.handler = _fake_run_tool
+    try:
+        r1 = run_coro(gateway.platform_call(
+            "run_tool", {"tool_id": "any-tool", "params": {"a": 1}},
+            owner="alice", session_id="s-detail-exec"))
+        assert r1["status"] == "pending"
+        card = r1["confirm"]
+        r2 = run_coro(gateway.confirm_op(
+            card["op_id"], owner="alice", token=card["token"],
+            fingerprint=card["fingerprint"]))
+        assert r2["status"] == "error"
+        assert r2["detail"] == {"field": "p", "expected": {"min": 0}}
+        r3 = run_coro(gateway.confirm_op(
+            card["op_id"], owner="alice", token=card["token"],
+            fingerprint=card["fingerprint"]))
+        assert r3.get("idempotent") is True
+        assert r3["detail"] == {"field": "p", "expected": {"min": 0}}
+    finally:
+        tool.handler = original_handler
+
+
+def test_failure_detail_falls_back_to_data():
+    assert gateway._failure_detail({"error": "x", "data": {"a": 1}}) == {"a": 1}
+    assert gateway._failure_detail({"error": "x", "detail": {}, "data": {"a": 1}}) == {}
+    assert gateway._failure_detail({"error": "x"}) is None
+
+
 def test_read_path_audit_stays_lenient(monkeypatch):
     """只读路径：审计失败仍正常返回结果（对话可用性优先）。"""
     import core.chat_control.registry as _reg
@@ -404,3 +457,24 @@ def test_read_path_audit_stays_lenient(monkeypatch):
         assert r["status"] == "ok"
     finally:
         _reg._REGISTRY.pop("strict_demo_read", None)
+
+
+async def test_same_session_separate_pending_and_authenticated_replay():
+    first = _new_op(session="same", owner="alice")
+    other = _new_op(session="same", owner="bob")
+    for op in (first, other):
+        assert gateway.pending_op("same", owner=op.owner)["op_id"] == op.op_id
+    confirm.mark_confirmed(first.op_id, owner=first.owner, token=first.token)
+    confirm.finish(first.op_id, "failed", error="x", detail={"private": 1})
+    for owner, token, fp in [
+        (other.owner, first.token, first.fp),
+        (first.owner, other.token, first.fp),
+        (first.owner, first.token, "different"),
+    ]:
+        receipt = await gateway.confirm_op(first.op_id, owner=owner, token=token, fingerprint=fp)
+        assert receipt["status"] == "error"
+        assert "detail" not in receipt and "result" not in receipt
+    replay = await gateway.confirm_op(first.op_id, owner=first.owner, token=first.token)
+    assert replay["idempotent"] and replay["detail"] == {"private": 1}
+    assert gateway.pending_op("same", owner="bob")["op_id"] == other.op_id
+    confirm.cancel(other.op_id, other.owner)

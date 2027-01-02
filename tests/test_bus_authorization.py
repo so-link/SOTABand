@@ -228,15 +228,18 @@ async def test_factory_call_agent_embeds_trusted_uid():
 
 @pytest.mark.asyncio
 async def test_proxy_call_forwards_user_id_and_tolerates_legacy_frames():
-    """Agent→Agent 转发保留 user_id；旧帧缺字段不崩（回退 None）。"""
+    """Agent→Agent 转发使用主进程绑定身份，忽略帧内自报值。"""
     from core.agent.factory import AgentFactory
 
     f = AgentFactory()
     proc = _FakeProc()
     f._processes["b"] = proc
 
+    _bind_round(f)
+
     async def drive(frame_in, expect_uid):
-        task = asyncio.ensure_future(f._proxy_call("a", frame_in))
+        frame_in["run"] = {"req_id": "active"}
+        task = asyncio.ensure_future(f._proxy_call("a", frame_in, f._instances["a"]))
         while not proc.frames:
             await asyncio.sleep(0.01)
         fwd = proc.frames.pop(0)
@@ -247,12 +250,12 @@ async def test_proxy_call_forwards_user_id_and_tolerates_legacy_frames():
             "req": fwd["req"], "ok": True, "result": {}})
         await asyncio.wait_for(task, timeout=5)
 
-    # 新帧：子进程侧带受信 user_id
+    # 自报身份与登记不符
     await drive({"type": "agent_call", "req": "a#1", "to": "b",
-                 "method": "m", "params": {}, "user_id": "1001"}, "1001")
-    # 旧帧：无 user_id 字段，转发不崩、被调侧收到 None 自行回退
+                 "method": "m", "params": {}, "user_id": "1001"}, "1000")
+    # 未自报身份也按主进程登记值转发
     await drive({"type": "agent_call", "req": "a#2", "to": "b",
-                 "method": "m", "params": {}}, None)
+                 "method": "m", "params": {}}, "1000")
 
 
 # ── 子进程侧：帧 user_id → RPC 处理身份 ──
@@ -403,6 +406,15 @@ def _collect_frames(f, agent_id):
     return f._processes[agent_id].frames
 
 
+def _bind_round(f):
+    from core.agent.factory import AgentInstanceRecord
+
+    rec = AgentInstanceRecord("a", "a", "", 1, f._processes.setdefault("a", _FakeProc()), "")
+    rec.state, rec.execute_req, rec.execute_session = "ready", "active", "s1"
+    f._instances["a"] = rec
+    f._exec_uid["a"] = "1000"
+
+
 @pytest.mark.asyncio
 async def test_platform_call_forged_uid_rejected():
     """execute 登记 uid=1000 后，子进程发 user_id=0 的帧必须被拒。"""
@@ -411,11 +423,11 @@ async def test_platform_call_forged_uid_rejected():
     f = AgentFactory()
     proc = _FakeProc()
     f._processes["a"] = proc
-    f._exec_uid["a"] = "1000"
+    _bind_round(f)
 
     async def drive():
         await f._handle_platform_call("a", {
-            "v": 1, "dir": "o", "type": "platform_call", "req": "r1",
+            "v": 1, "dir": "o", "type": "platform_call", "run": {"req_id": "active"}, "req": "r1",
             "tool": "list_datasets", "args": {}, "user_id": "0"})
 
     await asyncio.wait_for(drive(), timeout=10)
@@ -434,6 +446,7 @@ async def test_platform_call_bound_uid_authoritative():
 
     async def fake_platform_call(name, args, *, owner, session_id="default", **kw):
         seen["owner"] = owner
+        seen["allow_pre_confirmed"] = kw.get("allow_pre_confirmed")
         return {"status": "ok", "tool": name, "result": {}}
 
     orig = gateway.platform_call
@@ -442,11 +455,12 @@ async def test_platform_call_bound_uid_authoritative():
         f = AgentFactory()
         proc = _FakeProc()
         f._processes["a"] = proc
-        f._exec_uid["a"] = "1000"
+        _bind_round(f)
         await f._handle_platform_call("a", {
-            "v": 1, "dir": "o", "type": "platform_call", "req": "r1",
+            "v": 1, "dir": "o", "type": "platform_call", "run": {"req_id": "active"}, "req": "r1",
             "tool": "list_datasets", "args": {}, "user_id": "default"})
         assert seen.get("owner") == "1000"
+        assert seen.get("allow_pre_confirmed") is False
     finally:
         gateway.platform_call = orig
 
@@ -465,9 +479,9 @@ def test_workspace_audit_owner_rebound_to_registered_uid():
     audit.record = fake_record
     try:
         f = AgentFactory()
-        f._exec_uid["a"] = "1000"
+        _bind_round(f)
         f._handle_workspace_audit({
-            "type": "workspace_audit", "op_id": "op1", "session_id": "s1",
+            "type": "workspace_audit", "run": {"req_id": "active"}, "op_id": "op1", "session_id": "s1",
             "owner": "0", "tool": "t", "args": {}, "risk": "write",
             "status": "executed"}, src="a")
         assert recorded["owner"] == "1000" and recorded["uid"] == "1000"
@@ -488,9 +502,9 @@ async def test_platform_call_cancel_op_uses_bound_owner():
         f = AgentFactory()
         proc = _FakeProc()
         f._processes["a"] = proc
-        f._exec_uid["a"] = "1000"
+        _bind_round(f)
         await f._handle_platform_call("a", {
-            "v": 1, "dir": "o", "type": "platform_call", "req": "r1",
+            "v": 1, "dir": "o", "type": "platform_call", "run": {"req_id": "active"}, "req": "r1",
             "tool": "cancel_platform_op", "action": "cancel_op", "op_id": op.op_id,
             "user_id": "default"})
         frame = _collect_frames(f, "a")[0]
@@ -515,14 +529,14 @@ async def test_bus_client_cancel_platform_op_roundtrip():
         f = AgentFactory()
         proc = _FakeProc()
         f._processes["a"] = proc
-        f._exec_uid["a"] = "1000"
+        _bind_round(f)
 
         bus = AgentBusClient("a")
 
         async def fake_send(frame: dict) -> bool:
             # 模拟主进程收到子进程 stdout 帧并回写 platform_call_response 到子进程
             assert frame["type"] == "platform_call" and frame.get("action") == "cancel_op"
-            await f._handle_platform_call("a", frame)
+            await f._handle_platform_call("a", {**frame, "run": {"req_id": "active"}})
             resp = proc.frames[-1]
             assert resp["type"] == "platform_call_response" and resp.get("req") == frame.get("req")
             bus.resolve_platform(resp)
@@ -551,11 +565,11 @@ async def test_platform_call_cancel_op_rejects_forged_and_cross_user():
         f = AgentFactory()
         proc = _FakeProc()
         f._processes["a"] = proc
-        f._exec_uid["a"] = "1000"
+        _bind_round(f)
 
         # 1) 自报 uid=0 与登记 uid=1000 不符 → 拒绝，op 保持 pending
         await f._handle_platform_call("a", {
-            "v": 1, "dir": "o", "type": "platform_call", "req": "r1",
+            "v": 1, "dir": "o", "type": "platform_call", "run": {"req_id": "active"}, "req": "r1",
             "tool": "cancel_platform_op", "action": "cancel_op", "op_id": op_mine.op_id,
             "user_id": "0"})
         r1 = _collect_frames(f, "a")[-1]["result"]
@@ -564,7 +578,7 @@ async def test_platform_call_cancel_op_rejects_forged_and_cross_user():
 
         # 2) 身份正常但试图取消 owner=2000 的 op → gateway.cancel_op 拒绝
         await f._handle_platform_call("a", {
-            "v": 1, "dir": "o", "type": "platform_call", "req": "r2",
+            "v": 1, "dir": "o", "type": "platform_call", "run": {"req_id": "active"}, "req": "r2",
             "tool": "cancel_platform_op", "action": "cancel_op", "op_id": op_other.op_id,
             "user_id": "1000"})
         r2 = _collect_frames(f, "a")[-1]["result"]
@@ -573,3 +587,137 @@ async def test_platform_call_cancel_op_rejects_forged_and_cross_user():
     finally:
         confirm._ops.pop(op_mine.op_id, None)
         confirm._ops.pop(op_other.op_id, None)
+
+
+@pytest.mark.asyncio
+async def test_chat_platform_round_and_instance_lifetime(monkeypatch):
+    from core.agent.factory import AgentFactory, AgentInstanceRecord
+    from core.chat_control import gateway
+
+    f = AgentFactory()
+    aid = "interactive-agent"
+    proc = _FakeProc()
+    path = "resources/agents/implementations/interactive_agent"
+    rec = AgentInstanceRecord(aid, aid, "", 1, proc, path, state="ready")
+    f._instances[aid], f._processes[aid], f._outputs[aid] = rec, proc, rec.output_queue
+    calls = []
+
+    async def invoke(name, args, **kwargs):
+        calls.append(kwargs)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(gateway, "platform_call", invoke)
+    old_frame = None
+    for uid in ("1001", "1002"):
+        stream = f.execute_stream(aid, context={"user_id": uid, "session_id": "s"}, chat_entry=True)
+        waiting = asyncio.create_task(anext(stream))
+        async with asyncio.timeout(2):
+            while not rec.execute_req:
+                await asyncio.sleep(0)
+        frame = {"type": "platform_call", "req": "local", "run": {"req_id": rec.execute_req},
+                 "tool": "run_tool", "args": {"confirmed": True}}
+        if old_frame:
+            await f._handle_platform_call(aid, old_frame, rec)
+            assert proc.frames[-1]["result"]["status"] == "error"
+        await f._handle_platform_call(aid, frame, rec)
+        assert calls[-1] == {"owner": uid, "session_id": "s", "allow_pre_confirmed": True}
+        rec.emit({"event": "done"})
+        assert (await waiting)["event"] == "done"
+        await stream.aclose()
+        assert aid not in f._exec_uid and rec.execute_req is None
+        await f._handle_platform_call(aid, frame, rec)
+        assert proc.frames[-1]["result"]["status"] == "error"
+        old_frame = frame
+    f._instances[aid] = AgentInstanceRecord(aid, aid, "", 2, _FakeProc(), path, state="ready")
+    await f._handle_platform_call(aid, old_frame, rec)
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resident", [False, True])
+async def test_graph_rejects_platform_and_audit(monkeypatch, resident):
+    from core.agent.factory import AgentFactory
+    from core.chat_control import audit
+
+    f = AgentFactory()
+    _bind_round(f)
+    rec = f._instances["a"]
+    rec.graph_node = not resident
+    if resident:
+        rec.node_handlers["node"] = object()
+    monkeypatch.setattr(audit, "record", lambda **kw: pytest.fail("不应写入审计"))
+    frame = {"type": "platform_call", "tool": "run_tool", "req": "r", "run": {"req_id": "active"}}
+    await f._route_frame("a", frame)
+    reply = rec.proc.frames[-1]
+    assert reply["req"] == "r" and reply["type"] == "platform_call_response"
+    assert reply["result"] == {"status": "error", "error": "V2_BUS_DISABLED"}
+    await f._route_frame("a", {**frame, "type": "workspace_audit"})
+
+
+@pytest.mark.asyncio
+async def test_delegated_tool_uses_parent_session_without_preconfirmation(monkeypatch):
+    from core.agent.factory import AgentFactory, AgentInstanceRecord
+    from core.chat_control import confirm, gateway
+
+    f = AgentFactory()
+    _bind_round(f)
+    parent = f._instances["a"]
+    parent.chat_entry = True
+    child = AgentInstanceRecord("b", "b", "", 1, _FakeProc(), "", state="ready")
+    f._instances["b"], f._processes["b"] = child, child.proc
+    op = confirm.create(tool="run_tool", args={}, risk="write", summary="检查",
+                        args_view={}, owner="1000", session_id="s1")
+    seen = []
+
+    async def invoke(name, args, **kw):
+        seen.append(kw)
+        return {"status": "pending", "confirm": op.public()}
+
+    monkeypatch.setattr(gateway, "platform_call", invoke)
+    task = asyncio.create_task(f._proxy_call("a", {
+        "req": "a#1", "run": {"req_id": "active"}, "to": "b", "method": "execute",
+    }, parent))
+    async with asyncio.timeout(2):
+        while not child.proc.frames:
+            await asyncio.sleep(0)
+    rpc = child.proc.frames[0]
+    frame = {"type": "platform_call", "req": "b#1", "run": rpc["run"], "tool": "run_tool"}
+    await f._handle_platform_call("b", frame, child)
+    assert seen == [{"owner": "1000", "session_id": "s1", "allow_pre_confirmed": False}]
+    await f._route_frame("b", {"type": "agent_reply", "req": rpc["req"], "ok": True,
+                               "result": {"pending_op_id": op.op_id}})
+    await task
+    assert parent.proc.frames[-1]["confirm"]["token"] == op.token
+    confirm.cancel(op.op_id, op.owner)
+    assert not child.caller_uids and not child.caller_sessions
+    await f._handle_platform_call("b", frame, child)
+    assert child.proc.frames[-1]["result"]["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_disconnected_round_revokes_identity_before_async_cancel(monkeypatch):
+    from core.agent.factory import AgentFactory
+
+    f = AgentFactory()
+    _bind_round(f)
+    rec = f._instances["a"]
+    f._outputs["a"] = rec.output_queue
+    cancellations = []
+
+    async def cancel(aid, *, req_id, expected, timeout):
+        cancellations.append((aid, req_id, expected))
+        return {"stage": "stopped"}
+
+    monkeypatch.setattr(f, "cancel_scope", cancel)
+    stream = f.execute_stream("a", context={"user_id": "1002"})
+    waiting = asyncio.create_task(anext(stream))
+    async with asyncio.timeout(2):
+        while not rec.proc.frames:
+            await asyncio.sleep(0)
+    req = rec.execute_req
+    rec.emit({"event": "content", "data": {"text": "x"}})
+    await waiting
+    await stream.aclose()
+    assert req and rec.execute_req is None and "a" not in f._exec_uid
+    await f._await_interrupt_idle("a")
+    assert cancellations == [("a", req, rec)]

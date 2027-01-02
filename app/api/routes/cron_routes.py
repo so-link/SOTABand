@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from core.cron import runner, store
 from core.cron.cron_parse import CronError
@@ -25,14 +25,23 @@ router = APIRouter()
 
 class JobPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
-    kind: str = Field(..., pattern="^(tool|agent)$")
+    kind: str = Field(..., pattern="^(tool|agent|scheme)$")
     target_id: str = Field(..., min_length=1)
     params: dict[str, Any] = Field(default_factory=dict)
     cron: str = Field(..., min_length=5)
     timezone: str = ""
     enabled: bool = True
-    timeout: int = Field(600, ge=5, le=7200)
+    timeout: int | None = Field(None, gt=0)
     misfire: str = Field("skip", pattern="^(skip|fire_once)$")
+
+    @model_validator(mode="after")
+    def timeout_for_kind(self):
+        if self.kind != "scheme":
+            if "timeout" not in self.model_fields_set:
+                self.timeout = 600
+            if self.timeout is None or not 5 <= self.timeout <= 7200:
+                raise ValueError("工具/智能体超时须为 5–7200 秒")
+        return self
 
 
 def _with_display(job: dict[str, Any]) -> dict[str, Any]:
@@ -75,7 +84,7 @@ async def create_job(payload: JobPayload):
         "name": payload.name, "kind": payload.kind, "target_id": payload.target_id,
         "params": payload.params, "cron": cron, "timezone": tz,
         "enabled": payload.enabled, "owner": me or "",
-        "timeout": payload.timeout, "misfire": payload.misfire, "next_run_at": ts,
+        "timeout": payload.timeout or 0, "misfire": payload.misfire, "next_run_at": ts,
     }, uid=me)
     cron_scheduler.upsert(job["id"], me)
     return {"job": _with_display(job)}
@@ -98,7 +107,7 @@ async def update_job(job_id: str, payload: JobPayload):
     job = store.update(job_id, {
         "name": payload.name, "kind": payload.kind, "target_id": payload.target_id,
         "params": payload.params, "cron": cron, "timezone": tz,
-        "enabled": payload.enabled, "timeout": payload.timeout,
+        "enabled": payload.enabled, "timeout": payload.timeout or 0,
         "misfire": payload.misfire, "next_run_at": ts,
     }, uid=me)
     cron_scheduler.upsert(job_id, me)
@@ -162,7 +171,11 @@ async def cron_options():
     from core.resource.registry.agent_registry import AgentRegistry
     from core.resource.registry.tool_registry import ToolRegistry
     tools = await ToolRegistry().list_all()
-    agents = await AgentRegistry().list_all()
+    from core.scheme.graph_models import GraphScheme
+    from core.scheme.store import SchemeStore
+    from core.user_paths import user_home
+    agents = await AgentRegistry().list_all(get_current_user_id())
+    schemes = SchemeStore(user_home() / "schemes").load(problems=[])
     return {
         "tools": [
             {"id": t["id"], "name": t.get("name") or t["id"],
@@ -173,6 +186,12 @@ async def cron_options():
             {"id": a["id"], "name": a.get("name") or a["id"],
              "description": (a.get("description") or "")[:120]}
             for a in agents
+        ],
+        "schemes": [
+            {"id": s.scheme_id, "name": s.name or s.scheme_id,
+             "fields": next(n.model_dump()["fields"] for n in s.nodes if n.kind == "start")}
+            for s in schemes if isinstance(s, GraphScheme) and s.enabled
+            and any(n.kind == "start" for n in s.nodes)
         ],
         "timezones": ["Asia/Shanghai", "UTC", "Asia/Tokyo", "Europe/London", "America/New_York"],
     }

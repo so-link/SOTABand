@@ -1,3 +1,5 @@
+import type { ResourceContract } from '@/types/graph'
+import { request } from './management'
 import type { AgentGovernanceMeta } from '@/types/resources'
 /** Agent CRUD API 服务 */
 const BASE_URL = ''
@@ -47,6 +49,8 @@ async function _consumeSse(
 }
 
 export const agentApi = {
+  contract: (spec_md: string) =>
+    request<{contract: ResourceContract | null}>('schemes/graph/contract', 'POST', {kind: 'agent', spec_md}),
   async generateSpec(
     description: string,
     role?: string,
@@ -127,7 +131,7 @@ export const agentApi = {
   },
 
   /** 保存手工编辑后的 MD 规范文档 */
-  async saveSpec(agentId: string, specMd: string, governance?: AgentGovernanceMeta): Promise<{ saved: string }> {
+  async saveSpec(agentId: string, specMd: string, governance?: Partial<AgentGovernanceMeta>): Promise<{ saved: string }> {
     const res = await fetch(`${BASE_URL}/api/agent/${encodeURIComponent(agentId)}/save-spec`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ spec_md: specMd, governance }),

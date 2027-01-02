@@ -25,11 +25,18 @@ def _debug_exec_timeout() -> float:
     return get_debug_exec_timeout()
 
 
-def debug_round_limit(entry: dict | None, requested: int) -> int:
+def debug_round_limit(entry: dict | None, requested: int, *, draft=None) -> int:
+    """新工具可以提交草稿限制。已有条目取两者更严的值，草稿不提供任何权限。"""
     from core.resource.governance import ToolGovernanceMeta
 
-    meta = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
-    return min(requested, 1) if meta.controlled or not meta.retryable else requested
+    limits = [draft] if draft is not None else []
+    if entry is not None or not limits:
+        limits.append(ToolGovernanceMeta.model_validate((entry or {}).get("governance", {})))
+    for meta in limits:
+        if meta.side_effect != "none":
+            return 1
+        requested = min(requested, meta.max_debug_rounds or requested)
+    return requested
 
 
 def _debug_max_rounds() -> int:
@@ -200,7 +207,11 @@ def _call_tool(tool_name: str, **params) -> dict:
             break
     if tool_dir is None:
         return {"status": "failed", "message": f"Tool '{tool_name}' (id={tool_id}) not found"}
+    from core.executor.tool_executor import ToolExecutor
     tool_file = tool_dir / "tool.py"
+    blocked = ToolExecutor._registry_gate(tool_id, tool_file.read_bytes().decode("utf-8"))
+    if blocked is not None:
+        return blocked
     py_exe = sys.executable
     for _rel in (("bin", "python"), ("Scripts", "python.exe")):
         _cand = tool_dir.joinpath(".venv", *_rel)
@@ -210,7 +221,7 @@ def _call_tool(tool_name: str, **params) -> dict:
     script = f"import json, sys; sys.path.insert(0, {str(_PROJECT_ROOT)!r}); exec(open({str(tool_file)!r}, encoding='utf-8').read()); print(json.dumps(execute(**{params!r}), default=str, ensure_ascii=False))"
     # encoding/errors 必须显式：工具输出是含中文的 UTF-8 JSON，
     # Windows 下 text=True 默认按 GBK 解码会直接 UnicodeDecodeError
-    proc = _sp.run([py_exe, "-c", script], capture_output=True, text=True,
+    proc = _sp.run([py_exe, "-c", script], stdin=_sp.DEVNULL, capture_output=True, text=True,
                    encoding="utf-8", errors="replace", timeout=30)
     try:
         return json.loads(proc.stdout.strip())
@@ -897,7 +908,7 @@ FINAL CHECKLIST (verify before output):
         from core.resource.registry.tool_registry import find_tool_entry
         from core.security.trusted_boundary import scan_registered
 
-        scan = scan_registered(code, tid, (find_tool_entry(tid) or {}).get("governance"))
+        scan = scan_registered(code, tid, (find_tool_entry(tid) or {}).get("governance"), resource_kind="tool")
         if not scan.ok:
             msg = "静态安全审查未通过：\n" + "\n".join(f"- {e}" for e in scan.errors)
             return {
@@ -921,7 +932,7 @@ FINAL CHECKLIST (verify before output):
             else:
                 result = await asyncio.wait_for(exec_coro, timeout=exec_timeout + 10)
         except TimeoutError:
-            result = {"status": "failed", "message": f"工具执行超时 ({exec_timeout}秒)", "error": "TimeoutError"}
+            result = {"status": "failed", "message": f"工具执行超时 ({exec_timeout}秒)", "error": "TimeoutError", "dispatch_state": "unknown"}
         except Exception as e:
             # 执行器本身抛异常时，把堆栈保留下来供自动调试定位
             logger.debug("sandbox_execute 捕获异常", exc_info=True)
@@ -931,7 +942,12 @@ FINAL CHECKLIST (verify before output):
                 "message": f"工具执行失败: {e!s}\n\nTraceback:\n{_tb.format_exc()}",
                 "error": f"{type(e).__name__}: {e!s}",
                 "stderr": _tb.format_exc(),
+                "dispatch_state":"unknown",
             }
+
+        if (result.get("code") in ("TIMEOUT","UNKNOWN") or result.get("status")=="unknown"
+                or result.get("dispatch_state") in ("unknown","dispatched")):
+            result.update(status="unknown",dispatch_state="unknown")
 
         # 失败时若 stderr 为空（工具自身 try/except 吞掉了异常），
         # 把完整结果补进 stderr —— 自动调试依赖 stderr 定位问题，
@@ -956,6 +972,7 @@ FINAL CHECKLIST (verify before output):
             stderr = "\n".join(parts)
 
         return {
+            "dispatch_state": result.get("dispatch_state"),
             "exit_code": 0 if result.get("status") == "success" else 1,
             "stdout": json.dumps(result, ensure_ascii=False),
             "stderr": stderr,
@@ -985,7 +1002,7 @@ FINAL CHECKLIST (verify before output):
         )
         proc = subprocess.run(
             [python_exe, "-c", probe, module_name], check=False,
-            capture_output=True, text=True, timeout=30,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
         )
         return proc.returncode == 0
 
@@ -1080,6 +1097,7 @@ FINAL CHECKLIST (verify before output):
                 ) + extra_flags
                 proc = subprocess.Popen(
                     parts,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     # pip 在中文 Windows 上会输出中文警告，按系统默认 GBK 解码会炸
@@ -1329,7 +1347,7 @@ FINAL CHECKLIST (verify before output):
 
     # ── 自动调试 ──
 
-    async def auto_debug_stream(self, spec_md: str, code: str, test_input: dict, tool_id: str, max_rounds: int | None = None, stop_event=None):
+    async def auto_debug_stream(self, spec_md: str, code: str, test_input: dict, tool_id: str, max_rounds: int | None = None, stop_event=None, *, draft=None):
         """自动调试生成器：执行→LLM分析→改代码→再执行。
         stop_event: asyncio.Event，设置时中断调试。
         CancelledError: producer_task.cancel() 时抛出，立即退出。
@@ -1341,7 +1359,7 @@ FINAL CHECKLIST (verify before output):
 
         if max_rounds is None:
             max_rounds = _debug_max_rounds()
-        max_rounds = debug_round_limit(find_tool_entry(tool_id), max_rounds)
+        max_rounds = debug_round_limit(find_tool_entry(tool_id), max_rounds, draft=draft)
 
         current_code = code
         set_debug_running(tool_id)
@@ -1492,6 +1510,10 @@ FINAL CHECKLIST (verify before output):
                     success = True
 
             yield {"event": "exec_result", "round": round_num, "stdout": exec_result["stdout"], "stderr": exec_result["stderr"], "success": success}
+
+            if exec_result.get("dispatch_state") == "unknown":
+                yield {"event":"stopped","round":round_num,"message":"执行结果未知，已停止自动调试"}
+                return
 
             # ── ②b 运行时安全事件上报 ──
             if isinstance(output_data, dict) and output_data.get("_security_violations"):

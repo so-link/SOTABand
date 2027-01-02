@@ -92,7 +92,7 @@ def test_bound_child_guard():
 import os
 from core.api import policy
 policy.bind_child('agent','dev')
-for key in ('SOTABAND_AGENT_ID','SOTABAND_MODE','SOTABAND_TOOL_CONTEXT','SOTABAND_RESOURCE_SCOPE'):
+for key in ('SOTABAND_AGENT_ID','SOTABAND_MODE','SOTABAND_TOOL_CONTEXT','SOTABAND_RESOURCE_SCOPE','SOTABAND_API_PERMISSIONS'):
     for fn in (lambda: os.putenv(key,'x'),lambda: os.unsetenv(key)):
         try:
             fn()

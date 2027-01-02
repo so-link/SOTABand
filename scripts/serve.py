@@ -273,7 +273,8 @@ def _modules_installed(py: Path, modules: tuple[str, ...]) -> bool:
 
 def deps_installed(py: Path) -> bool:
     """用目标解释器探测后端核心依赖是否已装（存在性探测，不真实 import）"""
-    return _modules_installed(py, _CORE_PY_MODULES)
+    modules = _CORE_PY_MODULES + (("tzdata",) if IS_WIN else ())
+    return _modules_installed(py, modules)
 
 
 def file_parse_deps_installed(py: Path) -> bool:
@@ -331,7 +332,8 @@ def step_python_deps(py: Path, skip_tools: bool, mirror: str = "",
     # uv 是唯一的包管理面：缺失时先 venv 内 pip 引导，之后全部安装经 uv
     if not _install_allowed():
         if not deps_installed(py):
-            fail("禁止在线安装，项目依赖未就绪，请预装依赖")
+            hint = "（Windows 需包含 tzdata）" if IS_WIN else ""
+            fail(f"禁止在线安装，项目依赖未就绪，请预装依赖{hint}")
         if not file_parse_deps_installed(py):
             info("⚠ 缺少 openpyxl/pypdf：引用文件（Excel/PDF）内容提取暂不可用，其余功能不受影响")
         info("禁止在线安装，沿用预装环境，跳过工具依赖同步")
@@ -360,12 +362,12 @@ def step_python_deps(py: Path, skip_tools: bool, mirror: str = "",
         _check_install_allowed()
         code = run([uv, "pip", "install", "-e", pkg_spec, "--python", str(py),
                     *_deps.uv_source_args()], cwd=ROOT, env=uv_env(), check=False)
-        if code != 0 and _deps.wheelhouse_dirs() and not _deps.local_only():
+        if isinstance(code, int) and code != 0 and _deps.wheelhouse_dirs() and not _deps.local_only():
             info("联网安装失败，改用本地 wheelhouse 离线安装重试 ...")
             code = run([uv, "pip", "install", "-e", pkg_spec, "--python", str(py),
                         *_deps.uv_source_args(force_offline=True)],
                        cwd=ROOT, env=uv_env(), check=False)
-        if code != 0:
+        if isinstance(code, int) and code != 0:
             fail(f"Python 依赖安装失败 (exit {code})")
         ok("Python 依赖安装完成")
         _write_deps_marker(fingerprint)
@@ -853,6 +855,13 @@ def main():
     a = ap.parse_args()
     if a.command not in ("stop", "status") and os.getenv("SOTABAND_MODE", "").strip().lower() == "onboard":
         fail("serve.py 仅用于 workbench，请使用 python -m app.onboard")
+
+    if a.command != "stop":
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from core.resource.deps import resolve_cache_env
+
+        os.environ.update(resolve_cache_env(os.environ, ROOT / ".env"))
 
     if a.offline:
         # 显式命令行开关：进程环境变量优先级高于 .env，故本次运行覆盖生效

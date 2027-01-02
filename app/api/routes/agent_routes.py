@@ -13,6 +13,7 @@ from fastapi import APIRouter, Form, HTTPException
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
+from app.api.deps import spec_validation
 from app.api.schemas.agent_schemas import (
     AgentExecuteRequest,
     GenerateCodeRequest,
@@ -22,7 +23,14 @@ from app.api.schemas.agent_schemas import (
 from core.agent.factory import agent_factory
 from core.llm.client import create_gen_llm_client
 from core.resource.builder.agent_builder import AgentCodeBuilder
-from core.resource.governance import AgentGovernanceMeta, registration
+from core.resource.governance import (
+    AgentGovernanceMeta,
+    frontmatter,
+    registration,
+    spec_text,
+    spec_updates,
+    with_contract,
+)
 from core.resource.registry.agent_registry import AgentRegistry
 from core.user_context import get_current_user_id
 
@@ -648,13 +656,16 @@ async def register_agent(req: RegisterAgentRequest):
 
     # 落库前归一化：flow/apis 里的工具显示名 → 真实工具 id，
     # 之后所有引用一律基于归一化后的 spec_md 落库
-    spec_md = AgentCodeBuilder.normalize_tool_refs(req.spec_md)
+    with spec_validation():
+        has_contract = req.contract is not None or "contract" in frontmatter(req.spec_md)
+    # V2 uses declared tool IDs. V1 text substitution must not touch YAML defaults.
+    spec_md = req.spec_md if has_contract else AgentCodeBuilder.normalize_tool_refs(req.spec_md)
 
     # 引用静态校验：引用根非法 / stepN 越界 → 落库前拦截。
     # 与上面的静态安全审查配套：那一条拦代码，这一条拦规范里的引用写错。
     # （「多写了一层 data」这类静态查不出——取决于工具实际返回结构，
     #   只能运行期由 resolve_refs_diagnosed 告警。）
-    ref_problems = AgentCodeBuilder.validate_spec_refs(spec_md)
+    ref_problems = [] if has_contract else AgentCodeBuilder.validate_spec_refs(spec_md)
     if ref_problems:
         raise HTTPException(400, "规范中的引用存在问题：\n" + "\n".join(ref_problems))
 
@@ -676,12 +687,15 @@ async def register_agent(req: RegisterAgentRequest):
         from app.api.deps import ensure_can_touch_builtin
         ensure_can_touch_builtin(_prev.get("source"), action="覆盖")
 
-    data = registration(spec_md, req.governance, AgentGovernanceMeta, _prev)
+    with spec_validation():
+        data = registration(with_contract(spec_md, req.contract), req.governance, AgentGovernanceMeta, _prev)
+        if data.get("contract") and req.role == "interactive":
+            raise ValueError("interactive Agent 不能声明 V2 contract")
     spec_md = data["raw_md"]
     if req.code.strip():
         from core.security.trusted_boundary import scan_registered
 
-        scan = scan_registered(req.code,agent_id,data.get("governance"))
+        scan = scan_registered(req.code,agent_id,data.get("governance"), resource_kind="agent")
         if not scan.ok:
             raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
         # core API 约束线（review）：按 review_mode 灰度；Agent 此前只接了
@@ -697,7 +711,7 @@ async def register_agent(req: RegisterAgentRequest):
     # 都显示为「通用任务」（tools 恒为空）。
     tool_ids: list[str] = []
     try:
-        for tr in AgentCodeBuilder._extract_tool_refs(spec_md):
+        for tr in (() if has_contract else AgentCodeBuilder._extract_tool_refs(spec_md)):
             if tr.get("id") and tr["id"] not in tool_ids:
                 tool_ids.append(tr["id"])
     except Exception:
@@ -723,25 +737,18 @@ async def register_agent(req: RegisterAgentRequest):
         "visibility": visibility,
     }
 
-    registered_id = await registry.register(resource)
+    # Snapshot before register replaces the old spec.
+    from core.resource.versioning import VersionStore
+    impl_dir = registry._get_impl_dir(visibility) / agent_id
+    VersionStore(
+        impl_dir, "agent.py",
+        based_on=str(((_prev or {}).get("forked_from") or {}).get("builtin_hash") or ""),
+    ).snapshot("register", get_current_user_id())
+    with spec_validation():
+        registered_id = await registry.register(resource)
     entry = await registry.get(registered_id)
-
-    # 保存生成的代码到 implementations 目录（已在注册前通过静态安全审查）。
-    # 与 registry 条目同根：public 落系统用户目录（全员可用），private 落私有根。
     if req.code.strip():
-        # 覆盖已有 Agent 前先快照旧代码（新建时 _locate 返回 None，直接跳过）
-        _existing_impl = _locate_agent_impl_dir(registered_id)
-        if _existing_impl is not None:
-            from core.resource.versioning import VersionStore
-            from core.user_context import get_current_user_id
-            VersionStore(
-                _existing_impl, "agent.py",
-                based_on=str(((_prev or {}).get("forked_from") or {}).get("builtin_hash") or ""),
-            ).snapshot("register", get_current_user_id())
-        impl_dir = registry._get_impl_dir(visibility) / registered_id
-        impl_dir.mkdir(parents=True, exist_ok=True)
         (impl_dir / "agent.py").write_text(req.code, encoding="utf-8")
-        (impl_dir / "spec.md").write_text(spec_md, encoding="utf-8")
         (impl_dir / "config.yaml").write_text(
             f"# {req.agent_name} 运行时配置\n"
             f"role: {req.role}\n"
@@ -862,8 +869,9 @@ async def get_agent(agent_id: str):
 
 class SaveSpecRequest(BaseModel):
     """保存 Agent MD 规范文档请求"""
+    contract: dict | None = None
     governance: AgentGovernanceMeta | None = None
-    spec_md: str
+    spec_md: str = ""
 
 
 @router.post("/{agent_id}/save-spec")
@@ -873,25 +881,22 @@ async def save_agent_spec(agent_id: str, req: SaveSpecRequest):
     # 就地写回命中的层：内置版本仅超级管理员可改，普通用户先 fork
     from app.api.deps import ensure_can_touch_builtin
     ensure_can_touch_builtin(entry.get("source"), action="修改")
-    if not req.spec_md.strip():
-        # 旧资源可能只有注册表条目。仅更新治理元数据，保留磁盘上的文档。
-        if req.governance is not None:
-            await registry.update(agent_id, {"governance": req.governance.model_dump()})
-            return {"saved": agent_id}
-        raise HTTPException(400, "文档内容不能为空")
-
-    updates = registration(req.spec_md, req.governance or entry.get("governance"), AgentGovernanceMeta, entry)
-    await registry.update(agent_id, updates)
-    # 优先写回原位置（内置资源就地更新）；不存在则写私有目录
-    spec_path = _locate_agent_spec_path(agent_id) or (registry._get_spec_dir() / f"{agent_id}.md")
-    impl_dir = _locate_agent_impl_dir(agent_id) or (registry._get_impl_dir() / agent_id)
-    impl_dir.mkdir(parents=True, exist_ok=True)
-    for p in (spec_path, impl_dir / "spec.md"):
-        try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(updates["raw_md"], encoding="utf-8")
-        except Exception:
-            logger.debug("save_agent_spec 捕获异常", exc_info=True)
+    with spec_validation():
+        md = req.spec_md
+        if not md.strip():
+            if req.governance is None and req.contract is None:
+                raise HTTPException(400, "文档内容不能为空")
+            # Legacy governance-only updates leave disk documents untouched.
+            if not entry.get("contract") and req.contract is None:
+                updates = spec_updates(entry.get("raw_md"), req.governance, AgentGovernanceMeta,
+                                       previous=entry.get("governance"))
+                await registry.update(agent_id, updates)
+                return {"saved": agent_id}
+            md = spec_text(registry._get_impl_dir() / agent_id) or entry.get("raw_md", "")
+        md = with_contract(md, req.contract, replace=not req.spec_md.strip())
+        updates = spec_updates(md, req.governance, AgentGovernanceMeta,
+                               previous=entry.get("governance"))
+        await registry.update(agent_id, updates)
     return {"saved": agent_id}
 
 
@@ -912,7 +917,7 @@ async def save_agent_code(agent_id: str, req: SaveCodeRequest):
 
     from core.security.trusted_boundary import scan_registered
 
-    scan = scan_registered(req.code, agent_id, entry.get("governance"))
+    scan = scan_registered(req.code, agent_id, entry.get("governance"), resource_kind="agent")
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
     from core.security.review import gate as _review_gate
@@ -931,6 +936,10 @@ async def save_agent_code(agent_id: str, req: SaveCodeRequest):
         impl_dir, "agent.py",
         based_on=str((entry.get("forked_from") or {}).get("builtin_hash") or ""),
     ).snapshot("save-code", get_current_user_id())
+    with spec_validation():
+        md = spec_text(impl_dir)
+        if md is not None and (entry.get("contract") or "contract" in frontmatter(md)):
+            await registry.update(agent_id, {"raw_md": md})
     (impl_dir / "agent.py").write_text(req.code, encoding="utf-8")
     return {"saved": agent_id}
 
@@ -1043,7 +1052,7 @@ async def rollback_agent_version(agent_id: str, seq: int):
     # 历史代码可能早于当前安全规则：回滚同样过两道闸门（enforce 下拒绝）
     from core.security.trusted_boundary import scan_registered
 
-    scan = scan_registered(code, agent_id, entry.get("governance"))
+    scan = scan_registered(code, agent_id, entry.get("governance"), resource_kind="agent")
     if not scan.ok:
         raise HTTPException(400, "历史版本未通过静态安全审查：\n" + "\n".join(scan.errors))
     from core.security.review import gate as _review_gate
@@ -1053,7 +1062,12 @@ async def rollback_agent_version(agent_id: str, seq: int):
             f"- {v.message}（第 {v.line} 行）" for v in _blocks))
 
     from core.user_context import get_current_user_id
+    # Read both parts before snapshot pruning can remove the selected version.
+    md = store.read_spec(seq)
     store.snapshot("pre-rollback", get_current_user_id())
+    if md is not None:
+        with spec_validation():
+            await registry.update(agent_id, {"raw_md": md})
     store.code_path.write_text(code, encoding="utf-8")
     return {"saved": agent_id, "rolled_back_to": seq}
 
@@ -1152,11 +1166,14 @@ async def fork_agent(agent_id: str):
     if _fork.is_owner(entry, "agents", agent_id):
         raise HTTPException(400, "当前身份已是该 Agent 的所有者，直接编辑即可，无需复制副本")
 
-    n = _fork.fork_copy("agents", agent_id)
+    with spec_validation():
+        patch = _fork.spec_patch("agents", agent_id, root=_fork.upstream_root("agents", agent_id), previous=entry)
+        n = _fork.fork_copy("agents", agent_id)
     # fork 基准快照：三方对比（base/upstream/local）的依据
     _fork.snapshot_fork_base("agents", agent_id)
     from datetime import datetime as _dt
     await registry.update(agent_id, {
+        **patch,
         "forked_from": {
             "forked_at": _dt.now().isoformat(timespec="seconds"),
             "builtin_hash": _fork.content_hash(
@@ -1229,7 +1246,14 @@ async def agent_fork_sync(agent_id: str, req: AgentForkSyncRequest):
         VersionStore(impl_dir, "agent.py").snapshot(
             "pre-sync", get_current_user_id())
     try:
-        return _fork.sync_files("agents", agent_id, req.files, force=req.force)
+        with spec_validation():
+            report = _fork.sync_files("agents", agent_id, req.files, force=req.force)
+            if any(path.endswith(("/spec.md", f"/definitions/{agent_id}.md"))
+                   for path in report["synced"]):
+                patch = _fork.spec_patch("agents", agent_id, previous=entry)
+                if patch:
+                    await registry.update(agent_id, patch)
+            return report
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
 
@@ -1346,18 +1370,12 @@ async def sync_spec_from_code(agent_id: str, req: SyncSpecRequest):
     # 落盘：更新 registry 的 raw_md 与 spec 目录下的两份文档。
     # 必须就地写回原位置：读按「内置 + 私有」顺序检索，写若固定落私有目录，
     # 内置 Agent 同步出来的新文档就会被内置那份遮蔽（表现为同步没生效）。
-    updates = registration(cleaned, entry.get("governance"), AgentGovernanceMeta, entry)
+    with spec_validation():
+        if entry.get("contract") and "contract" not in frontmatter(cleaned):
+            cleaned = with_contract(cleaned, entry["contract"])
+        updates = spec_updates(cleaned, entry.get("governance"), AgentGovernanceMeta)
+        await registry.update(agent_id, updates)
     cleaned = updates["raw_md"]
-    await registry.update(agent_id, updates)
-    spec_path = _locate_agent_spec_path(agent_id) or (registry._get_spec_dir() / f"{agent_id}.md")
-    impl_dir = _locate_agent_impl_dir(agent_id) or (registry._get_impl_dir() / agent_id)
-    for p in (spec_path, impl_dir / "spec.md"):
-        try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(cleaned, encoding="utf-8")
-        except Exception:
-            logger.debug("sync_spec_from_code 捕获异常", exc_info=True)
-
     return {"spec_md": cleaned}
 
 

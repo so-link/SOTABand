@@ -900,10 +900,7 @@ class AgentCodeBuilder(BaseBuilder):
                 return
 
             status = result.get("status") if isinstance(result, dict) else None
-            # ToolResult 必须有成功终态。网关受理或未确认的结果不能触发下一步。
-            if isinstance(result, dict) and "phase" in result and "final" in result:
-                status = "success" if result["phase"] == "SUCCEEDED" and result["final"] is True else "failed"
-            if status == "failed":
+            if status not in ("success", "succeeded"):
                 msg = result.get("message") or result.get("code") or "未知错误"
                 self._log_step(f"步骤{{idx}}", "工具执行失败", {{"message": msg}})
                 yield self._step(f"step{{idx}}", f"{{tool_label}} 失败", "error")
@@ -1026,10 +1023,7 @@ class AgentCodeBuilder(BaseBuilder):
                 return
 
             status = result.get("status") if isinstance(result, dict) else None
-            # ToolResult 必须有成功终态。网关受理或未确认的结果不能触发下一步。
-            if isinstance(result, dict) and "phase" in result and "final" in result:
-                status = "success" if result["phase"] == "SUCCEEDED" and result["final"] is True else "failed"
-            if status == "failed":
+            if status not in ("success", "succeeded"):
                 msg = result.get("message") or result.get("code") or "未知错误"
                 self._log_step(f"步骤{{idx}}", "工具执行失败", {{"message": msg}})
                 yield self._step(f"step{{idx}}", "工具执行失败", "error")
@@ -1583,6 +1577,12 @@ yield self._step("reply", "回复完成", "done")
         """
         # 调试目录带随机后缀：同一 Agent 的多个调试会话（多标签页/重复点击）
         # 不再共享目录，避免相互覆盖或 finally 删掉对方正在用的文件。
+        from core.resource.legacy_governance import MigrationRequired, execution_meta
+
+        try:
+            execution_meta("agent", agent_id)
+        except MigrationRequired as exc:
+            return {"exit_code": 1, "stdout": "", "stderr": str(exc), "success": False}
         debug_id = f"_debug-{agent_id}-{uuid.uuid4().hex[:8]}"
         # 静态安全审查（todo 3.2）：每轮试运行前先审，命中阻断项直接失败，
         # 错误清单经 stderr 回流给 LLM 修复（与 tool_builder.sandbox_execute 同构）。
@@ -1612,8 +1612,17 @@ yield self._step("reply", "回复完成", "done")
                 "success": False,
             }
 
-        impl_dir = paths.private_space_dir("agents") / "implementations" / debug_id
+        from core.user_paths import USER_HOME_ROOT, current_uid, runtime_env, user_home
+
+        debug_uid = current_uid()
+        # 在父进程中固定路径。子进程切换 cwd 后不能重新解释相对的 SOTABAND_HOME，
+        # entrypoint 也会把相对的 --impl-path 当作相对于项目根的路径。
+        debug_root = USER_HOME_ROOT.absolute()
+        debug_home = user_home(debug_uid).absolute()
+        debug_session_id = f"debug:{debug_id}"
+        impl_dir = paths.private_space_dir("agents").absolute() / "implementations" / debug_id
         try:
+            debug_home.mkdir(parents=True, exist_ok=True)
             impl_dir.mkdir(parents=True, exist_ok=True)
             (impl_dir / "agent.py").write_text(code, encoding="utf-8")
             (impl_dir / "spec.md").write_text(self._neutralize_port(spec_md), encoding="utf-8")
@@ -1653,7 +1662,22 @@ yield self._step("reply", "回复完成", "done")
                 stderr = "[debug] Agent 子进程无任何输出即退出"
             return {"exit_code": 1, "stdout": stdout, "stderr": stderr, "success": False}
 
-        from core.user_paths import runtime_env
+        # 调试子进程继承发起者的真实用户身份：
+        # - SOTABAND_USER_ID / SOTABAND_USER_HOME 供私有资源/文件/数据集解析；
+        # - SOTABAND_OWNER_UID 供 web-service 的 WebServiceHost / ToolRuntime 使用，
+        #   避免调试阶段回退到系统用户 "100" 而看不到发起者的私有工具与副本。
+        debug_env = {
+            **_os.environ,
+            **runtime_env(
+                {
+                    "SOTABAND_HOME": str(debug_root),
+                    "SOTABAND_AGENT_ID": debug_id,
+                    "SOTABAND_OWNER_UID": debug_uid,
+                    "SOTABAND_USER_ID": debug_uid,
+                    "SOTABAND_USER_HOME": str(debug_home),
+                }
+            ),
+        }
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1661,11 +1685,11 @@ yield self._step("reply", "回复完成", "done")
                 str(paths.PROJECT_ROOT / "core" / "agent" / "entrypoint.py"),
                 "--agent-id", debug_id,
                 "--impl-path", str(impl_dir),
-                env={**_os.environ, **runtime_env()},
+                env=debug_env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(paths.PROJECT_ROOT),
+                cwd=str(debug_home),
             )
             stderr_task = asyncio.create_task(_collect_stderr())
 
@@ -1768,10 +1792,12 @@ yield self._step("reply", "回复完成", "done")
                 return {"exit_code": 0, "stdout": stdout,
                         "stderr": "".join(stderr_chunks), "success": True}
 
-            # interactive / task：发送一条 execute 任务并读到 done
+            # interactive / task：发送一条 execute 任务并读到 done。
+            # 身份从可信后端上下文取当前发起者（debug_uid），与调试会话（debug_session_id）
+            # 及沙箱实例（debug_id）分离，避免覆写为 "debug" 导致私有资源不可见。
             task = {
                 "action": "execute",
-                "context": {"session_id": "debug", "user_id": "debug"},
+                "context": {"session_id": debug_session_id, "user_id": debug_uid},
                 "params": dict(test_input or {"content": ""}),
             }
             proc.stdin.write((json.dumps(task, ensure_ascii=False) + "\n").encode())
@@ -1801,16 +1827,20 @@ yield self._step("reply", "回复完成", "done")
                     proc.stdin.close()
                 except Exception:
                     logger.debug("_run_agent_once 捕获异常", exc_info=True)
-                if proc.returncode is None:
+                # EOF lets entrypoint finish on_stop. Reap before removing the sandbox.
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1)
+                except TimeoutError:
                     try:
                         proc.terminate()
-                        await asyncio.wait_for(proc.wait(), timeout=5)
-                    except Exception:
-                        logger.debug("_run_agent_once 捕获异常", exc_info=True)
-                        try:
-                            proc.kill()
-                        except Exception:
-                            logger.debug("_run_agent_once 捕获异常", exc_info=True)
+                        await asyncio.wait_for(proc.wait(), timeout=2)
+                    except (TimeoutError, ProcessLookupError):
+                        if proc.returncode is None:
+                            try:
+                                proc.kill()
+                            except ProcessLookupError:
+                                pass
+                        await proc.wait()
                 try:
                     await asyncio.wait_for(stderr_task, timeout=2)
                 except Exception:

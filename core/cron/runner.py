@@ -1,6 +1,7 @@
 """定时任务触发执行器。
 
-两条执行路径：
+执行路径：
+- kind=scheme → 工作台宿主单槽执行，等待图终态。
 - kind=tool  → ToolExecutor.execute()：独立子进程沙箱、无常驻状态，最适合无人值守。
 - kind=agent → agent_factory：execute_stream 不冷启动（见 factory.execute_stream
   对 self._processes 的判空），所以未运行时要先 start；若进程是本任务临时
@@ -48,7 +49,9 @@ async def fire(job: dict[str, Any], trigger: str = "schedule",
     timeout = float(job.get("timeout") or 600)
     status, message, error, output = "success", "", "", None
     try:
-        if job["kind"] == "tool":
+        if job["kind"] == "scheme":
+            status, message, output = await _run_scheme(job, job.get("owner") or uid)
+        elif job["kind"] == "tool":
             status, message, output = await _run_tool(job, timeout)
         elif job["kind"] == "agent":
             status, message, output = await _run_agent(job, timeout)
@@ -63,9 +66,12 @@ async def fire(job: dict[str, Any], trigger: str = "schedule",
             from core.auth.session import reset_current_user
             reset_current_user(token)
 
-    if status != "success":
+    if status not in {"success", "skipped"}:
         error = error or message
-    store.run_finish(run_id, status, message=message, output=output, error=error, uid=uid)
+    store.run_finish(
+        run_id, status, message=message, output=output, error=error,
+        uid=uid, graph=job["kind"] == "scheme",
+    )
 
     updates: dict[str, Any] = {"last_run_at": time.time(), "last_status": status}
     try:
@@ -73,7 +79,42 @@ async def fire(job: dict[str, Any], trigger: str = "schedule",
     except CronError:
         updates["next_run_at"] = None
     store.update(job_id, updates, uid=uid)
+    if asyncio.current_task().cancelling():
+        raise asyncio.CancelledError
     return {"status": status, "message": message, "error": error, "run_id": run_id}
+
+
+async def _run_scheme(job, owner):
+    from core.runtime.workbench_manager import workbench_runtime
+    from core.user_paths import current_uid
+
+    uid = owner or current_uid()
+    # A cancelled schedule must still consume its admission reply so it can stop
+    # exactly the run it owns, even when cancellation races the lazy host launch.
+    admission = asyncio.create_task(workbench_runtime.start(
+        uid, job["target_id"], job.get("params") or {}, timeout=job.get("timeout"), source="cron"
+    ))
+    try:
+        ack = await asyncio.shield(admission)
+    except asyncio.CancelledError:
+        ack = await admission
+        if ack.get("accepted"):
+            await workbench_runtime.stop(uid, ack["run_id"])
+        return "cancelled", "定时任务已取消", {"graph_run_id": ack.get("run_id"), "result": None}
+    if not ack["accepted"]:
+        if ack["code"] == "RUN_BUSY":
+            return "skipped", "RUN_BUSY 工作台执行槽已占用", None
+        return "failed", ack.get("message", ack["code"]), None
+    rid = ack["run_id"]
+    try:
+        run = await workbench_runtime.wait(uid, rid)
+    except asyncio.CancelledError:
+        await workbench_runtime.stop(uid, rid)
+        return "cancelled", "定时任务已取消", {"graph_run_id": rid, "result": None}
+    status = {"COMPLETED": "success", "TIMED_OUT": "timeout", "CANCELLED": "cancelled"}.get(
+        run["phase"], "failed"
+    )
+    return status, run["termination_reason"] or rid, {"graph_run_id": rid, "result": run["result"]}
 
 
 async def _run_tool(job: dict[str, Any], timeout: float) -> tuple[str, str, Any]:
@@ -155,6 +196,19 @@ async def check_target(kind: str, target_id: str,
     ``owner`` 传入时一并校验 Agent/工具可见性：普通用户创建的私有资源
     不能挂到别人的定时任务上。
     """
+    if kind == "scheme":
+        from core.auth.session import reset_current_user
+        from core.runtime.workbench_manager import compile_target
+
+        token = _set_identity(owner)
+        try:
+            await compile_target(target_id)
+        except (ValueError, OSError) as exc:
+            return False, str(exc)
+        finally:
+            if token is not None:
+                reset_current_user(token)
+        return True, ""
     if kind == "tool":
         from core.resource.registry.tool_registry import ToolRegistry
         reg = ToolRegistry()

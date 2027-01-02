@@ -21,19 +21,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+from contextlib import suppress
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # 常驻 Worker 的宿主脚本：先预热常用重型库，再循环处理任务。
 # 拆成两段：安全前导（审计钩子 + 资源限制，由父进程按策略生成）注入在
 # 预热与工具加载之间，保证工具代码的 import 与执行同受审计——与
 # ToolExecutor 一次性路径的模板结构一致。
-import logging
-from pathlib import Path
-
-logger = logging.getLogger(__name__)
-
-
 _WORKER_PRELUDE = r"""
 import sys, os, json, io, traceback
+
+# JSONL uses UTF-8 even when the interpreter ignores environment settings.
+sys.stdin.reconfigure(encoding="utf-8", errors="strict")
+sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="\n")
 
 # 项目根（由父进程通过环境变量注入）
 PROJECT_ROOT = os.environ.get("SOTABAND_ROOT", "")
@@ -176,18 +179,20 @@ class ToolRuntime:
         return status
 
     async def _start_one(self, tool_id: str) -> dict:
+        from core.agent.base import in_graph_execution
         from core.user_paths import is_onboard_mode
 
-        if is_onboard_mode():
+        if is_onboard_mode() or in_graph_execution():
             return {"tool_id": tool_id, "status": "blocked", "error": "ToolGateway required"}
         async with self._lock:
-            from core.resource.governance import ToolGovernanceMeta
+            from core.resource.legacy_governance import MigrationRequired, execution_meta
             from core.resource.registry.tool_registry import find_tool_entry
 
-            meta = ToolGovernanceMeta.model_validate(
-                (find_tool_entry(tool_id) or {}).get("governance", {})
-            )
-            if meta.controlled or meta.trust_level != "standard":
+            try:
+                meta = execution_meta("tool", tool_id, find_tool_entry(tool_id))
+            except MigrationRequired as exc:
+                return {"tool_id": tool_id, "status": "blocked", "error": str(exc)}
+            if meta.execution_mode != "worker" or meta.trust_level != "standard":
                 return {"tool_id": tool_id, "status": "skipped", "reason": "使用一次性调试执行"}
             w = self._workers.get(tool_id)
             if w and w["proc"].returncode is None and w.get("ready"):
@@ -206,7 +211,7 @@ class ToolRuntime:
             except Exception as e:
                 logger.debug("_start_one 捕获异常", exc_info=True)
                 return {"tool_id": tool_id, "status": "failed", "error": f"读取工具代码失败: {e}"}
-            blocked = ToolExecutor._security_gate(tool_code)
+            blocked = ToolExecutor._registry_gate(tool_id, tool_code)
             if blocked is not None:
                 return {
                     "tool_id": tool_id,
@@ -236,6 +241,7 @@ class ToolRuntime:
                         }
                     ),
                     PYTHONUNBUFFERED="1",
+                    PYTHONIOENCODING="utf-8",
                     PYTHONPATH=str(self.project_root),
                 )
                 proc = await asyncio.create_subprocess_exec(
@@ -287,15 +293,29 @@ class ToolRuntime:
 
     async def call(self, tool_id: str, params: dict, timeout: float | None = 300) -> dict | None:
         """同一个 Worker 一次只允许一组完整请求与响应。"""
+        from core.agent.base import in_graph_execution
         from core.user_paths import is_onboard_mode
 
-        if is_onboard_mode():
+        if is_onboard_mode() or in_graph_execution():
             return {
                 "status": "failed",
                 "code": "POLICY_FORBIDDEN",
                 "message": "ToolGateway required",
             }
         async with self._calls.setdefault(tool_id, asyncio.Lock()):
+            from core.executor.tool_executor import ToolExecutor
+            from core.resource.legacy_governance import MigrationRequired, execution_meta
+            from core.resource.registry.tool_registry import find_tool_entry
+
+            try:
+                meta = execution_meta("tool", tool_id, find_tool_entry(tool_id))
+            except MigrationRequired as exc:
+                return {"status": "rejected", "code": "ACCESS_DENIED",
+                        "dispatch_state": "not_dispatched", "message": str(exc)}
+            if ToolExecutor.requires_gateway(tool_id, meta):
+                return {"status":"rejected","code":"ACCESS_DENIED","dispatch_state":"not_dispatched"}
+            if meta.execution_mode!="worker" or meta.trust_level!="standard":
+                return None
             return await self._call_locked(tool_id, params, timeout)
 
     async def _call_locked(self, tool_id, params, timeout):
@@ -371,13 +391,14 @@ class ToolRuntime:
                 except TimeoutError:
                     # 3) 超时兜底：强制终止
                     try:
-                        proc.terminate()
-                        await asyncio.wait_for(proc.wait(), timeout=3)
-                    except TimeoutError:
+                        with suppress(ProcessLookupError):
+                            proc.terminate()
                         try:
-                            proc.kill()
-                        except Exception:
-                            logger.debug("stop_all 捕获异常", exc_info=True)
+                            await asyncio.wait_for(proc.wait(), timeout=3)
+                        except TimeoutError:
+                            with suppress(ProcessLookupError):
+                                proc.kill()
+                            await proc.wait()
                     except Exception:
                         logger.debug("stop_all 捕获异常", exc_info=True)
             self._workers.pop(tid, None)

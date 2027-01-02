@@ -131,7 +131,7 @@ def _collect(agent, session="s-test"):
     """
     async def run():
         return [ev async for ev in
-                agent._dispatch_to_agent(AGENT_ENTRY, USER_REQUEST, session, "u-test")]
+                agent._dispatch_to_agent(AGENT_ENTRY, USER_REQUEST, ("u-test", session), "u-test")]
 
     return run_coro(run())
 
@@ -220,7 +220,7 @@ def test_manual_confirm_prompts_user_to_start_agent():
     assert not result_cards, "未确认前就产出了执行结果"
     # 原请求随卡片下发（前端确认成功后据此自动续跑）
     assert confirm["data"].get("request") == USER_REQUEST
-    assert (agent._pending_agents.get("s-test") or {}).get("request") == USER_REQUEST
+    assert (agent._pending_agents.get(("u-test", "s-test")) or {}).get("request") == USER_REQUEST
 
 
 @pytest.mark.parametrize("second_match_result", [None, {"id": "other-agent", "name": "别的Agent", "role": "interactive"}])
@@ -271,8 +271,8 @@ def test_manual_confirm_resumes_original_request_after_confirm(monkeypatch, seco
         assert any(e.get("event") == "card"
                    and e["data"].get("type") == "result-summary" for e in ev2), \
             f"确认后没有拿到 Agent 结果，事件: {[e.get('event') for e in ev2]}"
-        assert "s-test" not in agent._pending_agents, "续跑已成功但 _pending_agents 未清理"
-        assert "s-test" not in agent._pending_agent_request, "续跑已成功但 _pending_agent_request 未清理"
+        assert ("u-test", "s-test") not in agent._pending_agents, "续跑已成功但 _pending_agents 未清理"
+        assert ("u-test", "s-test") not in agent._pending_agent_request, "续跑已成功但 _pending_agent_request 未清理"
     finally:
         if bus.last_op is not None:
             gw_confirm._ops.pop(bus.last_op.op_id, None)
@@ -287,11 +287,11 @@ def test_case_uses_fresh_session_and_does_not_leak_to_previous():
     agent = _make_agent(module, bus)
     _collect(agent, session="s-new")
 
-    assert set(agent._pending_agents) == {"s-new"}, \
+    assert set(agent._pending_agents) == {("u-test", "s-new")}, \
         f"待办请求落到了其它会话: {list(agent._pending_agents)}"
     # 另一个新会话发问时不会消费掉 s-new 的待办
     bus2 = FakeBus()
     other = _make_agent(module, bus2)
     _collect(other, session="s-other")
     assert set(other._pending_agents) == set()
-    assert "s-new" in agent._pending_agents, "别的会话把 s-new 的待办请求消费掉了"
+    assert ("u-test", "s-new") in agent._pending_agents, "别的会话把 s-new 的待办请求消费掉了"

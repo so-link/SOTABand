@@ -56,6 +56,9 @@ def test_gen_config_is_independent(monkeypatch):
 
 def test_gen_key_falls_back_to_provider_env(monkeypatch):
     """LLM_GEN_API_KEY 留空 → 用 <PROVIDER>_API_KEY，模型用 <PROVIDER>_MODEL"""
+    # 本用例验证厂商变量回退，隔离开发机 .env 中优先级更高的默认对话配置。
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
     monkeypatch.setenv("LLM_GEN_PROVIDER", "deepseek")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-provider")
     monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-chat")

@@ -184,14 +184,14 @@ def test_exec_pending_ttl_expiry(monkeypatch):
 
     async def run():
         entry = await agent._create_workspace_exec_pending(
-            "s1", "0", {"id": "t1", "name": "T"}, {"a": 1}, None)
+            ("0", "s1"), "0", {"id": "t1", "name": "T"}, {"a": 1}, None)
         # 未过期：不清理
-        await agent._purge_expired_confirm("s1", "0")
-        assert "s1" in agent._pending_confirm
+        await agent._purge_expired_confirm(("0", "s1"), "0")
+        assert ("0", "s1") in agent._pending_confirm
         # 人为过期
         entry["expires_at"] = time.time() - 1
-        await agent._purge_expired_confirm("s1", "0")
-        assert "s1" not in agent._pending_confirm
+        await agent._purge_expired_confirm(("0", "s1"), "0")
+        assert ("0", "s1") not in agent._pending_confirm
 
     run_coro(run())
     statuses = [a["status"] for a in audited]
@@ -235,19 +235,24 @@ def test_audit_record_accepts_uid(tmp_path, monkeypatch):
 
 def test_factory_workspace_audit_frame(monkeypatch):
     """子进程 workspace_audit 帧 → 主进程 audit.record（uid=owner）。"""
-    from core.agent.factory import AgentFactory
+    from core.agent.factory import AgentFactory, AgentInstanceRecord
     from core.chat_control import audit as audit_mod
 
     calls = []
     monkeypatch.setattr(audit_mod, "record", lambda **kw: calls.append(kw))
 
     factory = AgentFactory()
+    rec = AgentInstanceRecord("a", "a", "", 1, types.SimpleNamespace(returncode=None), "")
+    rec.state, rec.execute_req, rec.execute_session = "ready", "active", "s1"
+    factory._instances["a"] = rec
+    factory._exec_uid["a"] = "42"
     factory._handle_workspace_audit({
+        "run": {"req_id": "active"},
         "type": "workspace_audit", "op_id": "wop_1", "session_id": "s1",
         "owner": "42", "tool": "天气查询", "args": {"city": "广州"},
         "risk": "write", "status": "executed", "result": {"status": "success"},
         "error": "", "duration_ms": 12,
-    })
+    }, src="a")
     assert len(calls) == 1
     assert calls[0]["uid"] == "42"
     assert calls[0]["owner"] == "42"
@@ -274,7 +279,7 @@ def test_audit_helper_uses_bus_when_present():
 
     async def run():
         await agent._audit_workspace_op(
-            op_id="wop_9", session_key="s", owner="7", tool="t",
+            op_id="wop_9", session_key=("7", "s"), owner="7", tool="t",
             args={}, status="confirmed")
 
     run_coro(run())
@@ -317,7 +322,8 @@ def test_confirm_history_pairing_placeholder_logic():
 
 # ── 1. 统一确认门（预匹配路径不再直执行） ─────────────────────
 
-def test_direct_match_requires_confirmation(monkeypatch):
+@pytest.mark.parametrize("arguments", [{"city": "广州"}, {}])
+def test_direct_match_requires_confirmation(monkeypatch, arguments):
     """预匹配唯一候选 + 参数齐全 → 不直接执行，先发确认卡并登记 pending。"""
     agent = _bare_agent()
     audited = []
@@ -346,14 +352,17 @@ def test_direct_match_requires_confirmation(monkeypatch):
         return []
     monkeypatch.setattr(agent, "_check_missing_params", fake_check)
 
+    extracted = []
+
     async def fake_extract(q, tid, paths, mode=None):
-        return {"city": "广州"}
+        extracted.append(q)
+        return dict(arguments)
     monkeypatch.setattr(agent, "_extract_params", fake_extract)
 
     executed = []
 
     async def fake_exec(tool_id, params, ctx, session_key, confirmed=False):
-        executed.append({"id": tool_id, "confirmed": confirmed})
+        executed.append({"id": tool_id, "confirmed": confirmed, "params": dict(params)})
         return {"status": "success", "data": {}, "output_format": "file"}
     monkeypatch.setattr(agent, "_exec_via_gateway", fake_exec)
 
@@ -372,10 +381,10 @@ def test_direct_match_requires_confirmation(monkeypatch):
              and e["data"].get("type") == "tool-confirm"
              and e["data"]["data"].get("kind") == "workspace-exec"]
     assert cards, "预匹配直执行路径必须先过确认门"
-    entry = agent._pending_confirm["s1"]
+    entry = agent._pending_confirm["0", "s1"]
     assert entry["kind"] == "workspace-exec"
     assert entry["op_id"]
-    assert entry["arguments"] == {"city": "广州"}
+    assert entry["arguments"] == arguments
     assert entry["expires_at"] > time.time()
 
     # —— 第二轮：模糊回复不触发执行 ——
@@ -387,14 +396,14 @@ def test_direct_match_requires_confirmation(monkeypatch):
 
     ev_vague = run_coro(run_vague())
     assert executed == []
-    assert "s1" in agent._pending_confirm  # 保持等待
+    assert ("0", "s1") in agent._pending_confirm  # 保持等待
     # 未识别回复重发同 op_id 确认卡供 manual 点选；auto 由前端按 op_id 幂等拦截不重复确认
     vague_cards = [
         e["data"] for e in ev_vague
         if e.get("event") == "card" and e["data"].get("type") == "tool-confirm"
     ]
     assert len(vague_cards) == 1
-    assert vague_cards[0].get("card_id") == agent._pending_confirm["s1"]["op_id"]
+    assert vague_cards[0].get("card_id") == agent._pending_confirm["0", "s1"]["op_id"]
     assert vague_cards[0]["data"]["kind"] == "workspace-exec"
 
     # —— 第三轮：显式「确认」→ 真正执行 ——
@@ -408,7 +417,9 @@ def test_direct_match_requires_confirmation(monkeypatch):
     assert executed and executed[-1]["id"] == "t-weather"
     # 确认门放行后经网关执行（confirmed=True 让网关跳过二次确认）
     assert executed[-1]["confirmed"] is True
-    assert "s1" not in agent._pending_confirm
+    assert executed[-1]["params"] == arguments
+    assert len(extracted) == 1
+    assert ("0", "s1") not in agent._pending_confirm
 
     statuses = [a["status"] for a in audited]
     assert statuses[0] == "pending"
@@ -440,7 +451,7 @@ def test_exec_cancel_flow(monkeypatch):
 
     async def run():
         entry = await agent._create_workspace_exec_pending(
-            "s9", "0", {"id": "t1", "name": "T"}, {}, None)
+            ("0", "s9"), "0", {"id": "t1", "name": "T"}, {}, None)
         events = []
         async for ev in agent._execute_impl(ctx, "取消", [], []):
             events.append(ev)
@@ -448,7 +459,7 @@ def test_exec_cancel_flow(monkeypatch):
 
     events = run_coro(run())
     assert executed == []
-    assert "s9" not in agent._pending_confirm
+    assert ("0", "s9") not in agent._pending_confirm
     assert any(e.get("event") == "content" and "取消" in e["data"]["text"]
                for e in events)
     assert any(a["status"] == "cancelled" for a in audited)
@@ -602,26 +613,26 @@ def test_screenshot_flow_attachment_fills_csv_file(monkeypatch, tmp_path):
 
     ev1 = env.run_turn(ctx, "我要分析一下这个奶昔数据", [att1])
     assert _cards_of(ev1, "tool-confirm") and not _cards_of(ev1, "tool-confirm", "workspace-exec")
-    assert env.agent._pending_confirm["s1"]["attachments"] == [att1]
+    assert env.agent._pending_confirm["0", "s1"]["attachments"] == [att1]
 
     ev2 = env.run_turn(ctx, "我选择第1个工具：奶昔数据分析")
     assert len(_cards_of(ev2, "mode-selection")) == 1
-    assert "s1" not in env.agent._pending_confirm
-    assert env.agent._pending_modes["s1"]["attachments"] == [att1]
-    assert env.agent._pending_modes["s1"]["original_query"] == "我要分析一下这个奶昔数据"
+    assert ("0", "s1") not in env.agent._pending_confirm
+    assert env.agent._pending_modes["0", "s1"]["attachments"] == [att1]
+    assert env.agent._pending_modes["0", "s1"]["original_query"] == "我要分析一下这个奶昔数据"
 
     ev3 = env.run_turn(ctx, "predict")
     txt3 = _content_text(ev3)
     assert "model_type" in txt3 and "· predict" in txt3
     assert "csv_file" not in txt3
-    pending_calls = env.agent._pending_calls["s1"]
+    pending_calls = env.agent._pending_calls["0", "s1"]
     assert pending_calls["params"]["csv_file"] == str(p1)
     assert "attachments" not in pending_calls and "dataset_paths" not in pending_calls
 
     ev4 = env.run_turn(ctx, "random_forest")
     assert _cards_of(ev4, "tool-confirm", "workspace-exec")
     expected_args = {"csv_file": str(p1), "model_type": "random_forest", "mode": "predict"}
-    assert env.agent._pending_confirm["s1"]["arguments"] == expected_args
+    assert env.agent._pending_confirm["0", "s1"]["arguments"] == expected_args
 
     ev5 = env.run_turn(ctx, "确认")
     assert not [e for e in ev5 if e.get("event") == "error"]
@@ -649,8 +660,8 @@ def test_single_mode_tool_after_multi_confirm_uses_first_turn_attachment(monkeyp
     ev2 = env.run_turn(ctx, "我选择第1个工具：单模式分析")
     assert _cards_of(ev2, "tool-confirm", "workspace-exec")
     assert not _cards_of(ev2, "mode-selection")
-    assert env.agent._pending_confirm["s1"]["arguments"] == {"csv_file": str(p1)}
-    assert "s1" not in env.agent._pending_calls
+    assert env.agent._pending_confirm["0", "s1"]["arguments"] == {"csv_file": str(p1)}
+    assert ("0", "s1") not in env.agent._pending_calls
 
 
 def test_unique_tool_mode_selection_restores_original_query_and_attachments(monkeypatch, tmp_path):
@@ -672,7 +683,7 @@ def test_unique_tool_mode_selection_restores_original_query_and_attachments(monk
     assert _cards_of(ev1, "mode-selection")
     ev2 = env.run_turn(ctx, "predict")
     assert _cards_of(ev2, "tool-confirm", "workspace-exec")
-    args = env.agent._pending_confirm["s1"]["arguments"]
+    args = env.agent._pending_confirm["0", "s1"]["arguments"]
     assert args == {"csv_file": str(p1), "model_type": "random_forest", "mode": "predict"}
 
 
@@ -687,23 +698,23 @@ def test_session_isolation_and_late_resend_in_pending_calls(monkeypatch, tmp_pat
     # A 会话带附件停在候选确认；B 会话不带附件
     env.run_turn(env.make_ctx("sA"), "分析奶昔", [att1])
     env.run_turn(env.make_ctx("sB"), "分析奶昔")
-    assert env.agent._pending_confirm["sA"]["attachments"] == [att1]
-    assert env.agent._pending_confirm["sB"]["attachments"] == []
+    assert env.agent._pending_confirm["0", "sA"]["attachments"] == [att1]
+    assert env.agent._pending_confirm["0", "sB"]["attachments"] == []
 
     # B 会话选工具、选模式（仍无附件）→ 正常追问 csv_file，不误用 A 的附件
     env.run_turn(env.make_ctx("sB"), "我选择第1个工具：奶昔数据分析")
     ev_b = env.run_turn(env.make_ctx("sB"), "predict")
     assert "csv_file" in _content_text(ev_b)
-    assert env.agent._pending_calls["sB"]["params"] == {}
+    assert env.agent._pending_calls["0", "sB"]["params"] == {}
 
     # B 会话此时单独重发附件（空文本，走 execute 入口的空 content+附件通道）→ 填上 csv_file
     ev_resend = env.run_turn(env.make_ctx("sB"), "", [att1], via_execute=True)
     assert not [e for e in ev_resend if e.get("event") == "error"]
     assert any(e.get("event") == "done" for e in ev_resend)
-    assert env.agent._pending_calls["sB"]["params"]["csv_file"] == str(p1)
+    assert env.agent._pending_calls["0", "sB"]["params"]["csv_file"] == str(p1)
     assert "model_type" in _content_text(ev_resend)
     # A 会话的候选 pending 未受影响
-    assert env.agent._pending_confirm["sA"]["attachments"] == [att1]
+    assert env.agent._pending_confirm["0", "sA"]["attachments"] == [att1]
 
 
 def test_pending_calls_does_not_fill_non_path_param_from_attachment(monkeypatch, tmp_path):
@@ -713,21 +724,21 @@ def test_pending_calls_does_not_fill_non_path_param_from_attachment(monkeypatch,
     _p1, att1 = env.register_file("f_csv_np", "data.csv")
     model_type_meta = t1["param_meta"][2]
     # 模拟真实状态：csv_file 已填，仅剩 model_type 待补
-    env.agent._pending_calls["s1"] = {
+    env.agent._pending_calls["0", "s1"] = {
         "tool_id": t1["id"], "tool_name": t1["name"], "mode": "predict",
         "params": {"csv_file": str(_p1)}, "missing": [model_type_meta],
     }
     ctx = env.make_ctx("s1")
 
     ev = env.run_turn(ctx, "", [att1], via_execute=True)
-    pending = env.agent._pending_calls["s1"]
+    pending = env.agent._pending_calls["0", "s1"]
     assert pending["params"] == {"csv_file": str(_p1)}
     assert "model_type" in _content_text(ev)
     assert str(_p1) not in _content_text(ev)
 
     # 下一轮正常输入文本值仍能继续完成
     env.run_turn(ctx, "random_forest")
-    assert env.agent._pending_confirm["s1"]["arguments"]["model_type"] == "random_forest"
+    assert env.agent._pending_confirm["0", "s1"]["arguments"]["model_type"] == "random_forest"
 
 
 def test_selection_retry_preserves_attachments_and_dedupes(monkeypatch, tmp_path):
@@ -744,7 +755,7 @@ def test_selection_retry_preserves_attachments_and_dedupes(monkeypatch, tmp_path
     env.run_turn(ctx, "分析奶昔", [att1])
     ev_bad = env.run_turn(ctx, "@#￥%...")
     assert "请回复编号或工具名称" in _content_text(ev_bad)
-    assert env.agent._pending_confirm["s1"]["attachments"] == [att1]
+    assert env.agent._pending_confirm["0", "s1"]["attachments"] == [att1]
     # 未识别重选时补发可点候选卡（不带 kind，前端 auto 策略不会自动点击）
     retry_tool_cards = _cards_of(ev_bad, "tool-confirm")
     assert len(retry_tool_cards) == 1
@@ -753,15 +764,15 @@ def test_selection_retry_preserves_attachments_and_dedupes(monkeypatch, tmp_path
 
     # 未识别选择时同时重发 att1（同 fileId）+ 新 att2 → 去重后 [att1, att2]
     env.run_turn(ctx, "@#￥%...", [dict(att1), att2])
-    assert env.agent._pending_confirm["s1"]["attachments"] == [att1, att2]
+    assert env.agent._pending_confirm["0", "s1"]["attachments"] == [att1, att2]
 
     env.run_turn(ctx, "我选择第1个工具：奶昔数据分析")
-    assert env.agent._pending_modes["s1"]["attachments"] == [att1, att2]
+    assert env.agent._pending_modes["0", "s1"]["attachments"] == [att1, att2]
 
     # 选模式未命中时去重 att1 并追加 att3，同时补发模式卡
     ev_bad_m = env.run_turn(ctx, "!!!", [dict(att1), att3])
     assert "请回复编号或模式名称" in _content_text(ev_bad_m)
-    assert env.agent._pending_modes["s1"]["attachments"] == [att1, att2, att3]
+    assert env.agent._pending_modes["0", "s1"]["attachments"] == [att1, att2, att3]
     retry_mode_cards = _cards_of(ev_bad_m, "mode-selection")
     assert len(retry_mode_cards) == 1
     assert retry_mode_cards[0]["data"]["tool_name"] == t1["name"]
@@ -769,7 +780,7 @@ def test_selection_retry_preserves_attachments_and_dedupes(monkeypatch, tmp_path
 
     env.run_turn(ctx, "predict")
     # 第一个路径参数 csv_file 始终对应首轮第 1 个附件，不会因重复占位漂移
-    assert env.agent._pending_calls["s1"]["params"]["csv_file"] == str(p1)
+    assert env.agent._pending_calls["0", "s1"]["params"]["csv_file"] == str(p1)
 
 
 def test_agent_candidate_retry_reemits_selection_card(monkeypatch, tmp_path):
@@ -796,11 +807,11 @@ def test_agent_candidate_retry_reemits_selection_card(monkeypatch, tmp_path):
     ev1 = env.run_turn(ctx, "帮我做个分析")
     first_cards = _cards_of(ev1, "tool-confirm")
     assert len(first_cards) == 1 and first_cards[0]["title"] == "请确认要使用的 Agent"
-    assert "s1" in env.agent._pending_agents
+    assert ("0", "s1") in env.agent._pending_agents
 
     ev2 = env.run_turn(ctx, "@@@###")
     assert "请回复编号或 Agent 名称来选择要使用的 Agent。" in _content_text(ev2)
-    assert "s1" in env.agent._pending_agents
+    assert ("0", "s1") in env.agent._pending_agents
     assert dispatched == []
     retry_cards = _cards_of(ev2, "tool-confirm")
     assert len(retry_cards) == 1
@@ -831,11 +842,11 @@ def test_one_attachment_two_path_params_q1(monkeypatch, tmp_path):
     ev_mode = env.run_turn(ctx, "predict")
     txt = _content_text(ev_mode)
     assert "file_b" in txt and "file_a" not in txt
-    assert env.agent._pending_calls["s1"]["params"] == {"file_a": str(pa)}
+    assert env.agent._pending_calls["0", "s1"]["params"] == {"file_a": str(pa)}
 
     ev_fill_b = env.run_turn(ctx, "", [att_b], via_execute=True)
     assert not [e for e in ev_fill_b if e.get("event") == "error"]
-    args = env.agent._pending_confirm["s1"]["arguments"]
+    args = env.agent._pending_confirm["0", "s1"]["arguments"]
     assert args["file_a"] == str(pa)  # 未被第 2 个附件覆盖
     assert args["file_b"] == str(pb)
     assert args["mode"] == "predict"
@@ -865,7 +876,7 @@ def test_two_attachments_positional_mapping_q2(monkeypatch, tmp_path):
         env.run_turn(ctx, "帮我处理双文件", atts)
         env.run_turn(ctx, "我选择第1个工具：双文件位置工具")
         env.run_turn(ctx, "predict")
-        args = env.agent._pending_confirm[sid]["arguments"]
+        args = env.agent._pending_confirm["0", sid]["arguments"]
         assert args == {"file_a": str(first), "file_b": str(second), "mode": "predict"}
 
 
@@ -888,21 +899,21 @@ def test_cross_tool_and_cross_session_isolation_q3(monkeypatch, tmp_path):
     env.run_turn(ctx, "我要分析奶昔", [att_a1])
     env.run_turn(ctx, "我选择第1个工具：奶昔数据分析")
     env.run_turn(ctx, "predict")
-    assert "s1" in env.agent._pending_calls
+    assert ("0", "s1") in env.agent._pending_calls
 
     env.run_turn(ctx, "取消")
-    assert "s1" not in env.agent._pending_calls
-    assert "s1" not in env.agent._pending_modes
-    assert "s1" not in env.agent._pending_confirm
+    assert ("0", "s1") not in env.agent._pending_calls
+    assert ("0", "s1") not in env.agent._pending_modes
+    assert ("0", "s1") not in env.agent._pending_confirm
 
     env.state["pre_match"] = lambda q, ws: ([t2], None, [])
     env.run_turn(ctx, "帮我处理另一份数据")
-    p2 = env.agent._pending_calls["s1"]
+    p2 = env.agent._pending_calls["0", "s1"]
     assert p2["tool_id"] == t2["id"]
     assert p2["params"] == {}  # data_file 未填，正常追问，没有拿 T1 的 csv_file
-    assert str(pa1) not in _json.dumps(dict(env.agent._pending_calls), ensure_ascii=False)
-    assert str(pa1) not in _json.dumps(dict(env.agent._pending_confirm), ensure_ascii=False)
-    assert str(pa1) not in _json.dumps(dict(env.agent._pending_modes), ensure_ascii=False)
+    assert str(pa1) not in _json.dumps(list(env.agent._pending_calls.values()), ensure_ascii=False)
+    assert str(pa1) not in _json.dumps(list(env.agent._pending_confirm.values()), ensure_ascii=False)
+    assert str(pa1) not in _json.dumps(list(env.agent._pending_modes.values()), ensure_ascii=False)
 
     # 2) T1 完整走到确认门并确认执行后，所有会话 pending 清空，后续 T2 依然不受影响
     ctx_done = env.make_ctx("s_done")
@@ -911,28 +922,28 @@ def test_cross_tool_and_cross_session_isolation_q3(monkeypatch, tmp_path):
     env.run_turn(ctx_done, "我选择第1个工具：奶昔数据分析")
     env.run_turn(ctx_done, "predict")
     env.run_turn(ctx_done, "random_forest")
-    assert "s_done" in env.agent._pending_confirm  # workspace-exec
+    assert ("0", "s_done") in env.agent._pending_confirm  # workspace-exec
     env.run_turn(ctx_done, "确认")
-    assert "s_done" not in env.agent._pending_confirm
-    assert "s_done" not in env.agent._pending_calls
-    assert "s_done" not in env.agent._pending_modes
+    assert ("0", "s_done") not in env.agent._pending_confirm
+    assert ("0", "s_done") not in env.agent._pending_calls
+    assert ("0", "s_done") not in env.agent._pending_modes
     assert env.executed[-1]["params"]["csv_file"] == str(pa1)
 
     env.state["pre_match"] = lambda q, ws: ([t2], None, [])
     env.run_turn(ctx_done, "再调用另一个数据工具")
-    assert env.agent._pending_calls["s_done"]["params"] == {}
+    assert env.agent._pending_calls["0", "s_done"]["params"] == {}
 
     # 3) S_A 停在带附件的 _pending_modes，S_B 独立调用 T2 不受污染
     ctx_a = env.make_ctx("sA")
     env.state["pre_match"] = lambda q, ws: ([t1, t1_alt], None, [])
     env.run_turn(ctx_a, "分析奶昔", [att_a1])
     env.run_turn(ctx_a, "我选择第1个工具：奶昔数据分析")
-    assert "sA" in env.agent._pending_modes
+    assert ("0", "sA") in env.agent._pending_modes
 
     env.state["pre_match"] = lambda q, ws: ([t2], None, [])
     env.run_turn(env.make_ctx("sB"), "帮我处理数据")
-    assert env.agent._pending_calls["sB"]["params"] == {}
-    assert env.agent._pending_modes["sA"]["attachments"] == [att_a1]
+    assert env.agent._pending_calls["0", "sB"]["params"] == {}
+    assert env.agent._pending_modes["0", "sA"]["attachments"] == [att_a1]
     assert env.bmsg_calls == []
 
 
@@ -960,12 +971,12 @@ def test_no_path_param_tool_finish_cancel_restart_and_exception(monkeypatch, tmp
     env.run_turn(ctx, "帮我查天气", [att1])
     ev_mode = env.run_turn(ctx, "predict")
     assert "city" in _content_text(ev_mode)
-    assert env.agent._pending_calls["s1"]["params"] == {}  # 附件路径没有塞进任何非路径参数
+    assert env.agent._pending_calls["0", "s1"]["params"] == {}  # 附件路径没有塞进任何非路径参数
 
     env.run_turn(ctx, "北京")
-    args = env.agent._pending_confirm["s1"]["arguments"]
+    args = env.agent._pending_confirm["0", "s1"]["arguments"]
     assert args == {"city": "北京", "mode": "predict"}
-    assert str(p1) not in _json.dumps(env.agent._pending_confirm, ensure_ascii=False)
+    assert str(p1) not in _json.dumps(list(env.agent._pending_confirm.values()), ensure_ascii=False)
     env.run_turn(ctx, "确认")
     assert env.executed[-1]["params"] == {"city": "北京", "mode": "predict"}
     assert all("s1" not in d for d in (
@@ -974,8 +985,8 @@ def test_no_path_param_tool_finish_cancel_restart_and_exception(monkeypatch, tmp
     # 执行完后同会话调用另一个需要文件的 T_next → 不继承首轮附件
     env.state["pre_match"] = lambda q, ws: ([t_next], None, [])
     env.run_turn(ctx, "换个任务处理文件")
-    assert env.agent._pending_calls["s1"]["params"] == {}
-    assert str(p1) not in _json.dumps(env.agent._pending_calls["s1"], ensure_ascii=False)
+    assert env.agent._pending_calls["0", "s1"]["params"] == {}
+    assert str(p1) not in _json.dumps(env.agent._pending_calls["0", "s1"], ensure_ascii=False)
 
     # B. 模拟子进程重启：新实例所有 pending dict 为空
     fresh = _bare_agent()
@@ -985,7 +996,7 @@ def test_no_path_param_tool_finish_cancel_restart_and_exception(monkeypatch, tmp
     ctx_err = env.make_ctx("s_err")
     env.state["pre_match"] = lambda q, ws: ([t_city], None, [])
     env.run_turn(ctx_err, "帮我查天气", [att1])
-    assert "s_err" in env.agent._pending_modes
+    assert ("0", "s_err") in env.agent._pending_modes
 
     orig_extract = env.agent._extract_params_for_mode
 
@@ -1000,14 +1011,14 @@ def test_no_path_param_tool_finish_cancel_restart_and_exception(monkeypatch, tmp
     assert err_events and err_events[0]["data"]["code"] == "fatal_error"
     assert any(e.get("event") == "done" for e in ev_err)
     # _pending_modes 已在调用前 pop，异常后未重建；_sessions 也未写入本轮附件上下文
-    assert "s_err" not in env.agent._pending_modes
-    assert "s_err" not in env.agent._pending_calls
-    assert str(p1) not in _json.dumps(env.agent._sessions.get("s_err", []), ensure_ascii=False)
+    assert ("0", "s_err") not in env.agent._pending_modes
+    assert ("0", "s_err") not in env.agent._pending_calls
+    assert str(p1) not in _json.dumps(env.agent._sessions.get(("0", "s_err"), []), ensure_ascii=False)
 
     env.state["pre_match"] = lambda q, ws: ([t_next], None, [])
     env.run_turn(ctx_err, "异常后换个新工具")
-    assert env.agent._pending_calls["s_err"]["params"] == {}
-    assert str(p1) not in _json.dumps(env.agent._pending_calls["s_err"], ensure_ascii=False)
+    assert env.agent._pending_calls["0", "s_err"]["params"] == {}
+    assert str(p1) not in _json.dumps(env.agent._pending_calls["0", "s_err"], ensure_ascii=False)
 
 
 @pytest.mark.parametrize("stage", ["tool_confirm", "mode_select", "calls"])
@@ -1023,23 +1034,23 @@ def test_cancel_words_clear_pending_selection_states(monkeypatch, tmp_path, stag
     if stage == "tool_confirm":
         env.state["pre_match"] = lambda q, ws: ([t1, t2], None, [])
         env.run_turn(ctx, "我要分析奶昔数据", [att1])
-        assert "s1" in env.agent._pending_confirm
+        assert ("0", "s1") in env.agent._pending_confirm
     elif stage == "mode_select":
         env.state["pre_match"] = lambda q, ws: ([t1], None, [])
         env.run_turn(ctx, "我要分析奶昔数据", [att1])
-        assert "s1" in env.agent._pending_modes
+        assert ("0", "s1") in env.agent._pending_modes
     else:
         env.state["pre_match"] = lambda q, ws: ([t1, t2], None, [])
-        env.agent._pending_calls["s1"] = {
+        env.agent._pending_calls["0", "s1"] = {
             "tool_id": t1["id"], "tool_name": t1["name"], "mode": "predict",
             "params": {}, "missing": [t1["param_meta"][2]],
         }
 
     ev_cancel = env.run_turn(ctx, word, via_execute=True)
     assert "已取消" in _content_text(ev_cancel)
-    assert "s1" not in env.agent._pending_calls
-    assert "s1" not in env.agent._pending_confirm
-    assert "s1" not in env.agent._pending_modes
+    assert ("0", "s1") not in env.agent._pending_calls
+    assert ("0", "s1") not in env.agent._pending_confirm
+    assert ("0", "s1") not in env.agent._pending_modes
 
     # 再发极易模糊命中旧候选/旧模式的消息：必须走全新匹配（_pre_match_tool 收到该原文）
     pre_match_count = len(env.state["pre_match_calls"])
@@ -1053,7 +1064,7 @@ def test_cancel_words_clear_pending_selection_states(monkeypatch, tmp_path, stag
 def test_pending_agents_candidate_cancel_clears_without_card(monkeypatch, word):
     """审查非阻塞 #3：⓪ 多候选 Agent 选择收到取消词 → 清 pending、不补发卡、不派发 Agent。"""
     agent = _bare_agent()
-    agent._pending_agents["s1"] = {
+    agent._pending_agents["0", "s1"] = {
         "candidates": [
             {"id": "ag_one", "name": "候选助手一"},
             {"id": "ag_two", "name": "候选助手二"},
@@ -1074,7 +1085,7 @@ def test_pending_agents_candidate_cancel_clears_without_card(monkeypatch, word):
 
     events = run_coro(run())
     assert "已取消" in "".join(e["data"].get("text", "") for e in events if e.get("event") == "content")
-    assert "s1" not in agent._pending_agents
+    assert ("0", "s1") not in agent._pending_agents
     assert not [e for e in events if e.get("event") == "card"]
     assert dispatched == []
 
@@ -1083,10 +1094,10 @@ def test_pending_agents_start_pending_cancel_clears_both_dicts(monkeypatch):
     """⓪ 待启动/重投分支收到「取消」：不把「取消」拼进原请求重投，并清理配对的 _pending_agent_request。"""
     agent = _bare_agent()
     agent._pending_agent_request = {}
-    agent._pending_agents["s1"] = {
+    agent._pending_agents["0", "s1"] = {
         "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": "广州明天天气",
     }
-    agent._pending_agent_request["s1"] = {
+    agent._pending_agent_request["0", "s1"] = {
         "agent_id": "weather-agent", "agent_name": "天气Agent", "request": "广州明天天气",
     }
     dispatched = []
@@ -1103,8 +1114,8 @@ def test_pending_agents_start_pending_cancel_clears_both_dicts(monkeypatch):
 
     events = run_coro(run())
     assert "已取消" in "".join(e["data"].get("text", "") for e in events if e.get("event") == "content")
-    assert "s1" not in agent._pending_agents
-    assert "s1" not in agent._pending_agent_request
+    assert ("0", "s1") not in agent._pending_agents
+    assert ("0", "s1") not in agent._pending_agent_request
     assert dispatched == []
 
 
@@ -1112,7 +1123,7 @@ def test_pending_agents_long_reply_abandons_retry_next_short_not_hijacked(monkey
     """第 2 轮审查回归 #1：>60 字新话题放弃旧重投后，下一轮「谢谢」不得被 ⓪ 截走发给旧 Agent。"""
     agent = _bare_agent()
     agent._pending_agent_request = {}
-    agent._pending_agents["s1"] = {
+    agent._pending_agents["0", "s1"] = {
         "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": "广州明天天气",
     }
     long_text = "这是一个全新的长话题，用户已经不再关心之前的天气启动确认，直接问点别的事情" * 2
@@ -1134,7 +1145,7 @@ def test_pending_agents_long_reply_abandons_retry_next_short_not_hijacked(monkey
         return [ev async for ev in agent._execute_impl(ctx, txt, [], [])]
 
     run_coro(run(long_text))
-    assert "s1" not in agent._pending_agents, ">60 新话题应放弃旧重投 pending，防止残留劫持下一轮"
+    assert ("0", "s1") not in agent._pending_agents, ">60 新话题应放弃旧重投 pending，防止残留劫持下一轮"
     # 下一轮短回复「谢谢」走全新流程，绝不能被拼成「广州明天天气，谢谢」发给旧 weather-agent
     run_coro(run("谢谢"))
     assert all(aid != "weather-agent" for aid, _ in dispatched), f"旧 Agent 截走了下一轮短回复：{dispatched}"
@@ -1154,7 +1165,7 @@ def test_pending_agent_long_input_tool_param_answer_not_hijacked(monkeypatch, tm
     p1, att1 = env.register_file("f_hijack_csv", "data.csv")
     agent = env.agent
     agent._pending_agent_request = {}
-    agent._pending_agents["s1"] = {
+    agent._pending_agents["0", "s1"] = {
         "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": "广州明天天气",
     }
     dispatched = []
@@ -1171,12 +1182,12 @@ def test_pending_agent_long_input_tool_param_answer_not_hijacked(monkeypatch, tm
     assert len(long_q) > 60
     ev1 = env.run_turn(ctx, long_q, [att1])
     assert "model_type" in _content_text(ev1)
-    assert "s1" in agent._pending_calls and "s1" not in agent._pending_agents
+    assert ("0", "s1") in agent._pending_calls and ("0", "s1") not in agent._pending_agents
 
     # 下一轮参数答案 random_forest 必须进入工具参数，而非被 ⓪ 拼接发给 weather-agent
     ev2 = env.run_turn(ctx, "random_forest")
     assert _cards_of(ev2, "tool-confirm", "workspace-exec"), f"参数补齐后应进入执行确认卡：{ev2}"
-    args = agent._pending_confirm["s1"]["arguments"]
+    args = agent._pending_confirm["0", "s1"]["arguments"]
     assert args["model_type"] == "random_forest" and args["csv_file"] == str(p1)
     assert dispatched == [], f"工具参数答案被旧 Agent 劫持：{dispatched}"
 
@@ -1193,11 +1204,11 @@ def test_pending_agent_text_cancel_cancels_real_gateway_op(monkeypatch):
     agent = _bare_agent()
     agent._bus = None  # 走进程内直连 gateway.cancel_op 分支（与总线分支同一下游 gateway.cancel_op）
     agent._pending_agent_request = {}
-    agent._pending_agents["s1"] = {
+    agent._pending_agents[uid, "s1"] = {
         "agent": {"id": "weather-agent", "name": "天气Agent"},
         "request": "广州明天天气怎么样", "op_id": op.op_id,
     }
-    agent._pending_agent_request["s1"] = {
+    agent._pending_agent_request[uid, "s1"] = {
         "agent_id": "weather-agent", "agent_name": "天气Agent", "request": "广州明天天气怎么样",
     }
     try:
@@ -1207,7 +1218,7 @@ def test_pending_agent_text_cancel_cancels_real_gateway_op(monkeypatch):
         events = run_coro(run())
 
         assert confirm.get(op.op_id).status == "cancelled"
-        assert "s1" not in agent._pending_agents and "s1" not in agent._pending_agent_request
+        assert (uid, "s1") not in agent._pending_agents and (uid, "s1") not in agent._pending_agent_request
         upd = [e["data"] for e in events if e.get("event") == "platform_op_update"]
         assert upd == [{"op_id": op.op_id, "status": "cancelled"}]
 
@@ -1231,11 +1242,11 @@ def test_cancel_agent_pending_receipt_clears_memory_silently():
     agent = _bare_agent()
     agent.llm = _NoLLM()
     agent._pending_agent_request = {}
-    agent._pending_agents["s1"] = {
+    agent._pending_agents["u1", "s1"] = {
         "agent": {"id": "weather-agent", "name": "天气Agent"},
         "request": "广州明天天气怎么样", "op_id": "op_cancel_target",
     }
-    agent._pending_agent_request["s1"] = {
+    agent._pending_agent_request["u1", "s1"] = {
         "agent_id": "weather-agent", "request": "广州明天天气怎么样",
     }
 
@@ -1246,12 +1257,12 @@ def test_cancel_agent_pending_receipt_clears_memory_silently():
 
     # 1) 迟到的旧 op_id 取消通知不能误清当前新 pending
     ev_stale = run_coro(run({"tool": "cancel_agent_pending", "op_id": "op_OLD_STALE"}))
-    assert "s1" in agent._pending_agents, "op_id 不匹配的迟到取消通知不应误清当前待办"
+    assert ("u1", "s1") in agent._pending_agents, "op_id 不匹配的迟到取消通知不应误清当前待办"
     assert all(e.get("event") != "content" for e in ev_stale)
 
     # 2) 匹配的取消通知清掉 _pending_agents 与 _pending_agent_request，只产出 done
     ev = run_coro(run({"tool": "cancel_agent_pending", "op_id": "op_cancel_target"}))
-    assert "s1" not in agent._pending_agents and "s1" not in agent._pending_agent_request
+    assert ("u1", "s1") not in agent._pending_agents and ("u1", "s1") not in agent._pending_agent_request
     assert not any(e.get("event") in ("content", "card") for e in ev), f"不应产生可见正文/卡片：{ev}"
     assert any(e.get("event") == "done" for e in ev), f"必须产出 done 结束流：{ev}"
 
@@ -1260,9 +1271,9 @@ def test_long_topic_abandon_clears_paired_request_against_late_receipt(monkeypat
     """第 4 轮审查第 2 项：>60 新话题放弃旧重投必须同时清 _pending_agent_request，后续 start_agent 回执不再重派旧请求。"""
     agent = _bare_agent()
     agent._pending_agent_request = {
-        "s1": {"agent_id": "weather-agent", "agent_name": "天气Agent", "request": "广州明天天气"},
+        ("u1", "s1"): {"agent_id": "weather-agent", "agent_name": "天气Agent", "request": "广州明天天气"},
     }
-    agent._pending_agents["s1"] = {
+    agent._pending_agents["u1", "s1"] = {
         "agent": {"id": "weather-agent", "name": "天气Agent"}, "request": "广州明天天气",
     }
 
@@ -1295,8 +1306,8 @@ def test_long_topic_abandon_clears_paired_request_against_late_receipt(monkeypat
         return [ev async for ev in agent.execute(ctx, **kw)]
 
     run_coro(run_turn(content=long_text, attachments=[]))
-    assert "s1" not in agent._pending_agents
-    assert "s1" not in agent._pending_agent_request, ">60 放弃旧重投时残留的 _pending_agent_request 未清理"
+    assert ("u1", "s1") not in agent._pending_agents
+    assert ("u1", "s1") not in agent._pending_agent_request, ">60 放弃旧重投时残留的 _pending_agent_request 未清理"
 
     # 随后跨标签页/迟到的一轮 start_agent 成功 platform_receipt 到达：不得把已放弃的旧原话派发给 weather-agent
     run_coro(run_turn(
@@ -1329,7 +1340,7 @@ def test_workspace_exec_card_uses_chinese_param_labels(monkeypatch):
     monkeypatch.setattr(agent, "_audit_workspace_op", fake_audit)
 
     entry = run_coro(agent._create_workspace_exec_pending(
-        "s1", "u1", {"id": "calc-square", "name": "平方计算器"},
+        ("u1", "s1"), "u1", {"id": "calc-square", "name": "平方计算器"},
         {"n": 10, "q": "x"}, None))
     assert entry["arg_labels"] == {"n": "待计算平方的整数", "q": "q"}
 
@@ -1346,3 +1357,10 @@ def test_param_prompt_chinese_first():
         {"name": "n", "desc": "待计算平方的整数"}) == "**待计算平方的整数**（`n`）"
     assert InteractiveAgent._param_prompt({"name": "n"}) == "**n**"
 
+
+@pytest.mark.parametrize("value", [True, False])
+async def test_model_cannot_set_confirmation(value):
+    agent = _bare_agent(bus=object())
+    call = {"name": "run_tool", "arguments": {"tool_id": "t", "confirmed": value}}
+    result = await agent._run_platform_tool(call, types.SimpleNamespace(), ("0", "s"))
+    assert result["status"] == "error" and "confirmed" in result["error"]

@@ -1,0 +1,34 @@
+{
+  "scheme_id": "demo",
+  "name": "",
+  "version": "1",
+  "enabled": true,
+  "trigger_types": [
+    "test"
+  ],
+  "entry_role": "a",
+  "roles": {
+    "a": {
+      "agent_id": "a1",
+      "state_isolation": "per_mission",
+      "required": true,
+      "max_concurrency": 1,
+      "allowed_tools": [
+        "compute"
+      ],
+      "max_risk_level": "R0"
+    }
+  },
+  "edges": [],
+  "infra_deps": [],
+  "policy_ceiling": {
+    "max_risk_level": "R1",
+    "forbidden_actions": [
+      "move_body",
+      "leave_route"
+    ],
+    "mission_timeout_ms": 60000,
+    "max_review_iterations": 2,
+    "action_cooldowns": {}
+  }
+}

@@ -1,3 +1,4 @@
+import { specForEditor } from '@/lib/resource-governance'
 import { agentDefaults, type AgentGovernanceMeta } from '@/types/resources'
 import { AgentGovernance } from './GovernancePanel'
 import { useState, useEffect, useRef } from 'react'
@@ -1123,7 +1124,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
         </div>
       </div>
 
-      <AgentGovernance value={governance} />
+      <AgentGovernance value={governance} webService={isWebService} />
       {/* Content area */}
       <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-auto p-4 relative">
         {activeTab === 'versions' && hasCode ? (
@@ -1160,7 +1161,7 @@ export function AgentDetailView({ agentId }: { agentId?: string } = {}) {
                   <button onClick={() => setActiveTab(null)}><X className="h-3 w-3 text-maia-text-muted" /></button>
                 </div>
                 <pre className="text-[13px] font-mono leading-[22px] text-maia-text whitespace-pre-wrap bg-maia-bg rounded p-3 border border-maia-border">
-                  {specMd || '加载中...'}
+                  {specForEditor(specMd) || '加载中...'}
                 </pre>
               </CardBody>
             </Card>

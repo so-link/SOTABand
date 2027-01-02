@@ -18,6 +18,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
+from app.api.deps import spec_validation
 from app.api.schemas.tool_schemas import (
     ClarifyToolSpecRequest,
     ExecuteToolRequest,
@@ -29,11 +30,21 @@ from app.api.schemas.tool_schemas import (
     RegisterToolRequest,
 )
 from core import user_files
+from core.executor.tool_executor import ToolExecutor
 from core.llm import providers as provider_catalog
 from core.llm.client import create_gen_llm_client
 from core.resource.builder.tool_builder import ToolCodeBuilder, stop_debug
+from core.resource.contract import ResourceContract
 from core.resource.discoverer.tool_discoverer import ToolDiscoverer
-from core.resource.governance import ToolGovernanceMeta, registration
+from core.resource.governance import (
+    ToolGovernanceMeta,
+    ToolGovernancePatch,
+    frontmatter,
+    registration,
+    spec_text,
+    spec_updates,
+    with_contract,
+)
 from core.resource.registry.tool_registry import ToolRegistry
 from core.resource.seed_catalog import ensure_materialized, merge_seed_tool_entries
 from core.resource.spec_outline import (
@@ -712,6 +723,7 @@ def _file_ref_fingerprint(token: str) -> tuple:
         except OSError:
             return (str(path), None, None)
     except Exception:
+        logger.debug("引用文件指纹不可用", exc_info=True)
         return (str(token), None)
 
 
@@ -720,6 +732,7 @@ def _file_ref_cache_key(tokens: list[str], budget_chars: int, vision: dict) -> t
         from core.user_paths import current_uid
         uid = current_uid()
     except Exception:
+        logger.debug("引用缓存用户身份不可用", exc_info=True)
         uid = ""
     cred = hashlib.sha256(str(vision.get("api_key") or "").encode("utf-8")).hexdigest()[:16]
     vision_sig = (
@@ -774,6 +787,7 @@ def _resolve_vision_route() -> dict:
         api_key = (getattr(cfg, "api_key", "") or "").strip()
         base_url = (getattr(cfg, "base_url", "") or "").strip()
     except Exception:
+        logger.debug("视觉模型配置不可用", exc_info=True)
         provider = model = api_key = base_url = ""
     if provider_catalog.model_supports_vision(provider, model):
         return {"provider": provider, "model": model, "direct": True, "vision_model": model}
@@ -831,9 +845,10 @@ async def _transcribe_image(
             err = result.get("error") or "视觉模型返回为空"
             return f"（图片 {name} 内容转写失败：{err}）", False
         return f"（图片 {name} 内容转写失败：返回格式异常）", False
-    except _asyncio.TimeoutError:
+    except TimeoutError:
         return f"（图片 {name} 内容转写超时，未获取到图片内容）", False
     except Exception as e:
+        logger.debug("图片转写失败", exc_info=True)
         return f"（图片 {name} 内容转写失败：{type(e).__name__}）", False
 
 
@@ -887,13 +902,14 @@ async def build_file_ref_context(
                     ),
                     timeout=left,
                 )
-            except _asyncio.TimeoutError:
+            except TimeoutError:
                 info = {
                     "token": token, "name": token, "size": 0, "suffix": "",
                     "kind": "timeout", "text": None, "images": [],
                     "note": "引用文件提取超时，未展开",
                 }
             except Exception as e:
+                logger.debug("引用内容提取失败", exc_info=True)
                 info = {
                     "token": token, "name": token, "size": 0, "suffix": "",
                     "kind": "unavailable", "text": None, "images": [],
@@ -931,8 +947,7 @@ async def build_file_ref_context(
         if not images:
             continue
         if direct_vision:
-            for data_url in images:
-                image_urls.append(data_url)
+            image_urls.extend(images)
         elif vision_model and remaining > 0:
             for i_idx, data_url in enumerate(images):
                 image_jobs.append((r_idx, i_idx, data_url))
@@ -1633,14 +1648,31 @@ async def generate_code(req: GenerateToolCodeRequest):
 
 # ── 沙箱测试 v2 — 用户输入测试数据 ──
 
+def _ports_contract(header: dict) -> ResourceContract | None:
+    if "contract" not in header:
+        return None
+    contract = ResourceContract.parse(header["contract"], "tool")
+    return contract if contract.protocol_mode == "ports" else None
+
+
+def _checked_tool_result(contract: ResourceContract | None, params: dict, result: dict) -> dict:
+    if contract and result.get("status") == "success":
+        try:
+            contract.validate_outputs(params["entry_port"], result.get("port_outputs"))
+        except ValueError as exc:
+            return {"status": "failed", "code": "OUTPUT_CONTRACT_VIOLATION", "message": str(exc)}
+    return result
+
+
 @router.post("/test")
 async def test_tool(
-    spec_md: str = Form(""),
-    tool_id: str = Form(""),
-    tool_name: str = Form(""),
-    code: str = Form(""),
-    test_input_json: str = Form("{}"),
+    spec_md: Annotated[str, Form()] = "",
+    tool_id: Annotated[str, Form()] = "",
+    tool_name: Annotated[str, Form()] = "",
+    code: Annotated[str, Form()] = "",
+    test_input_json: Annotated[str, Form()] = "{}",
     files: Annotated[list[UploadFile] | None, File()] = None,
+    entry_port: Annotated[str | None, Form()] = None,
 ):
     """沙箱测试：SSE 流式返回执行过程，支持客户端断开时强行终止子进程"""
     import asyncio as _asyncio
@@ -1656,6 +1688,20 @@ async def test_tool(
             for key in test_input:
                 if key == f.filename or test_input[key] == f.filename or not test_input.get(key):
                     test_input[key] = str(save_path)
+
+    with spec_validation():
+        header = frontmatter(spec_md) if spec_md else {}
+        if not spec_md.strip() and tool_id:
+            saved = await registry.get(tool_id)
+            if saved and saved.get("contract") is not None:
+                header = saved
+        contract = _ports_contract(header)
+        if contract:
+            test_input = contract.tool_params(entry_port, test_input)
+            if not code.strip():
+                code = registry.read_code_text(tool_id) if tool_id else ""
+                if not code.strip():
+                    raise ValueError("ports 工具需要提供手写代码")
 
     # 如果没有代码，先生成
     if not code.strip():
@@ -1687,7 +1733,6 @@ async def test_tool(
             }, ensure_ascii=False)}
         return EventSourceResponse(_denied_stream())
 
-    from core.executor.tool_executor import ToolExecutor
     from core.resource.builder.tool_builder import _debug_exec_timeout
 
     queue: _asyncio.Queue = _asyncio.Queue()
@@ -1702,6 +1747,7 @@ async def test_tool(
                 # 单次执行超时（可在系统设置调整），避免工具死循环把测试无限挂起
                 timeout=_debug_exec_timeout(),
             )
+            result = _checked_tool_result(contract, test_input, result)
             await queue.put({
                 "exit_code": 0 if result.get("status") == "success" else 1,
                 "stdout": _json.dumps(result, ensure_ascii=False),
@@ -1772,7 +1818,6 @@ async def check_deps(tool_id: str):
 
     import subprocess as _sp
 
-    from core.executor.tool_executor import ToolExecutor
     from core.resource import deps as _deps
 
     python_exe = ToolExecutor._get_python_exe(tool_id)
@@ -1792,6 +1837,7 @@ async def check_deps(tool_id: str):
         try:
             proc = await _asyncio.to_thread(
                 _sp.run,
+                stdin=_sp.DEVNULL,
                 check=False,
                 args=[python_exe, "-c", _probe, mod],
                 capture_output=True,
@@ -1833,6 +1879,17 @@ async def install_deps(tool_id: str, req: dict):
 
 # ── 自动调试 v2 ──
 
+def _check_direct_debug(tool_id, entry, draft=None):
+    """在生成代码或调用模型前拒绝只能由网关执行的工具。"""
+    saved = ToolGovernanceMeta.model_validate((entry or {}).get("governance", {}))
+    try:
+        blocked = (draft and draft.restricted) or ToolExecutor.requires_gateway(tool_id, saved)
+    except (OSError, TypeError, ValueError) as exc:
+        raise HTTPException(422, "无法核实部署或签审授权，请检查发布目录") from exc
+    if blocked:
+        raise HTTPException(403, "受限工具需要经部署授权和工具网关执行，不能直接自动调试")
+
+
 @router.post("/auto-debug")
 async def auto_debug(
     spec_md: str = Form(""),
@@ -1841,15 +1898,23 @@ async def auto_debug(
     code: str = Form(""),
     test_input_json: str = Form("{}"),
     files: Annotated[list[UploadFile] | None, File()] = None,
+    governance_json: Annotated[str | None, Form()] = None,
 ):
     """v2 自动调试：SSE 流式返回每轮执行结果和 LLM 分析。
     用户关闭 SSE 连接（前端 AbortController.abort()）时自动停止。
     """
 
+    draft = None
+    if governance_json is not None:
+        try:
+            draft = ToolGovernanceMeta.model_validate_json(governance_json)
+        except ValueError as exc:
+            raise HTTPException(422, "请检查工具副作用和调试轮次等配置") from exc
     test_input = _parse_test_input(test_input_json)
     from core.resource import paths as _paths
     if tool_id and not _paths.is_valid_resource_id(tool_id):
         raise HTTPException(400, "tool_id 非法：只允许小写字母/数字开头，及小写字母、数字、-、_")
+    _check_direct_debug(tool_id, await registry.get(tool_id) if tool_id else None, draft)
     for f in files or ():
         if f.filename:
             # 只取文件名部分，防止 ../ 穿越出上传目录
@@ -1871,7 +1936,9 @@ async def auto_debug(
 
     async def _producer():
         try:
-            async for event in builder.auto_debug_stream(spec_md, code, test_input, tool_id, stop_event=stop_event):
+            async for event in builder.auto_debug_stream(
+                spec_md, code, test_input, tool_id, stop_event=stop_event, draft=draft
+            ):
                 await queue.put(event)
         except _asyncio.CancelledError:
             stop_event.set()
@@ -1935,13 +2002,14 @@ async def register_tool(req: RegisterToolRequest):
         from app.api.deps import ensure_can_touch_builtin
         ensure_can_touch_builtin(_prev.get("source"), action="覆盖")
 
-    spec = {"raw_md": req.spec_md, "id": req.tool_id, "name": req.tool_name}
+    with spec_validation():
+        data = registration(with_contract(req.spec_md, req.contract), req.governance, ToolGovernanceMeta, _prev)
+    spec = {"raw_md": data["raw_md"], "id": req.tool_id, "name": req.tool_name}
     code = req.code or (await builder.build(spec))
 
     from core.security.trusted_boundary import scan_registered
 
-    data = registration(req.spec_md, req.governance, ToolGovernanceMeta, _prev)
-    scan = scan_registered(code, req.tool_id, data.get("governance"))
+    scan = scan_registered(code, req.tool_id, data.get("governance"), resource_kind="tool")
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
 
@@ -1964,7 +2032,8 @@ async def register_tool(req: RegisterToolRequest):
 
     param_meta = []
     try:
-        param_meta = await builder.extract_param_metadata(req.spec_md)
+        if not data.get("contract"):
+            param_meta = await builder.extract_param_metadata(req.spec_md)
     except Exception:
         logger.debug("register_tool 捕获异常", exc_info=True)
     if not param_meta:
@@ -2010,7 +2079,7 @@ async def register_tool(req: RegisterToolRequest):
     entry = await registry.get(tool_id)
 
     # 异步 LLM 自动生成标签（不阻塞注册响应）
-    if not req.tags:
+    if not req.tags and not data.get("contract"):
         import asyncio
         asyncio.create_task(_auto_generate_tags(tool_id, req.tool_name, req.spec_md))
 
@@ -2187,6 +2256,8 @@ async def remove_workspace_tool(tool_id: str):
 
 @router.get("/list")
 async def list_tools():
+    from config.settings import get_debug_max_rounds
+
     tools = merge_seed_tool_entries(await registry.list_all())
     # is_user_generated：是否为使用者在本地生成的工具。
     # registry 中的内置示例工具没有 owner 字段；用户通过编辑器生成/注册的
@@ -2194,9 +2265,16 @@ async def list_tools():
     # 「⭐ 用户本地工具」标记，而不是把所有工具都当作本地工具。
     from core.user_context import get_current_user_id
     me = get_current_user_id()
+    try:
+        gateway_tools = ToolExecutor.deployed_gateway_tools()
+    except (OSError, TypeError, ValueError):
+        logger.warning("无法读取部署或签审授权，工具列表无法预判网关限制")
+        gateway_tools = set()
     for t in tools:
         t["is_user_generated"] = bool(t.get("owner"))
-    return {"tools": tools, "current_user": me}
+        t["deployment_requires_gateway"] = t["id"] in gateway_tools
+
+    return {"tools": tools, "current_user": me, "debug_max_rounds": get_debug_max_rounds()}
 
 
 @router.get("/repository")
@@ -2520,7 +2598,7 @@ class UpdateTableCellRequest(BaseModel):
     save: bool = False
 
 
-async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> None:
+async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> str:
     """落盘规范文档，并确定性重算 param_meta/modes（不调 LLM）。
 
     update-table-cell / refine-spec-node / refine-spec-node-stream /
@@ -2534,17 +2612,17 @@ async def _save_spec_deterministic(tool_id: str, md: str, entry: dict) -> None:
     # 统一 choke point：raw_md 落盘走「命中层就地写」，内置文档仅超级管理员可改
     from app.api.deps import ensure_can_touch_builtin
     ensure_can_touch_builtin((entry or {}).get("source"), action="修改")
-    updates = registration(md, entry.get("governance"), ToolGovernanceMeta, entry)
+    with spec_validation():
+        if entry.get("contract") and "contract" not in frontmatter(md):
+            md = with_contract(md, entry["contract"])
+        updates = spec_updates(md, entry.get("governance"), ToolGovernanceMeta)
     md = updates["raw_md"]
     param_meta, modes = _parse_params_from_spec(md, entry.get("param_meta") or [])
     if param_meta:
         updates["param_meta"] = param_meta
         updates["modes"] = modes
     await registry.update(tool_id, updates)
-    try:
-        _write_def_text(tool_id, ".md", md)
-    except Exception:
-        logger.debug("_save_spec_deterministic 捕获异常", exc_info=True)
+    return md
 
 
 @router.post("/{tool_id}/update-table-cell")
@@ -2937,8 +3015,10 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
     """AI 辅助修改 + 自动调试（SSE 流式）"""
     from sse_starlette.sse import EventSourceResponse
 
+    from config.settings import get_debug_max_rounds
     from core.resource.builder.tool_builder import (
         _debug_exec_timeout,
+        debug_round_limit,
         is_debug_running,
         set_debug_running,
         set_debug_stopped,
@@ -2947,6 +3027,7 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
+    _check_direct_debug(tool_id, entry)
     current_code = req.current_code or ""
     if not current_code.strip():
         current_code = registry.read_code_text(tool_id)
@@ -2955,9 +3036,7 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
 
     spec_md = req.spec_md or ""
     test_params = req.test_params or {}
-    from core.resource.builder.tool_builder import debug_round_limit
-
-    max_rounds = debug_round_limit(entry, 50)
+    max_rounds = debug_round_limit(entry, min(50, get_debug_max_rounds()))
 
     builder = ToolCodeBuilder()
     project_root = str(_Path(__file__).resolve().parent.parent.parent.parent)
@@ -3109,6 +3188,10 @@ async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
                 yield {"event": "exec_result", "data": _json.dumps({
                     "stdout": stdout[:1000], "stderr": stderr[:1000], "success": success
                 })}
+
+                if result.get("dispatch_state") == "unknown":
+                    yield {"event":"error","data":_json.dumps({"message":"执行结果未知，已停止自动调试"})}
+                    return
 
                 if success:
                     await _asyncio.to_thread(append_log, f"✅ 调试成功！总轮次: {round_num}\n")
@@ -3579,7 +3662,7 @@ async def save_code(tool_id: str, req: dict):
         raise HTTPException(400, "代码不能为空")
     from core.security.trusted_boundary import scan_registered
 
-    scan = scan_registered(code, tool_id, entry.get("governance"))
+    scan = scan_registered(code, tool_id, entry.get("governance"), resource_kind="tool")
     if not scan.ok:
         raise HTTPException(400, "静态安全审查未通过：\n" + "\n".join(scan.errors))
     # core API 约束线（review）：按 review_mode 灰度——audit 只记录，enforce 拒绝落盘。
@@ -3598,6 +3681,10 @@ async def save_code(tool_id: str, req: dict):
         impl_dir, "tool.py",
         based_on=str((entry.get("forked_from") or {}).get("builtin_hash") or ""),
     ).snapshot("save-code", get_current_user_id())
+    with spec_validation():
+        md = spec_text(impl_dir)
+        if md is not None and (entry.get("contract") or "contract" in frontmatter(md)):
+            await registry.update(tool_id, {"raw_md": md})
     (impl_dir / "tool.py").write_text(code, encoding="utf-8")
     return {"saved": tool_id}
 
@@ -3690,7 +3777,7 @@ async def rollback_tool_version(tool_id: str, seq: int):
     # 历史代码可能早于当前安全规则：回滚同样过两道闸门（enforce 下拒绝）
     from core.security.trusted_boundary import scan_registered
 
-    scan = scan_registered(code, tool_id, entry.get("governance"))
+    scan = scan_registered(code, tool_id, entry.get("governance"), resource_kind="tool")
     if not scan.ok:
         raise HTTPException(400, "历史版本未通过静态安全审查：\n" + "\n".join(scan.errors))
     from core.security.review import gate as _review_gate
@@ -3700,7 +3787,12 @@ async def rollback_tool_version(tool_id: str, seq: int):
             f"- {v.message}（第 {v.line} 行）" for v in _blocks))
 
     from core.user_context import get_current_user_id
+    # Read both parts before snapshot pruning can remove the selected version.
+    md = store.read_spec(seq)
     store.snapshot("pre-rollback", get_current_user_id())
+    if md is not None:
+        with spec_validation():
+            await registry.update(tool_id, {"raw_md": md})
     store.code_path.write_text(code, encoding="utf-8")
     return {"saved": tool_id, "rolled_back_to": seq}
 
@@ -3722,8 +3814,9 @@ async def pin_tool_version(tool_id: str, seq: int, req: dict):
 
 class SaveSpecRequest(BaseModel):
     """保存工具 MD 规范文档请求"""
-    governance: ToolGovernanceMeta | None = None
-    spec_md: str
+    contract: dict | None = None
+    governance: ToolGovernancePatch | None = None
+    spec_md: str = ""
     # 是否随文档重算 param_meta/modes。
     # 默认 true 保持原行为；只改了说明性段落（不动输入规范表格）时传
     # false，可避免「改一句描述却把参数元数据重算一遍」——确定性解析
@@ -3741,37 +3834,31 @@ async def save_spec(tool_id: str, req: SaveSpecRequest):
     # 是就地写 definitions/<id>.md——内置文档仅超级管理员可改，普通用户先 fork
     from app.api.deps import ensure_can_touch_builtin
     ensure_can_touch_builtin(entry.get("source"), action="修改")
-    if not req.spec_md.strip():
-        # 旧资源可能只有注册表条目。仅更新治理元数据，保留磁盘上的文档。
-        if req.governance is not None:
-            await registry.update(tool_id, {"governance": req.governance.model_dump()})
-            return {"saved": tool_id}
-        raise HTTPException(400, "文档内容不能为空")
-
-    # 从新文档重新解析 param_meta / modes 一并写回 registry。
-    # 此前只更新 raw_md：界面上改了输入规范表格（如 mode 默认值）或
-    # 新增模式定义章节后，registry 里的 param_meta/modes 仍是旧值，
-    # 执行参数表单与多模式选择都不生效（表现为"改了但没改"）。
-    #
-    # 解析策略：确定性解析优先（界面手工编辑是高频操作，LLM 提取既慢
-    # 又可能改写参数语义），仅当确定性解析拿不到参数时才走 LLM 兜底；
-    # 同名参数继承旧条目的 hints，避免编辑一次默认值就把候选值弄丢。
-    updates = registration(req.spec_md, req.governance or entry.get("governance"), ToolGovernanceMeta, entry)
-    param_meta: list = []
-    if req.resync_params:
-        param_meta, modes = await _parse_params_from_spec_async(
-            req.spec_md, entry.get("param_meta") or [])
-        if param_meta:
-            updates["param_meta"] = param_meta
-        updates["modes"] = modes
-
-    await registry.update(tool_id, updates)
-    try:
-        _write_def_text(tool_id, ".md", updates["raw_md"])
-        if impl := registry.find_impl_dir(tool_id):
-            (impl / "spec.md").write_text(updates["raw_md"], encoding="utf8")
-    except Exception:
-        logger.debug("save_spec 捕获异常", exc_info=True)
+    with spec_validation():
+        md = req.spec_md
+        if not md.strip():
+            if req.governance is None and req.contract is None:
+                raise HTTPException(400, "文档内容不能为空")
+            # Legacy governance-only updates leave disk documents untouched.
+            if not entry.get("contract") and req.contract is None:
+                updates = spec_updates(entry.get("raw_md"), req.governance, ToolGovernanceMeta,
+                                       previous=entry.get("governance"))
+                await registry.update(tool_id, updates)
+                return {"saved": tool_id}
+            md = spec_text(registry._get_impl_dir() / tool_id) or entry.get("raw_md", "")
+        md = with_contract(md, req.contract, replace=not req.spec_md.strip())
+        updates = spec_updates(md, req.governance, ToolGovernanceMeta,
+                               previous=entry.get("governance"))
+        if req.resync_params:
+            args = (updates["raw_md"], entry.get("param_meta") or [])
+            if updates.get("contract"):
+                param_meta, modes = _parse_params_from_spec(*args)
+            else:
+                param_meta, modes = await _parse_params_from_spec_async(*args)
+            if param_meta:
+                updates["param_meta"] = param_meta
+            updates["modes"] = modes
+        await registry.update(tool_id, updates)
     return {
         "saved": tool_id,
         "param_meta": updates.get("param_meta", entry.get("param_meta") or []),
@@ -3875,7 +3962,9 @@ async def fork_tool(tool_id: str):
     if _fork.is_owner(entry, "tools", tool_id):
         raise HTTPException(400, "当前身份已是该工具的所有者，直接编辑即可，无需复制副本")
 
-    n = _fork.fork_copy("tools", tool_id)
+    with spec_validation():
+        patch = _fork.spec_patch("tools", tool_id, root=_fork.upstream_root("tools", tool_id), previous=entry)
+        n = _fork.fork_copy("tools", tool_id)
     # fork 基准快照：三方对比（base/upstream/local）的依据。必须放在
     # fork_copy 之后——fork_copy 会清掉旧副本与旧基准。
     _fork.snapshot_fork_base("tools", tool_id)
@@ -3883,6 +3972,7 @@ async def fork_tool(tool_id: str):
     # 用 fork_copy 后「当前上游内容」的哈希做基准——上游比对以此为锚。
     from datetime import datetime as _dt
     await registry.update(tool_id, {
+        **patch,
         "forked_from": {
             "forked_at": _dt.now().isoformat(timespec="seconds"),
             "builtin_hash": _fork.content_hash(
@@ -3951,7 +4041,14 @@ async def tool_fork_sync(tool_id: str, req: ForkSyncRequest):
         VersionStore(impl_dir, "tool.py").snapshot(
             "pre-sync", get_current_user_id())
     try:
-        return _fork.sync_files("tools", tool_id, req.files, force=req.force)
+        with spec_validation():
+            report = _fork.sync_files("tools", tool_id, req.files, force=req.force)
+            if any(path.endswith(("/spec.md", f"/definitions/{tool_id}.md"))
+                   for path in report["synced"]):
+                patch = _fork.spec_patch("tools", tool_id, previous=entry)
+                if patch:
+                    await registry.update(tool_id, patch)
+            return report
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
 
@@ -4066,7 +4163,7 @@ async def sync_spec_from_code(tool_id: str, req: SyncSpecRequest):
         raise HTTPException(500, "同步失败：模型未返回有效文档")
 
     # 落盘：更新 registry 中的 raw_md / param_meta 与 definitions 下的 spec 文件
-    await _save_spec_deterministic(tool_id, cleaned, entry)
+    cleaned = await _save_spec_deterministic(tool_id, cleaned, entry)
 
     return {"spec_md": cleaned}
 
@@ -4077,13 +4174,11 @@ async def execute_tool(tool_id: str, req: ExecuteToolRequest):
     entry = await registry.get(tool_id)
     if not entry: raise HTTPException(404, f"Tool '{tool_id}' not found")
 
-    from core.executor.tool_executor import ToolExecutor
-    result = await ToolExecutor.execute(
-        tool_id=tool_id,
-        params=req.params,
-        timeout=None,
-    )
-    return {"status": "success", "result": result}
+    with spec_validation():
+        contract = _ports_contract(entry) if entry.get("contract") is not None else None
+        params = contract.tool_params(req.entry_port, req.params) if contract else req.params
+    result = await ToolExecutor.execute(tool_id=tool_id, params=params, timeout=None)
+    return {"status": "success", "result": _checked_tool_result(contract, params, result)}
 
 
 @router.get("/search/find")

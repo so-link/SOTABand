@@ -71,6 +71,16 @@ def _cfg() -> Any:
     return getattr(settings, "chat", None)
 
 
+def _failure_detail(result: Any) -> Any:
+    """失败回执的统一详情：显式 detail 优先，否则回退工具返回的 data。"""
+    if not isinstance(result, dict):
+        return None
+    detail = result.get("detail")
+    if detail is None:
+        detail = result.get("data")
+    return detail
+
+
 # ── 速率限制（设计文档 §6.5）：每用户 30 次/分钟；生成类 5 次/10 分钟 ──
 # 生成类工具烧 LLM token，成本与滥用风险都远高于普通调用，单独更严的窗口。
 GEN_TOOLS = {"create_tool", "create_agent"}
@@ -109,6 +119,7 @@ async def platform_call(
     owner: str,
     session_id: str = "default",
     emit: Callable[[dict], Awaitable[None]] | None = None,
+    allow_pre_confirmed: bool = False,
 ) -> dict:
     """执行一次平台调用。
 
@@ -143,11 +154,23 @@ async def platform_call(
         return {"status": "error", "tool": name, "error": err}
     clean = model.model_dump()
 
+    # TRADEOFF: 只信任主进程登记过执行身份的内部 Agent 帧传入的 confirmed | 降低: 外部 HTTP
+    # 或未登记帧自报 confirmed 绕过用户确认卡直接执行工具（含物理动作） | 增加: 网关入口
+    # 多一个显式信任边界参数，调用方需明确自己是否是可信内部路径 | 触发重构条件: 确认凭据
+    # 改为主进程签名的一次性 token 时，可用签名校验替代本开关
+    if name == "run_tool" and isinstance(args, dict) and "confirmed" in args \
+            and not allow_pre_confirmed:
+        audit.record(op_id="", session_id=session_id, owner=owner, tool=str(name),
+                     args={}, risk="unknown", status="rejected_confirmed",
+                     error="外部调用不允许自报 confirmed 绕过确认卡")
+        return {"status": "error", "tool": name,
+                "error": "外部调用不允许自报 confirmed（会绕过用户确认卡）"}
+
     # ③ 写/高危操作 → 只生成待确认，不执行
-    #    例外：工作空间工具执行已由交互 Agent 的统一执行确认门（同一 TTL、
-    #    同一审计口径）取得用户确认，Agent 以 confirmed=True 回传，避免同一
-    #    操作出现两张确认卡。该字段不进入 LLM 可见的 schema，模型无法伪造。
-    pre_confirmed = (name == "run_tool" and isinstance(clean, dict)
+    #    例外：可信内部 Agent 帧（allow_pre_confirmed=True）携带用户已在统一确认门
+    #    确认后的 confirmed=True，避免同一操作出现两张确认卡。
+    pre_confirmed = (allow_pre_confirmed and name == "run_tool"
+                     and isinstance(clean, dict)
                      and clean.pop("confirmed", False) is True)
     if tool.risk != RISK_READ and not pre_confirmed:
         op = confirm.create(
@@ -192,7 +215,11 @@ async def execute_read(name: str, clean: dict, tool, *, owner: str,
                      result=result, error=str(result.get("error", "")) if failed else "",
                      duration_ms=ms)
         if failed:
-            return {"status": "error", "tool": name, "error": result["error"]}
+            out = {"status": "error", "tool": name, "error": result["error"]}
+            detail = _failure_detail(result)
+            if detail is not None:
+                out["detail"] = detail
+            return out
         return {"status": "ok", "tool": name, "result": result}
     except Exception as e:
         ms = int((time.time() - started) * 1000)
@@ -208,12 +235,10 @@ async def confirm_op(op_id: str, *, owner: str, token: str,
                      fingerprint: str | None = None,
                      emit: Callable[[dict], Awaitable[None]] | None = None) -> dict:
     """用户点「确认」→ 校验 → 执行 → 结果。幂等：重复确认返回首次结果。"""
-    cached = confirm.cached_result(op_id)
-    if cached:
-        return {"status": cached.get("status", "ok"), "op_id": op_id,
-                "result": cached.get("result"), "idempotent": True}
-
     try:
+        cached = confirm.cached_result(op_id, owner=owner, token=token, fingerprint=fingerprint)
+        if cached:
+            return {**cached, "op_id": op_id, "idempotent": True}
         op = confirm.mark_confirmed(op_id, owner=owner, token=token,
                                    fingerprint_=fingerprint)
     except confirm.ConfirmError as e:
@@ -233,7 +258,8 @@ async def confirm_op(op_id: str, *, owner: str, token: str,
                 "error": f"审计服务不可用，操作未执行：{e}"}
     out = await execute_confirmed(op, emit=emit)
     confirm.finish(op_id, "executed" if out["status"] == "ok" else "failed",
-                   result=out.get("result"), error=out.get("error", ""))
+                   result=out.get("result"), error=out.get("error", ""),
+                   detail=out.get("detail"))
     return out
 
 
@@ -258,8 +284,12 @@ async def execute_confirmed(op, *, emit=None) -> dict:
                      error=str(result.get("error", "")) if failed else "",
                      duration_ms=ms)
         if failed:
-            return {"status": "error", "op_id": op.op_id, "tool": op.tool,
-                    "error": result["error"]}
+            out = {"status": "error", "op_id": op.op_id, "tool": op.tool,
+                   "error": result["error"]}
+            detail = _failure_detail(result)
+            if detail is not None:
+                out["detail"] = detail
+            return out
         return {"status": "ok", "op_id": op.op_id, "tool": op.tool, "result": result}
     except Exception as e:
         ms = int((time.time() - started) * 1000)
@@ -282,8 +312,8 @@ def cancel_op(op_id: str, *, owner: str) -> dict:
         else {"status": "error", "op_id": op_id, "error": msg}
 
 
-def pending_op(session_id: str) -> dict | None:
-    return confirm.pending_for(session_id)
+def pending_op(session_id: str, *, owner: str) -> dict | None:
+    return confirm.pending_for(session_id, owner=owner)
 
 
 def tool_schemas() -> list[dict]:

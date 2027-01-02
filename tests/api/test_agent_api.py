@@ -247,8 +247,11 @@ def test_fork_status_of_fresh_private_agent(backend_url, backend_token, temp_age
                             f"/api/agent/{temp_agent.id}/fork-status")
     assert status == 200, body
     assert body.get("is_builtin") is False
-    assert body.get("has_copy") is True       # 私有层里的条目本身就是「副本」
-    assert body.get("forked") is False        # 但不是从内置复制来的
+    # 自建 Agent 归当前用户所有。没有上游时，私有实现就是原件。
+    assert body.get("is_owner") is True
+    assert body.get("has_copy") is False
+    assert body.get("base_available") is False
+    assert body.get("forked") is False
     assert body.get("forked_from") is None
 
 

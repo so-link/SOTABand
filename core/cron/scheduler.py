@@ -61,6 +61,7 @@ class CronScheduler:
     def __init__(self) -> None:
         self._tasks: dict[str, asyncio.Task] = {}
         self._running: set[str] = set()  # 正在执行中的 (uid, job_id)（防重叠）
+        self._manual: set[asyncio.Task] = set()
         self._started = False
 
     # ── 生命周期 ──
@@ -81,7 +82,7 @@ class CronScheduler:
 
     async def shutdown(self) -> None:
         self._started = False
-        tasks = list(self._tasks.values())
+        tasks = [*self._tasks.values(), *self._manual]
         for t in tasks:
             t.cancel()
         for t in tasks:
@@ -189,7 +190,9 @@ class CronScheduler:
         key = _key(uid, job_id)
         if key in self._running:
             return {"status": "failed", "error": "任务正在执行中，请稍后再试"}
-        asyncio.create_task(self._fire_guarded(uid, job, "manual"), name=f"cron-manual-{key}")
+        task = asyncio.create_task(self._fire_guarded(uid, job, "manual"), name=f"cron-manual-{key}")
+        self._manual.add(task)
+        task.add_done_callback(self._manual.discard)
         return {"status": "started", "job_id": job_id}
 
 

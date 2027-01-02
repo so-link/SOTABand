@@ -66,7 +66,7 @@ def extract_imports(code: str) -> list[str]:
     try:
         from core.resource.builder.tool_builder import ToolCodeBuilder
         return ToolCodeBuilder._extract_imports(code)
-    except Exception:
+    except (ImportError, SyntaxError, ValueError):
         return []
 
 
@@ -77,10 +77,10 @@ def probe_import(python_exe: str, module: str, timeout: int = 15) -> bool:
     try:
         proc = subprocess.run(
             [python_exe, "-c", f"import {module}"],
-            capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False,
         )
         return proc.returncode == 0
-    except Exception:
+    except (OSError, ValueError, subprocess.SubprocessError):
         # 探测本身失败（超时/解释器不可用）不计为缺失，避免误报
         return True
 
@@ -140,12 +140,12 @@ def check_tool_dependencies(tool_id: str, code: str | None = None) -> dict:
 
 
 __all__ = [
-    "PIP_NAME_BY_IMPORT",
     "IMPORT_NAME_BY_PIP",
-    "pip_name_for",
-    "import_name_for",
-    "extract_imports",
-    "probe_import",
+    "PIP_NAME_BY_IMPORT",
     "check_dependencies",
     "check_tool_dependencies",
+    "extract_imports",
+    "import_name_for",
+    "pip_name_for",
+    "probe_import",
 ]

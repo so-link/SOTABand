@@ -10,6 +10,7 @@
         versions/
             v000001/
                 tool.py         # 该版本的代码副本
+                spec.md         # 当前规范（旧快照可缺省）
                 meta.json       # seq / 时间 / 作者 / 来源 / sha / pinned
 
 ## 不变式
@@ -100,8 +101,11 @@ class VersionStore:
             return None
         data = self.code_path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
+        spec_path = self.impl_dir / "spec.md"
+        spec = spec_path.read_bytes() if spec_path.is_file() else None
+        spec_sha = hashlib.sha256(spec).hexdigest() if spec is not None else None
         latest = self.latest()
-        if latest and latest.get("sha256") == sha:
+        if latest and latest.get("sha256") == sha and latest.get("spec_sha256") == spec_sha:
             return None
 
         seqs = self._all_seqs()
@@ -110,12 +114,15 @@ class VersionStore:
         vdir.mkdir(parents=True, exist_ok=True)
         (vdir / self.filename).write_bytes(data)
 
+        if spec is not None:
+            (vdir / "spec.md").write_bytes(spec)
         meta = {
             "seq": seq,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "author": str(author or ""),
             "source": str(source or ""),
             "sha256": sha,
+            "spec_sha256": spec_sha,
             "size": len(data),
             "pinned": False,
             "message": str(message or ""),
@@ -142,6 +149,11 @@ class VersionStore:
         if not p.is_file():
             raise FileNotFoundError(f"版本不存在: v{int(seq):06d}")
         return p.read_text(encoding="utf-8")
+
+    def read_spec(self, seq: int) -> str | None:
+        """A legacy code-only snapshot leaves the current spec intact."""
+        path = self._version_dir(seq) / "spec.md"
+        return path.read_bytes().decode("utf8") if path.is_file() else None
 
     def pin(self, seq: int, pinned: bool = True) -> bool:
         """标记/取消标记版本，pinned 版本不会被保留策略淘汰。"""

@@ -190,7 +190,7 @@ async def install_agent_deps(agent_id: str, req: dict,
         )
         try:
             r = subprocess.run([python_exe, "-c", probe, mod], check=False,
-                               capture_output=True, text=True, timeout=30)
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
             if r.returncode == 0:
                 return {"dep": dep, "success": True, "already": True}
         except (OSError, subprocess.SubprocessError) as exc:
@@ -203,7 +203,7 @@ async def install_agent_deps(agent_id: str, req: dict,
         try:
             proc = subprocess.run(
                 argv, check=False,
-                capture_output=True, text=True, encoding="utf-8",
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=1800,
             )
         except (OSError, subprocess.SubprocessError) as exc:

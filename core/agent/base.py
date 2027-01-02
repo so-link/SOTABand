@@ -2,15 +2,17 @@
 
 import asyncio
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Literal
 
-from core.agent.protocol import MissionEnvelope
+from core.agent.protocol import RunContext
 
 
 class AgentRole(Enum):
@@ -54,16 +56,28 @@ class AgentContext:
     session_id: str
     user_id: str = "default"
     metadata: dict = field(default_factory=dict)
-    mission: MissionEnvelope = field(default_factory=dict)
+    run: RunContext = field(default_factory=dict)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     caller_agent_id: str = ""
+    entry_port: str = "default"
+    node_id: str = ""
+    instance_id: str = ""
+    activation_id: str = ""
+    out_dir: Path | None = None
 
     def remaining_budget_ms(self) -> int | None:
-        deadline = self.mission.get("deadline_ms")
+        deadline = self.run.get("deadline_ms")
         return None if deadline is None else max(0, deadline - time.time_ns() // 1_000_000)
 
 
 current_context: ContextVar[AgentContext | None] = ContextVar("agent_context", default=None)
+
+
+def in_graph_execution() -> bool:
+    ctx = current_context.get()
+    return os.getenv("SOTABAND_GRAPH_NODE") == "1" or bool(
+        ctx and ctx.run.get("execution_profile") == "v2_graph"
+    )
 
 
 @dataclass
@@ -94,9 +108,9 @@ class AgentSpec:
     apis: list = field(default_factory=list)
 
     lifecycle: Literal["resident", "on_demand"] = "on_demand"
-    access_mode: Literal["bus", "http", "boundary"] = "bus"
+    access_mode: Literal["bus", "http"] = "bus"
     decision_mode: Literal["rule", "llm", "hybrid"] = "rule"
-    state_isolation: Literal["stateless_shared", "per_mission", "stateful_resident"] = "per_mission"
+    state_isolation: Literal["stateless_shared", "per_run", "stateful_resident"] = "per_run"
     allowed_http: bool = False
 
     def parse_structured_fields(self) -> None:
@@ -152,7 +166,7 @@ class BaseAgent(ABC):
             return asyncio.create_task(coro, name=name)
         return self._activity.spawn(coro, ctx or self.current_context, name=name)
 
-    async def on_mission_reset(self, mission_id: str):
+    async def on_run_reset(self, run_id: str):
         """框架清理任务及订阅。子类在此清除自己的缓存，失败时抛出异常。"""
 
 
@@ -237,19 +251,51 @@ class BaseAgent(ABC):
 
     async def warmup_resident_tools(self) -> dict:
         """预热本 Agent 声明的常驻工具（Web 服务式 Agent 启动时调用）。"""
+        import inspect
+
+        from core.user_paths import is_onboard_mode
+
+        if is_onboard_mode() or in_graph_execution() or self.config.get("use_tool_gateway"):
+            return {}
         tool_ids = self.resident_tool_ids()
+        if inspect.isawaitable(tool_ids):
+            tool_ids = await tool_ids
         if not tool_ids:
             return {}
         return await self.get_tool_runtime().ensure_started(tool_ids)
 
+    async def runtime_call(self, operation: str, params: dict, timeout: float = 10) -> dict:
+        if self._bus is None:
+            return {"ok": False, "error": "CHANNEL_CLOSED"}
+        return await self._bus.runtime_call(operation, params, timeout)
+
+    async def start_run(self, event_id, event_type, payload, timeout=10):
+        return await self.runtime_call(
+            "run.start", {"event_id": event_id, "event_type": event_type, "payload": payload}, timeout
+        )
+
+    async def cancel_run(self, run_id, reason="CANCELLED", timeout=10):
+        return await self.runtime_call("run.cancel", {"run_id": run_id, "reason": reason}, timeout)
+
+    async def run_status(self, run_id, timeout=10):
+        return await self.runtime_call("run.status", {"run_id": run_id}, timeout)
+
+    @staticmethod
+    def emit_outputs(outputs: dict[str, dict]) -> dict:
+        return {"event": "node_outputs", "data": outputs}
+
+    def emit_output(self, port: str, data: dict) -> dict:
+        return self.emit_outputs({port: data})
+
     async def call_tool(
-        self, tool_id: str, params: dict | None = None, *, step_id: str | None = None
+        self, tool_id: str, params: dict | None = None, *, operation_id: str | None = None,
+        entry_port: str | None = None,
     ) -> dict:
         """统一调用已注册工具。
 
         优先走本 Agent 的**常驻 Worker**（若该工具已常驻且就绪）——
         省去每次调用重复 import 重型库与加载模型的开销；
-        仅可重试的普通软件工具允许常驻失败后回退。
+        只允许明确未派发且声明允许的调用回退。
 
         tool_id 必须是真实工具 id：MD 的 flow/apis 在解析阶段
         （`parse_structured_fields`）已把显示名归一化成 id。
@@ -259,7 +305,7 @@ class BaseAgent(ABC):
         from core.resource.registry.tool_registry import find_tool_entry
         from core.user_paths import is_onboard_mode
 
-        gateway = is_onboard_mode() or self.config.get("use_tool_gateway") is True
+        gateway = in_graph_execution() or is_onboard_mode() or self.config.get("use_tool_gateway") is True
         meta = (
             None
             if gateway
@@ -268,27 +314,34 @@ class BaseAgent(ABC):
             )
         )
         if gateway:
+            from uuid import uuid4
+
+            from core.executor.invocation import InvocationResult
+
+            if operation_id is None:
+                operation_id = uuid4().hex
             if self._bus is not None:
-                options = {"step_id": step_id} if step_id else {}
-                reply = await self._bus.tool_gateway_call(tool_id, params, **options)
+                options = {"entry_port": entry_port} if entry_port is not None else {}
+                reply = await self._bus.tool_gateway_call(
+                    tool_id, params, operation_id=operation_id, **options
+                )
                 if reply.get("ok"):
                     return reply["result"]
                 error = reply.get("error") or "gateway unavailable"
             else:
                 error = "ToolGateway required"
-            from core.executor.gateway import ToolResult
-
-            env = self.current_context.mission if self.current_context else {}
-            failure = ToolResult.normalize(
-                tool_id,
-                {**env, "step_id": step_id},
-                {
-                    "phase": "FAILED",
-                    "message": error,
-                    "code": "TIMEOUT" if "超时" in error else "POLICY_FORBIDDEN",
-                },
-            )
-            return {"status": "failed", **failure.model_dump()}
+            sent = self._bus is not None
+            return InvocationResult(operation_id=operation_id or uuid4().hex, request_id=uuid4().hex,
+                dispatch_state="unknown" if sent else "not_dispatched",
+                status="unknown" if sent else "rejected", message=error,
+                code="UNKNOWN" if sent else "ACCESS_DENIED").model_dump()
+        if entry_port is not None:
+            from core.resource.contract import ResourceContract
+            raw = (find_tool_entry(tool_id) or {}).get("contract")
+            contract = ResourceContract.parse(raw, "tool")
+            if contract.protocol_mode != "ports":
+                raise ValueError("entry_port requires ports tool")
+            params = contract.tool_params(entry_port, params)
         # 参数中的 file_id → 真实路径（常驻 Worker 绕过 ToolExecutor，转换
         # 要在这里也做一次；resolve_params 幂等，ToolExecutor 内再调无害）
         try:
@@ -300,20 +353,20 @@ class BaseAgent(ABC):
 
         # 1) 尝试常驻路径
         runtime = self._tool_runtime
+        worker = meta.execution_mode == "worker" and meta.trust_level == "standard"
+        if worker and runtime is None and self.role == AgentRole.WEB_SERVICE:
+            runtime = self.get_tool_runtime()
         result = None
-        if runtime is not None and not meta.controlled and meta.trust_level == "standard":
+        if worker and runtime is not None:
             try:
                 result = await runtime.call(tool_id, params)
             except (TimeoutError, OSError) as exc:
                 result = {"status": "failed", "message": str(exc), "_runtime_error": True}
-            if result is not None and result.get("_runtime_error") and not meta.retryable:
-                return {
-                    "status": "failed",
-                    "message": "常驻执行未确认，禁止重试",
-                    "retryable": False,
-                }
             if result is not None and result.get("_runtime_error"):
-                result = None  # 常驻失败 → 回退
+                return {"status":"unknown","dispatch_state":"unknown","code":"UNKNOWN",
+                        "message":result.get("message","常驻执行未确认")}
+            if result is None and meta.retry_policy != "before_dispatch":
+                return {"status":"failed","dispatch_state":"not_dispatched","code":"WORKER_UNAVAILABLE"}
 
         # 2) 回退：一次性子进程执行
         if result is None:
@@ -324,6 +377,8 @@ class BaseAgent(ABC):
         # 产物登记：常驻 Worker 绕过了 ToolExecutor 出口的登记，在这里补齐
         # （register_result_paths 幂等：回退路径登记过的 id 复用不变）
         if isinstance(result, dict) and result.get("status") == "success":
+            if entry_port is not None:
+                contract.validate_outputs(entry_port, result.get("port_outputs"))
             try:
                 from core import user_files
 
