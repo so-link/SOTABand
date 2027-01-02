@@ -164,7 +164,7 @@ SB-USER/100/data/                     # 公共系统根（系统用户目录，�
 ├── definitions/
 └── datasets/                         # 仅为兼容保留的目录，注册流程不向其复制数据
 
-<USER_HOME>/<uid>/data/               # 私有根（USER_HOME 默认 /root/SB-USER，SOTABAND_HOME 可覆盖）
+<USER_HOME>/<uid>/data/               # 私有根（USER_HOME 默认与项目根平级的 SB-USER，SOTABAND_HOME 可覆盖）
 ├── registry.json                     # 新注册条目一律写这里
 └── definitions/{id}.md               # MD 规范文档写入私有根
 

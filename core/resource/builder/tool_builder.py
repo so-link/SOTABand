@@ -1038,14 +1038,27 @@ FINAL CHECKLIST (verify before output):
                 code_text = tool_py.read_text(encoding="utf-8") if tool_py.exists() else ""
                 all_mods = self._extract_imports(code_text) if code_text else []
                 req_specs = _deps.read_requirements(tool_dir)
-                if req_specs:
-                    exec_python = _deps.create_tool_venv(tool_dir, requirements=True)
-                else:
+
+                def _make_venv(force_offline=None):
+                    if req_specs:
+                        return _deps.create_tool_venv(
+                            tool_dir, requirements=True, force_offline=force_offline)
                     specs = sorted({_deps.pip_name(m) for m in all_mods} | {
                         _deps.pip_name(d.split("==")[0].split(">=")[0].split("<=")[0].strip())
                         for d in dependencies if d.strip()
                     })
-                    exec_python = _deps.create_tool_venv(tool_dir, specs=specs) if specs else _deps.create_tool_venv(tool_dir)
+                    if specs:
+                        return _deps.create_tool_venv(
+                            tool_dir, specs=specs, force_offline=force_offline)
+                    return _deps.create_tool_venv(tool_dir, force_offline=force_offline)
+
+                try:
+                    exec_python = _make_venv()
+                except Exception:
+                    if not _deps.local_only() and _deps.wheelhouse_dirs():
+                        exec_python = _make_venv(force_offline=True)
+                    else:
+                        raise
                 try:
                     _deps.freeze_requirements(tool_dir)
                 except Exception:
@@ -1057,6 +1070,9 @@ FINAL CHECKLIST (verify before output):
         yield {"event": "deps_start", "deps": list(dependencies), "env": env_label}
 
         if bootstrap_error:
+            hint = _deps.offline_missing_hint()
+            if hint:
+                bootstrap_error = f"{bootstrap_error}\n{hint}"
             yield {"event": "pip_output", "dep": ".venv", "line": f"[错误] {bootstrap_error}"}
             results = [
                 {"dep": d, "success": False, "env": env_label, "reason": bootstrap_error}
@@ -1069,13 +1085,16 @@ FINAL CHECKLIST (verify before output):
 
         loop = asyncio.get_running_loop()
 
-        def _pip_worker(uv, dep: str, output_queue: asyncio.Queue, extra_flags: list[str]):
+        def _pip_worker(uv, dep: str, output_queue: asyncio.Queue, extra_flags: list[str],
+                        force_offline: bool = False):
             """在线程中执行 uv 安装，逐行推入 queue"""
             def emit(kind, value):
                 loop.call_soon_threadsafe(output_queue.put_nowait, (kind, value))
 
             try:
-                parts = _deps.uv_pip_install_argv(uv, exec_python, dep) + extra_flags
+                parts = _deps.uv_pip_install_argv(
+                    uv, exec_python, dep, force_offline=True if force_offline else None
+                ) + extra_flags
                 proc = subprocess.Popen(
                     parts,
                     stdin=subprocess.DEVNULL,
@@ -1128,11 +1147,14 @@ FINAL CHECKLIST (verify before output):
             current_dep = dep
             extra_flags: list[str] = []
             binary_fallback_done = False
+            offline_attempt = False
             max_retries = 2
             for attempt in range(max_retries + 1):
                 q = asyncio.Queue()
                 all_output = ""
-                thread = threading.Thread(target=_pip_worker, args=(uv, current_dep, q, extra_flags), daemon=True)
+                thread = threading.Thread(
+                    target=_pip_worker,
+                    args=(uv, current_dep, q, extra_flags, offline_attempt), daemon=True)
                 thread.start()
 
                 # 从 queue 读取输出，短超时轮询 + 停止检查
@@ -1181,6 +1203,14 @@ FINAL CHECKLIST (verify before output):
                     yield {"event": "pip_result", "ok": True, "output": all_output[-1000:]}
                     break
 
+                # 联网安装失败且配有本地 wheelhouse：先用纯本地源重试一次，不消耗 LLM 轮次
+                if (not offline_attempt and _deps.wheelhouse_dirs()
+                        and not _deps.local_only()):
+                    offline_attempt = True
+                    yield {"event": "pip_fallback", "dep": current_dep,
+                           "reason": "联网安装失败，改用本地 wheelhouse 重试"}
+                    continue
+
                 # 确定性回退：源码编译失败（缺编译器/工具链，Windows 最常见）
                 # 时先用 --only-binary 重试预编译 wheel，不消耗 LLM 分析轮次
                 if not binary_fallback_done and self._looks_like_build_failure(all_output):
@@ -1214,6 +1244,9 @@ FINAL CHECKLIST (verify before output):
                     logger.debug("install_deps_stream 捕获异常", exc_info=True)
                 yield {"event": "dep_installed", "dep": dep, "env": env_label}
             else:
+                hint = _deps.offline_missing_hint()
+                if hint:
+                    all_output += f"\n[提示] {hint}\n"
                 results.append({"dep": dep, "success": False, "env": env_label, "reason": all_output[-300:]})
                 yield {"event": "dep_failed", "dep": dep, "env": env_label, "reason": all_output[-300:]}
 

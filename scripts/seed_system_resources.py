@@ -36,6 +36,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from core.resource.seed_catalog import (
+    copy_into as _copy_into_shared,
+    entry_alive as _entry_alive_shared,
+    entry_files as _entry_files_shared,
+    load_registry,
+)
 from core.user_paths import SYSTEM_UID, USER_HOME_ROOT
 
 SPACES = ("tools", "agents", "data", "models")
@@ -50,13 +56,7 @@ def log(msg: str) -> None:
 
 
 def _load(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
+    return load_registry(path)
 
 
 def _save(path: Path, items: list[dict]) -> None:
@@ -67,67 +67,15 @@ def _save(path: Path, items: list[dict]) -> None:
 
 
 def _copy_into(src: Path, dst: Path) -> bool:
-    """目录/文件复制到 dst；dst 已存在则逐子项补缺（不覆盖）。返回是否动过。
-
-    .venv 不复制：它是可再生的构建产物（git 种子本就不含，平台经
-    create_tool_venv/check_tool_env 从 uv 缓存硬链接重建）；copytree
-    会打断硬链接变成真实 25G 占用。
-    """
-    if not src.exists() or src.name in (".venv", "__pycache__"):
-        return False
-    if not dst.exists():
-        if not DRY:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_dir():
-                shutil.copytree(src, dst,
-                                ignore=shutil.ignore_patterns(".venv", "__pycache__"))
-            else:
-                shutil.copy2(src, dst)
-        log(f"复制 {src} → {dst}")
-        return True
-    touched = False
-    if src.is_dir():
-        for child in sorted(src.iterdir()):
-            if child.name in (".venv", "__pycache__"):
-                continue
-            touched |= _copy_into(child, dst / child.name)
-    return touched
+    return _copy_into_shared(src, dst, dry=DRY, log=log)
 
 
 def _entry_alive(entry: dict, space: str) -> tuple[bool, str]:
-    """条目可否导入：绝对 data_path/model_path 指向他机（本机不存在）则跳过。"""
-    if not entry.get("id"):
-        return False, "空 id"
-    if entry.get("status") == "deleted":
-        return False, "已删除"
-    for key in ("data_path", "model_path"):
-        p = entry.get(key)
-        if isinstance(p, str) and p.startswith("/") and not Path(p).exists():
-            return False, f"{key} 指向他机死路径 {p[:50]}"
-    if space == "data" and not str(entry.get("data_path") or "").strip():
-        return False, "data_path 为空"
-    return True, ""
+    return _entry_alive_shared(entry, space)
 
 
 def _entry_files(entry: dict, space: str) -> list[Path]:
-    """条目引用的种子侧物理路径（spec / impl / 数据集目录）。"""
-    out: list[Path] = []
-    sp = entry.get("spec_path")
-    if isinstance(sp, str) and sp:
-        out.append(SEED_ROOT / space / sp)
-    ip = entry.get("impl_path")
-    if isinstance(ip, str) and ip:
-        out.append(SEED_ROOT / space / ip)
-    dp = entry.get("data_path")
-    if space == "data" and isinstance(dp, str) and dp:
-        # 绝对路径不是种子侧相对路径：POSIX 的 /x 与 Windows 的 C:\x 都要排除。
-        # 只判 "/" 会漏掉盘符——而 pathlib 在 Windows 上遇到绝对右侧会**丢弃**
-        # 左侧前缀，于是 SEED_ROOT/"data"/C:\... 变回目标目录自身，后续
-        # relative_to(seed_dir) 直接抛 ValueError（补建的数据集条目正是这种）。
-        is_abs = dp.startswith(("/", "\\")) or (len(dp) > 1 and dp[1] == ":")
-        if not is_abs:
-            out.append(SEED_ROOT / space / dp)
-    return out
+    return _entry_files_shared(entry, space, SEED_ROOT)
 
 
 def flatten_private() -> None:

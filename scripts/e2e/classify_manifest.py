@@ -193,6 +193,9 @@ EXCLUDED_REASONS: dict[str, str] = {
     "POST /api/cron/jobs/{job_id}/trigger": "会真实触发工具/Agent 执行，依赖工具 venv 与运行态；只验证创建/更新/删除",
     # 其它破坏性
     "DELETE /api/tool/{tool_id}": "会删除私有工具夹具；覆盖写接口后由夹具自己清理，不在通用路由用例重复删除",
+    # 后端托管 frontend/dist 的 SPA 静态回退：浏览器 E2E 走 Vite dev，不经过该路由；
+    # 路由行为由 tests/unit/test_static_frontend.py 覆盖，覆盖记录器也只采集 /api/* 与 /
+    "GET /{full_path}": "后端 SPA 静态回退；E2E 前端走 Vite dev 不经过后端静态托管，逻辑由 tests/unit/test_static_frontend.py 覆盖",
 }
 
 

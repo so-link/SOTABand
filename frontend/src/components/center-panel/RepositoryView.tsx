@@ -63,6 +63,7 @@ export function RepositoryView() {
     done: boolean
     error: string
   } | null>(null)
+  const [importMsg, setImportMsg] = useState<{ ok: boolean; text: string } | null>(null)
 
   const handleDelete = async (tool: RepositoryTool) => {
     // 删除按命中的层生效：内置删内置登记、个人版删个人版，互不牵连；
@@ -86,8 +87,17 @@ export function RepositoryView() {
         const { useWorkspaceToolStore } = await import('@/stores/workspace-tool-store')
         useWorkspaceToolStore.getState().removeTool(tool.id)
         fetchTools()
+      } else {
+        let detail = ''
+        try {
+          const data = await res.json()
+          detail = typeof data?.detail === 'string' ? data.detail : ''
+        } catch { /* ignore */ }
+        setImportMsg({ ok: false, text: `删除失败：${detail || `HTTP ${res.status}`}` })
       }
-    } catch { /* ignore */ }
+    } catch (e) {
+      setImportMsg({ ok: false, text: `删除请求失败：${String(e)}` })
+    }
   }
 
   // ── 依赖检查弹窗 ──────────────────────────────────────────
@@ -152,7 +162,6 @@ export function RepositoryView() {
 
   // ── 导入 zip 工具包 ────────────────────────────────────────
   const [importing, setImporting] = useState(false)
-  const [importMsg, setImportMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const importInputRef = useRef<HTMLInputElement>(null)
 
   const handleImportFile = async (file: File) => {
@@ -365,6 +374,10 @@ export function RepositoryView() {
                           <span className="font-mono">v{tool.version}</span>
                           {/* 来源徽章：公共/系统不可直接改（编辑时先复制副本），
                               我的副本=私有覆盖层，我的工具=纯私有创建 */}
+                          {tool.source === 'seed' && (
+                            <span title="出厂工具目录：尚未复制到本机；添加到工具空间或打开详情时按需材料化并安装依赖"
+                              className="inline-flex items-center px-1.5 py-px rounded-full text-[12px] font-semibold border bg-maia-sidebar-active text-maia-text-secondary border-maia-border">出厂·按需加载</span>
+                          )}
                           {(tool.source === 'system' || tool.source === 'builtin' || tool.source === 'shared') && (
                             <span title="公共/系统工具（随系统分发）：要修改请先复制为我的副本"
                               className="inline-flex items-center px-1.5 py-px rounded-full text-[12px] font-semibold border bg-maia-sidebar-active text-maia-text-secondary border-maia-border">公共/系统</span>

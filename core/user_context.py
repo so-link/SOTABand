@@ -42,13 +42,13 @@ SOTABand 的三类资源可见性**不同**，改动前务必确认：
    ``core/auth/session.py`` 的 contextvar 携带（见 ``core/auth``）
 2. 环境变量 ``SOTABAND_USER_ID``  —— 多人/多环境显式区分时使用
 3. 默认用户 ``"0"`` —— 暂未启用多用户；用户数据落 USER_HOME
-   （``/root/SB-USER/0/``，路径解析的唯一实现在 core.user_paths）
+   （默认 ``<项目根父目录>/SB-USER/0/``，路径解析的唯一实现在 core.user_paths）
 """
 
 import logging
 import os
 
-# 暂未支持多用户：默认用户 ID = "0"（数据落 /root/SB-USER/0/）
+# 暂未支持多用户：默认用户 ID = "0"（数据落 USER_HOME/0/）
 _DEFAULT_USER_ID = "0"
 
 # ── 可见性 ──
@@ -112,7 +112,7 @@ def get_current_user_id() -> str:
     > 默认用户 "0"。
 
     多用户路径规划（2026-11）后不再随机生成 ``local-xxx`` 实例身份——
-    未登录即默认用户 "0"，数据落 USER_HOME=/root/SB-USER/0/。
+    未登录即默认用户 "0"，数据落 USER_HOME=<默认根>/0/。
     """
     from core.user_paths import current_uid, is_onboard_mode
     if is_onboard_mode():

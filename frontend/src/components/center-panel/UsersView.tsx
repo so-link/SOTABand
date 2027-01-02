@@ -105,7 +105,8 @@ export function UsersView() {
           <CardBody className="flex items-start gap-2 text-[12px] text-maia-text-muted leading-relaxed">
             <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-maia-accent" />
             <span>
-              每个普通用户的数据存放在 <span className="font-mono">/root/SB-USER/&lt;用户ID&gt;/</span> 下
+              每个普通用户的数据存放在 <span className="font-mono">&lt;用户数据根&gt;/&lt;用户ID&gt;/</span> 下
+              （默认 SB-USER，与项目根平级，可用 SOTABAND_HOME 覆盖）
               （对话、私有资源、偏好、定时任务），彼此隔离，互相看不到。用户 ID 由系统从 1000 起分配且不可修改——
               它就是目录名，改 ID 等于搬走整个数据目录。
             </span>
@@ -456,7 +457,7 @@ function DeleteUserDialog({ user, onClose, onDeleted }: {
         <div className="px-3 py-2.5 rounded border border-maia-warning/30 bg-maia-warning/10 text-maia-warning text-[12px] leading-relaxed">
           只删除登录账号，用户目录及其数据（对话、私有资源、偏好）不会被删除。
           该账号将立即无法登录；如需彻底清除数据，请在服务器上手工删除{' '}
-          <span className="font-mono">/root/SB-USER/{user.id}/</span>。
+          <span className="font-mono">&lt;用户数据根&gt;/{user.id}/</span>。
         </div>
         {err && (
           <div className="flex items-center gap-2 px-3 py-2 rounded border border-maia-danger/30 bg-maia-danger/10 text-maia-danger text-[12px]">

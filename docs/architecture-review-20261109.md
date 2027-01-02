@@ -17,7 +17,7 @@ core/           引擎层：agent 工厂与子进程协议、chat_control 网关
                 resource（registry/paths/fork）、auth、user_db、cron、llm、security
 config/         settings.py 单文件配置（dataclass 默认值即读 os.getenv）
 resources/      出厂种子包（git 分发，运行期不再解析，经 scripts/seed_system_resources.py 导入）
-SB-USER/        运行期数据根（默认 /root/SB-USER，SOTABAND_HOME 可覆盖）
+SB-USER/        运行期数据根（默认与项目根平级，SOTABAND_HOME 可覆盖）
 frontend/       React + zustand，无 react-router（activeView 驱动），SSE 流式
 ```
 

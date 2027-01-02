@@ -86,6 +86,34 @@ def test_confirm_is_single_use():
         confirm.mark_confirmed(op.op_id, owner="alice", token=op.token)
 
 
+def test_confirm_public_includes_args_labels():
+    op = confirm.create(
+        tool="t", args={"path": "/x"}, risk="write", summary="s",
+        args_view={"path": "/x"}, args_labels={"path": "要浏览的目录"},
+        owner="alice", session_id="s1",
+    )
+    assert op.public()["args_labels"] == {"path": "要浏览的目录"}
+
+
+def test_args_labels_for_platform_tool():
+    class _LabelArgs(StrictArgs):
+        path: str = Field(description="要浏览的目录。必须位于允许范围内（私有资源区或项目工作区）。")
+        limit: int = Field(default=20, description="最多返回多少个条目")
+        tool_id: str = Field(default="", description="要执行的工具 id（只能跑已注册且 active 的工具）")
+
+    async def _noop(args, ctx):
+        return {}
+
+    tool = reg.PlatformTool(
+        name="_label_test", description="", args_model=_LabelArgs, handler=_noop)
+    labels = reg.args_labels_for(tool, {"path": "/x", "limit": 20, "tool_id": "t"})
+    assert labels == {
+        "path": "要浏览的目录",
+        "limit": "最多返回多少个条目",
+        "tool_id": "要执行的工具",
+    }
+
+
 def test_new_pending_supersedes_old():
     """一轮对话最多 1 个 pending：新请求顶替旧请求。"""
     old = _new_op(session="same")

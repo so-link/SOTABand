@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from app.api.routes import agent_routes, tool_routes
 from config.settings import settings
-from core.resource import governance, paths
+from core.resource import governance, paths, seed_catalog
 from core.resource.governance import AgentGovernanceMeta, ToolGovernanceMeta
 from core.runtime.release import LocalWorkspaceReleaseLoader
 from tests.platform_base.mocks.release import Workspace
@@ -25,6 +25,8 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(settings.runtime, "mode", "workbench")
     monkeypatch.setattr(paths, "resource_roots", lambda: [tmp_path])
     monkeypatch.setattr(paths, "private_root", lambda: tmp_path)
+    # 隔离出厂种子目录：本测试只验证工作区 registry 的治理降级读取
+    monkeypatch.setattr(seed_catalog, "SEED_ROOT", tmp_path / "_empty_seed")
     return tmp_path
 
 

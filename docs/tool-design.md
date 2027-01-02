@@ -459,7 +459,7 @@ SB-USER/100/tools/                    # 公共系统根（系统用户目录，�
     ├── tool.py                       # 工具实现
     └── spec.md                       # MD 规范文档副本
 
-<USER_HOME>/<uid>/tools/              # 私有根（USER_HOME 默认 /root/SB-USER，SOTABAND_HOME 可覆盖）
+<USER_HOME>/<uid>/tools/              # 私有根（USER_HOME 默认与项目根平级的 SB-USER，SOTABAND_HOME 可覆盖）
 ├── registry.json                     # 新注册工具一律写这里
 ├── usage.json                        # 使用计数（与 registry 条目分离）
 └── implementations/{tool-id}/

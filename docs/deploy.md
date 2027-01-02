@@ -2,6 +2,11 @@
 
 升级旧方案、设备能力与签审配置前，请阅读 [V1 升级指南](onboard-v1-upgrade.md)。
 
+## 两种部署形态
+
+- **源码机器 / 开发联调**：`python scripts/serve.py dev|start`（系统需 Python ≥ 3.11，首次装依赖需网络；构建前端需 Node ≥ 18）。
+- **新环境「打开即用」发布包**：`python scripts/pack_release.py --target linux-x86_64` 产出包，自带独立 CPython、uv、预构建 `frontend/dist` 与本地 wheelhouse；目标机无需系统 Python/Node，解压执行 `./start.sh` 即可（打包/离线/升级见 [docs/release.md](release.md)）。
+
 ## 一键安装包了什么
 
 ```bash
@@ -10,20 +15,18 @@ python scripts/serve.py setup
 
 依次执行：
 
-1. 创建 `venv/`，装后端依赖（`uv pip install -e '.[dev]'`）
-2. **播种出厂资源**（`scripts/seed_system_resources.py`）
-3. 给各工具建独立 `.venv`（`scripts/check_tool_env.py --auto`）
-4. **创建 YOLO 训练环境**（`scripts/setup_yolo_env.py`，默认 CPU 版 torch）并拉预训练权重
-5. 安装并构建前端
+1. 创建 `venv/`，装后端依赖（`uv pip install -e '.[dev]'`；发布包内为 `-e .`）
+2. 构建前端（`frontend/dist` 已存在时跳过，不要求 Node）
+3. **默认最小运行态**：不全量播种出厂资源、不全量预装工具依赖、不建 YOLO 环境。工具仓库与各工具发现入口（`ToolRegistry._read()` 统一合并，含交互 Agent 仓库候选）都会展示出厂工具目录；用户添加工具到工具空间（或查看详情/导入执行等按 id 操作）时才把该工具材料化到系统根。依赖检查与安装由仓库页「添加到工具空间」的 `check-deps → install-deps` 弹窗或执行前流程触发（对话卡直接添加暂不自动检查依赖），离线时从本地 wheelhouse 安装。
+4. 需要旧版全量行为时显式加开关：
 
-第 2 步必须排在第 3 步之前：`check_tool_env` 扫的是运行期资源根（`SB-USER/100/`），
-首次部署时那里还没有工具，先装等于空跑。
+```bash
+python scripts/serve.py setup --seed-all --install-all-tools --with-yolo
+```
 
-全部步骤幂等，重复执行只会补缺。
+全部步骤幂等，重复执行只会补缺。`dev` / `start` / `foreground` 也走同一套准备步骤（`start` 后台常驻、`foreground` 前台、`dev` 带 Vite 热更新；`start.sh` 与 `serve.py status/stop/restart` 见 `docs/release.md`）。**CLI 变更**：旧版 `serve.py start` 为前台阻塞运行，现改为后台常驻并返回；需要前台阻塞语义（旧脚本/systemd 单元）请改用 `serve.py foreground`。
 
-`dev` / `start` 也走同一套安装步骤，所以第一次 `dev` 也能装完。
-
-实测规模（53 个工具、GPU 版 YOLO）：
+旧版全量实测规模（53 个工具、GPU 版 YOLO，仅作参考）：
 
 | 项 | 数值 |
 |---|---|
@@ -38,25 +41,27 @@ python scripts/serve.py setup
 |---|---|---|
 | ① 代码 | `resources/tools/implementations/<id>/` | git |
 | ② 登记 | `resources/tools/registry.json` + `definitions/<id>.md` | git |
-| ③ 播种 | `SB-USER/100/tools/` | `serve.py setup` → `seed_system_resources.py` |
-| ④ 运行期读 | `ToolRegistry._read()` 合并 `[私有根, 系统根]`，同 id 私有优先 | 自动 |
-| ⑤ 可见性 | `is_visible()`，工具默认 public | 自动 |
-| ⑥ 全量列表 | `GET /api/tool/list` = registry 全量 | 自动 |
+| ③ 出厂目录 | `resources/`（只读展示 `source="seed"`） | 自动 |
+| ④ 懒材料化 | `SB-USER/100/tools/`（单条复制） | `POST /api/tool/workspace` / `check-deps` / `install-deps` / 执行时 |
+| ⑤ 运行期读 | `ToolRegistry._read()` 合并 `[私有根, 系统根]` 与未材料化出厂条目（`source="seed"`），同 id 运行期优先 | 自动 |
+| ⑥ 全量列表/发现 | `GET /api/tool/list`、发现器、交互 Agent/平台工具等所有 `ToolRegistry` 读入口 = 运行期条目 + 未材料化出厂工具 | 自动 |
 | ⑦ 工具空间 | `USER_HOME/workspace_tools.json`，`GET/POST/DELETE /api/tool/workspace` | **用户手动添加** |
+| （可选）全量播种 | `SB-USER/100/`（工具/Agent/数据集/模型全部） | `python scripts/seed_system_resources.py` 或 `serve.py --seed-all` |
 
-两个容易误解的点：
+几个容易误解的点：
 
-- `resources/` 只是出厂种子包，**不参与运行期读取**。改了种子包里的工具代码不会立即生效，要重新播种（见下）。
-- ⑥ 到 ⑦ 没有自动衔接。播种完工具在列表接口里都能查到，但左侧「工具空间」仍是空的，需要用户自己添加。这是设计行为。
+- `resources/` 只是出厂种子包，**不参与运行期读取**；运行期只读私有根与系统根。懒材料化会把用到的工具复制进系统根，之后修改 `resources/` 里的种子代码不会自动覆盖已材料化的副本。
+- ⑥ 到 ⑦ 没有自动衔接：工具在仓库里可见，但左侧「工具空间」仍为空，需用户自己添加（这是设计行为）。
+- Agent / 数据集 / 模型默认不播种，初始为空属正常；需要时再执行全量播种脚本。
 
 ## 升级代码后工具没变？
 
-`seed_system_resources.py` 的复制逻辑是「目标已存在就跳过」，不覆盖已有文件。这是幂等约定——重复执行不产生副作用；代价是种子包更新推不进去。
+`seed_system_resources.py` 与懒材料化的复制逻辑都是「目标已存在就跳过」，不覆盖已有文件（幂等约定，代价是种子包更新推不进去）。
 
-需要更新某个工具时，先移除运行期副本再播种：
+需要更新某个工具时，先移除运行期副本再播种/重新添加：
 
 ```bash
-# 1. 查实际路径（默认 /root/SB-USER，Windows 上为当前盘的 \root\SB-USER）
+# 1. 查实际路径（默认用户数据根 = 项目根父目录下的 SB-USER；SOTABAND_HOME 可覆盖）
 python scripts/check_deploy.py
 
 # 2. 删除运行期副本后重新播种
@@ -64,7 +69,7 @@ Remove-Item "<系统资源根>\tools\implementations\<tool_id>" -Recurse -Force
 python scripts/seed_system_resources.py
 ```
 
-`SB-USER` 的位置由环境变量 `SOTABAND_HOME` 决定。注意 seed 只写系统根 `SB-USER/100/`，不会碰用户的私有副本（私有根是 `SB-USER/<uid>/`），所以这里的「不覆盖」和「保护用户 fork」无关，纯粹是幂等约定。
+`SB-USER` 默认与项目根平级（`<项目根父目录>/SB-USER`），可用环境变量 `SOTABAND_HOME` 覆盖；旧默认 `/root/SB-USER` 在存在旧数据且新目录不存在时会继续沿用并提示。seed 只写系统根 `SB-USER/100/`，不会碰用户的私有副本（私有根是 `SB-USER/<uid>/`），所以这里的「不覆盖」和「保护用户 fork」无关，纯粹是幂等约定。
 
 ## YOLO 训练环境
 
@@ -137,9 +142,10 @@ envs\yolo\Scripts\python.exe scripts\fetch_yolo11_weights.py     # Windows
 ## 装机自检
 
 ```bash
-python scripts/check_deploy.py          # 资源播种 / 工具数 / YOLO 是 CPU 还是 GPU / 权重
-python scripts/check_deploy.py --deep   # 额外验证 ultralytics 可导入、CUDA 是否可用
-python scripts/check_deploy.py --json   # 机器可读
+python scripts/check_deploy.py                 # 资源播种 / 工具数 / YOLO 是 CPU 还是 GPU / 权重
+python scripts/check_deploy.py --require-seed  # 严格模式：空 registry 视为阻塞项
+python scripts/check_deploy.py --deep          # 额外验证 ultralytics 可导入、CUDA 是否可用
+python scripts/check_deploy.py --json          # 机器可读
 ```
 
-只读，不修改任何文件。有阻塞项时退出码为 1。
+只读，不修改任何文件。最小运行态下空 registry 只给提示（检查出厂种子目录是否可读）；加 `--require-seed` 恢复严格检查。有阻塞项时退出码为 1。

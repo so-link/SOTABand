@@ -59,7 +59,8 @@ UV_INSTALL_HINT = (
 def uv_bin() -> str:
     """返回 uv 可执行文件路径；未安装时抛 RuntimeError（附安装指引）。
 
-    依次检查 ``SOTABAND_UV``、PATH、当前解释器目录和 ``~/.local/bin``。
+    依次检查 ``SOTABAND_UV``、PATH、发布包布局 ``<项目根父目录>/runtime/uv``、
+    当前解释器目录和 ``~/.local/bin``。
     """
     override = os.environ.get("SOTABAND_UV", "").strip()
     if override:
@@ -69,7 +70,7 @@ def uv_bin() -> str:
     found = shutil.which("uv")
     if found:
         return found
-    for directory in (Path(sys.executable).parent, Path.home() / ".local" / "bin"):
+    for directory in (_runtime_root(), Path(sys.executable).parent, Path.home() / ".local" / "bin"):
         for name in ("uv", "uv.exe"):
             cand = directory / name
             if cand.is_file():
@@ -77,10 +78,72 @@ def uv_bin() -> str:
     raise RuntimeError(UV_INSTALL_HINT)
 
 
+def _runtime_root() -> Path:
+    """发布包运行时目录（<项目根父目录>/runtime）；开发仓库中通常不存在。"""
+    from core.user_paths import PROJECT_ROOT
+
+    return PROJECT_ROOT.parent / "runtime"
+
+
+def wheelhouse_dirs() -> list[Path]:
+    """本地 wheelhouse 目录列表（只返回实际存在的目录）。
+
+    优先读 ``SOTABAND_WHEELHOUSE``（支持 os.pathsep 分隔多个目录）；
+    未配置时按发布包布局探测 ``<项目根父目录>/runtime/wheelhouse/base``
+    及已安装的 packs/*。开发仓库中该目录不存在 → 返回空（行为不变）。
+    """
+    raw = os.environ.get("SOTABAND_WHEELHOUSE", "").strip()
+    dirs: list[Path] = []
+    if raw:
+        dirs = [Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip()]
+    else:
+        wh = _runtime_root() / "wheelhouse"
+        base = wh / "base"
+        if base.is_dir():
+            dirs.append(base)
+        packs = wh / "packs"
+        if packs.is_dir():
+            dirs.extend(sorted(p for p in packs.iterdir() if p.is_dir()))
+    return [d for d in dirs if d.is_dir()]
+
+
+def local_only() -> bool:
+    """当前进程是否禁止联网装包（只能走本地 wheelhouse / 预装环境）。"""
+    from config.settings import settings
+
+    return not settings.runtime.allow_online_pip
+
+
+def uv_source_args(force_offline: bool | None = None) -> list[str]:
+    """uv 安装源参数：联网时索引 + 本地 --find-links 兜底；离线时仅本地。
+
+    force_offline=True 用于「联网安装失败后回退本地 wheelhouse」重试（不改全局设置）。
+    """
+    dirs = wheelhouse_dirs()
+    offline = local_only() if force_offline is None else force_offline
+    args: list[str] = []
+    if offline:
+        if not dirs:
+            return []
+        args.append("--no-index")
+    for d in dirs:
+        args.extend(["--find-links", str(d)])
+    return args
+
+
+def offline_missing_hint() -> str:
+    """离线安装失败时追加的可操作提示（未启用本地源时返回空串）。"""
+    if not local_only():
+        return ""
+    return "当前为离线模式，仅使用本地 wheelhouse；若依赖不在其中，请先补充 wheelhouse 后重试"
+
+
 def _check_install_allowed():
     from config.settings import settings
 
-    if settings.runtime.mode == "onboard" or not settings.runtime.allow_online_pip:
+    if settings.runtime.mode == "onboard":
+        raise PermissionError("当前运行模式禁止在线安装依赖")
+    if not settings.runtime.allow_online_pip and not wheelhouse_dirs():
         raise PermissionError("当前运行模式禁止在线安装依赖")
 
 
@@ -98,6 +161,7 @@ def ensure_uv(python_exe: str, mirror: str = "") -> str:
     argv = [python_exe, "-m", "pip", "install", "uv"]
     if mirror:
         argv += ["-i", mirror]
+    argv += uv_source_args()
     r = subprocess.run(argv, check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=600, env=uv_env())
     if r.returncode != 0:
@@ -201,7 +265,8 @@ def resolve_tool_dir(tool_id: str) -> Path:
 
 
 def create_tool_venv(tool_dir: Path, specs: list[str] | None = None,
-                     requirements: bool = False, timeout: int = 1800) -> str:
+                     requirements: bool = False, timeout: int = 1800,
+                     force_offline: bool | None = None) -> str:
     """用 uv 为工具创建独立 .venv 并安装依赖。
 
     先建在 ``.venv.tmp`` 再原子 rename 发布，避免执行器在半成品环境上执行。
@@ -230,22 +295,34 @@ def create_tool_venv(tool_dir: Path, specs: list[str] | None = None,
         raise RuntimeError(f"uv venv 失败: {(r.stderr or r.stdout)[-500:]}")
 
     tmp_py = str(tmp / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+    offline = local_only() if force_offline is None else force_offline
+    source_args = uv_source_args(force_offline)
     if requirements:
         req = requirements_file(tool_dir)
         if req.exists():
             # unsafe-best-match：requirements.txt 可内嵌 --extra-index-url
             # （如 torch +cpu 索引），uv 默认 first-index 策略会把 certifi 等
-            # 公共包只在第一个命中的索引里找版本而解析失败
-            r = _run(["pip", "install", "-r", str(req), "--python", tmp_py,
-                      "--index-strategy", "unsafe-best-match"])
+            # 公共包只在第一个命中的索引里找版本而解析失败；纯本地源时去掉索引策略
+            argv = ["pip", "install", "-r", str(req), "--python", tmp_py]
+            if not offline:
+                argv += ["--index-strategy", "unsafe-best-match"]
+            r = _run(argv + source_args)
             if r.returncode != 0:
                 shutil.rmtree(tmp, ignore_errors=True)
-                raise RuntimeError(f"uv pip install -r 失败: {(r.stdout or r.stderr)[-500:]}")
+                hint = offline_missing_hint()
+                raise RuntimeError(
+                    f"uv pip install -r 失败: {(r.stdout or r.stderr)[-500:]}"
+                    + (f"\n{hint}" if hint else "")
+                )
     elif specs:
-        r = _run(["pip", "install", *specs, "--python", tmp_py])
+        r = _run(["pip", "install", *specs, "--python", tmp_py, *source_args])
         if r.returncode != 0:
             shutil.rmtree(tmp, ignore_errors=True)
-            raise RuntimeError(f"uv pip install 失败: {(r.stdout or r.stderr)[-500:]}")
+            hint = offline_missing_hint()
+            raise RuntimeError(
+                f"uv pip install 失败: {(r.stdout or r.stderr)[-500:]}"
+                + (f"\n{hint}" if hint else "")
+            )
 
     if final.exists():
         shutil.rmtree(final, ignore_errors=True)
@@ -253,17 +330,22 @@ def create_tool_venv(tool_dir: Path, specs: list[str] | None = None,
     return str(venv_python_path(tool_dir))
 
 
-def uv_pip_install_argv(uv: str, venv_python: str, spec: str) -> list[str]:
+def uv_pip_install_argv(uv: str, venv_python: str, spec: str,
+                         force_offline: bool | None = None) -> list[str]:
     """构造流式安装单个依赖的 uv 命令（调用方自行 Popen 采集输出）
 
-    带 pytorch +cpu 索引与 unsafe-best-match：裸 spec（如 torch==2.14.1+cpu，
+    联网模式带 pytorch +cpu 索引与 unsafe-best-match：裸 spec（如 torch==2.14.1+cpu，
     迁移导入/流式安装传来的冻结 spec）在清华主索引上不存在，需要该索引供给；
     裸名 torch 经 best-match 也会自动选中 local version 更高的 +cpu 构建。
+    配置了本地 wheelhouse 时追加 --find-links（离线模式加 --no-index 且不再访问索引）。
     """
     _check_install_allowed()
-    return [uv, "pip", "install", spec, "--python", venv_python,
-            "--extra-index-url", "https://download.pytorch.org/whl/cpu",
-            "--index-strategy", "unsafe-best-match"]
+    offline = local_only() if force_offline is None else force_offline
+    argv = [uv, "pip", "install", spec, "--python", venv_python]
+    if not offline:
+        argv += ["--extra-index-url", "https://download.pytorch.org/whl/cpu",
+                 "--index-strategy", "unsafe-best-match"]
+    return argv + uv_source_args(force_offline)
 
 
 def freeze_requirements(tool_dir: Path) -> None:

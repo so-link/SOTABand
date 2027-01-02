@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from config.settings import settings
@@ -25,9 +26,9 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, OSError):  # 非 tty（被重定向/被捕获）时无 reconfigure
         pass
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.api.deps import require_superuser
 from app.api.routes.agent_routes import router as agent_router
@@ -355,11 +356,48 @@ app.include_router(migrate_router, prefix="/api/migrate", tags=["migrate"])
 app.include_router(market_router, prefix="/api/market", tags=["market"])
 
 
+_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+
+def _frontend_index() -> Path | None:
+    """预构建前端入口（存在才由后端托管；开发模式 dist 缺失时保持旧 JSON 根路径）。"""
+    index = _FRONTEND_DIST / "index.html"
+    return index if index.is_file() else None
+
+
 @app.get("/")
 async def root():
+    index = _frontend_index()
+    if index is not None:
+        return FileResponse(index)
     return {"name": settings.app.app_name, "version": "0.1.0", "status": "running"}
 
 
 @app.get("/api/health")
 async def health():
     return {"status": "healthy"}
+
+
+@app.get("/{full_path:path}")
+async def frontend_static(full_path: str):
+    """托管 frontend/dist（SPA）：静态文件直出，未知非 API 路径回退 index.html。
+
+    `/api/*` 未知路径（由上方路由先匹配）一律 404 JSON，不落入 SPA 回退。
+    dist 不存在时（开发模式走 Vite）返回 404，不影响 / 的既有 JSON 行为。
+    """
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+    index = _frontend_index()
+    if index is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    dist_root = _FRONTEND_DIST.resolve()
+    try:
+        candidate = (dist_root / full_path).resolve()
+        candidate.relative_to(dist_root)
+    except (ValueError, OSError):
+        raise HTTPException(status_code=404, detail="Not Found") from None
+    if candidate.is_file():
+        return FileResponse(candidate)
+    if full_path.startswith("assets/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+    return FileResponse(index)

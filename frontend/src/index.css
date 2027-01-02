@@ -6,7 +6,7 @@
    ============================================================ */
 
 @theme {
-  /* ── 字体：拉丁走 Inter / JetBrains Mono，中文回落 Noto Sans SC ── */
+  /* ── 字体：不引外链字体（离线可用），拉丁/中文均走本机系统字体回退 ── */
   --font-sans: 'Inter', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', 'Noto Sans SC', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
 

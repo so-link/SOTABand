@@ -344,7 +344,7 @@ class InteractiveAgent(BaseAgent):
                     "missing": missing,
                 }
                 p = missing[0]
-                yield {"event": "content", "data": {"text": f"要使用 **{matched_tool['name']} · {selected_mode_name}**，请提供以下参数:\n\n**{p['name']}** — {p.get('desc', '')}"}}
+                yield {"event": "content", "data": {"text": f"要使用 **{matched_tool['name']} · {selected_mode_name}**，请提供以下参数:\n\n{self._param_prompt(p)}"}}
                 return
             # 参数已齐 → 直接进入执行（selected_mode_id 已设置，matched_tool 已设置）
             skip_param_extract = params
@@ -643,7 +643,7 @@ class InteractiveAgent(BaseAgent):
                     "missing": missing,
                 }
                 p = missing[0]
-                yield {"event": "content", "data": {"text": f"要使用 **{matched_tool['name']}** 工具，请提供以下参数:\n\n**{p['name']}** — {p.get('desc', '')}"}}
+                yield {"event": "content", "data": {"text": f"要使用 **{matched_tool['name']}** 工具，请提供以下参数:\n\n{self._param_prompt(p)}"}}
                 yield {"event": "step", "data": {"id": "extract_params", "text": "参数不足，等待补充", "status": "error"}}
                 return
             # 记录执行前的数据集 ID 列表，用于检测新注册的数据集
@@ -1083,11 +1083,22 @@ class InteractiveAgent(BaseAgent):
         """登记一个待确认的工作空间工具执行（确认门的 pending 状态 + 审计 pending）。"""
         op_id = self._new_workspace_op_id()
         name = tool_info.get("name") or tool_info.get("id", "")
+        labels = self._param_labels_from_meta(tool_info.get("param_meta"))
+        if not labels:
+            tid = tool_info.get("id", "")
+            if tid:
+                try:
+                    from core.resource.registry.tool_registry import ToolRegistry
+                    entry = await ToolRegistry().get(tid)
+                    labels = self._param_labels_from_meta((entry or {}).get("param_meta"))
+                except Exception:
+                    labels = {}
         now = time.time()
         self._pending_confirm[session_key] = {
             "kind": "workspace-exec",
             "candidates": [{"id": tool_info.get("id", ""), "name": name, "index": 1}],
             "arguments": params,
+            "arg_labels": labels,
             "mode": mode,
             "op_id": op_id,
             "created_at": now,
@@ -1105,19 +1116,22 @@ class InteractiveAgent(BaseAgent):
         前端按 id 把结果合并进执行卡，不再单独展示结果卡。
         """
         cand = entry["candidates"][0]
+        arguments = entry.get("arguments") or {}
+        tail = ("请核对以下参数后确认执行。" if arguments else "该工具无需输入参数。")
         return {
             "event": "card",
             "data": {
                 "type": "tool-confirm",
                 "card_id": entry.get("op_id", ""),
                 "title": "请确认执行工具",
-                "summary": f"即将执行工具 {cand['name']}，参数: "
-                           f"{json.dumps(entry.get('arguments') or {}, ensure_ascii=False)[:200]}。"
+                "summary": f"即将执行工具 {cand['name']}，{tail}"
                            f"回复「确认」执行，「取消」放弃（{int(_CONFIRM_TTL_SECONDS // 60)} 分钟内有效）。",
                 "data": {
                     "candidates": entry["candidates"],
                     "kind": "workspace-exec",
                     "op_id": entry.get("op_id", ""),
+                    "args_view": arguments,
+                    "args_labels": entry.get("arg_labels") or {},
                 },
             },
         }
@@ -1854,7 +1868,10 @@ class InteractiveAgent(BaseAgent):
                 outside = [t for t in active if t.get("id") not in ws_set]
                 active = [t for t in active if t.get("id") in ws_set]
             else:
-                outside = []
+                # 工具空间为空时把所有可用工具都视为“仓库候选”，否则最小运行态下
+                # 出厂工具既不在 active 也不在 outside，聊天里永远看不到也推荐不了
+                outside = active
+                active = []
         except Exception:
             return [], None, []
 
@@ -2618,6 +2635,26 @@ class InteractiveAgent(BaseAgent):
             return float(m.group()) if want_float else int(float(m.group()))
         except (ValueError, TypeError):
             return None
+
+    @staticmethod
+    def _param_labels_from_meta(param_meta) -> dict[str, str]:
+        """param_meta → 确认卡参数中文标签（desc 优先，缺省回退参数名）。"""
+        out: dict[str, str] = {}
+        for p in param_meta or []:
+            if not isinstance(p, dict):
+                continue
+            name = p.get("name")
+            if not name:
+                continue
+            out[name] = str(p.get("desc") or "").strip() or name
+        return out
+
+    @staticmethod
+    def _param_prompt(p: dict) -> str:
+        """追问参数时的文案：中文说明优先，参数名作括号注记。"""
+        name = p.get("name", "")
+        desc = str(p.get("desc") or "").strip()
+        return f"**{desc}**（`{name}`）" if desc else f"**{name}**"
 
     async def _check_missing_params(self, tool_id: str, current_params: dict, mode: str = None) -> list[str]:
         """返回缺失的必填参数名列表（支持按 mode 过滤）"""

@@ -1313,7 +1313,49 @@ def test_long_topic_abandon_clears_paired_request_against_late_receipt(monkeypat
     run_coro(run_turn(
         content="（平台操作回执）", kind="platform_receipt",
         receipt={"tool": "start_agent", "status": "ok", "summary": "启动天气Agent", "result": {}}))
+
     assert dispatched == [], f"已放弃的旧提问被迟到回执重派给 Agent：{dispatched}"
+
+
+def test_workspace_exec_card_uses_chinese_param_labels(monkeypatch):
+    """确认卡参数以中文说明作标签；summary 不再直出原始 JSON 参数名。"""
+    class _FakeRegistry:
+        async def get(self, tool_id):
+            return {
+                "id": tool_id,
+                "param_meta": [
+                    {"name": "n", "desc": "待计算平方的整数"},
+                    {"name": "q"},
+                ],
+            }
+
+    import core.resource.registry.tool_registry as tr
+    monkeypatch.setattr(tr, "ToolRegistry", _FakeRegistry)
+
+    agent = _bare_agent()
+    audited = []
+
+    async def fake_audit(**kw):
+        audited.append(kw)
+    monkeypatch.setattr(agent, "_audit_workspace_op", fake_audit)
+
+    entry = run_coro(agent._create_workspace_exec_pending(
+        ("u1", "s1"), "u1", {"id": "calc-square", "name": "平方计算器"},
+        {"n": 10, "q": "x"}, None))
+    assert entry["arg_labels"] == {"n": "待计算平方的整数", "q": "q"}
+
+    card = agent._workspace_exec_card(entry)
+    data = card["data"]
+    assert "即将执行工具 平方计算器" in data["summary"]
+    assert '"n"' not in data["summary"] and "参数:" not in data["summary"]
+    assert data["data"]["args_view"] == {"n": 10, "q": "x"}
+    assert data["data"]["args_labels"] == {"n": "待计算平方的整数", "q": "q"}
+
+
+def test_param_prompt_chinese_first():
+    assert InteractiveAgent._param_prompt(
+        {"name": "n", "desc": "待计算平方的整数"}) == "**待计算平方的整数**（`n`）"
+    assert InteractiveAgent._param_prompt({"name": "n"}) == "**n**"
 
 
 @pytest.mark.parametrize("value", [True, False])
