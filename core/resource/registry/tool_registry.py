@@ -78,7 +78,10 @@ def iter_tool_entries() -> list[dict]:
         for e in entries:
             if isinstance(e, dict) and str(e.get("id") or "").strip():
                 merged.setdefault(str(e["id"]).strip(), e)
-    return visible_entries(merged.values(), ToolGovernanceMeta)
+    entries = visible_entries(merged.values(), ToolGovernanceMeta)
+    from core.resource.seed_catalog import merge_seed_tool_entries
+
+    return merge_seed_tool_entries(entries)
 
 
 def find_tool_entry(ref) -> dict | None:
@@ -178,6 +181,11 @@ class ToolRegistry(BaseRegistry):
                 logger.debug("_read 捕获异常", exc_info=True)
                 continue
         data = visible_entries(merged.values(), ToolGovernanceMeta)
+        # 懒播种：未材料化的出厂工具虚拟条目（source="seed"）也参与统一读视图，
+        # 使交互 Agent / 平台工具 / 发现器 / cron 等所有 ToolRegistry 消费方可见。
+        from core.resource.seed_catalog import merge_seed_tool_entries
+
+        data = merge_seed_tool_entries(data)
         usage = self._read_usage()
         for e in data:
             if e["id"] in usage:
@@ -245,10 +253,16 @@ class ToolRegistry(BaseRegistry):
         return None
 
     def read_def_text(self, tool_id: str, suffix: str = ".md") -> tuple[str, bool]:
-        """读取工具定义文件内容，返回 (内容, 是否存在)。"""
+        """读取工具定义文件内容，返回 (内容, 是否存在)。
+
+        运行期根找不到时只读回退出厂种子；find_def_file 保持只返回运行期根，
+        避免写路径（_def_text_write_path）误指向 git 种子目录。
+        """
         p = self.find_def_file(tool_id, suffix)
         if p is None:
-            return "", False
+            from core.resource.seed_catalog import seed_def_text
+
+            return seed_def_text(tool_id, suffix)
         try:
             return p.read_text(encoding="utf-8"), True
         except Exception:
@@ -256,10 +270,12 @@ class ToolRegistry(BaseRegistry):
             return "", False
 
     def read_code_text(self, tool_id: str) -> str:
-        """读取工具实现代码（tool.py）；内置 / 私有均支持。"""
+        """读取工具实现代码（tool.py）；内置 / 私有均支持，未材料化时只读回退出厂种子。"""
         d = self.find_impl_dir(tool_id)
         if d is None:
-            return ""
+            from core.resource.seed_catalog import seed_code_text
+
+            return seed_code_text(tool_id)
         try:
             return (d / "tool.py").read_text(encoding="utf-8")
         except Exception:
@@ -363,6 +379,13 @@ class ToolRegistry(BaseRegistry):
                 next_data = [e for e in data if isinstance(e, dict) and e.get("id") != tool_id]
                 if len(next_data) != len(data):
                     _write_json(rf, next_data)
+        # 删除系统层/全部层时若 id 同时存在于出厂种子包，写入隐藏标记以免
+        # 合并读视图把已删除工具当成未材料化出厂工具“复活”。
+        if scope != "private":
+            from core.resource.seed_catalog import hide_seed_tool, is_seed_tool_id
+
+            if is_seed_tool_id(tool_id):
+                hide_seed_tool(tool_id)
 
     async def get(self, tool_id: str) -> dict | None:
         for e in self._read():
@@ -407,6 +430,15 @@ class ToolRegistry(BaseRegistry):
                 entry = next((e for e in self._read() if e["id"] == tool_id), None)
                 if entry is None:
                     return
+                if entry.get("source") == "seed":
+                    # 未材料化的出厂工具先落到运行期根，避免把 source="seed"
+                    # 的空壳行写进私有 registry 导致实现目录不存在。
+                    from core.resource.seed_catalog import ensure_materialized
+
+                    ensure_materialized(tool_id)
+                    entry = next((e for e in self._read() if e["id"] == tool_id), None)
+                    if entry is None:
+                        return
                 entry.pop("source", None)
                 data.append(entry)
             impl_dir = self._get_impl_dir() / tool_id

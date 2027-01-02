@@ -1,6 +1,7 @@
 """打包脚本纯函数单测：分层规则、覆盖表、manifest、脚本权限位、源码裁剪。"""
 
 import zipfile
+from pathlib import Path
 
 from scripts import pack_policy, pack_release
 
@@ -187,3 +188,63 @@ def test_stage_project_prunes_dev_and_runtime_files(tmp_path):
     assert not (out / "tests").exists()
     assert not (out / "scripts" / "e2e").exists()
     assert (out / "scripts" / "serve.py").is_file()
+
+
+def test_requirement_option_lines_extracts_index_options_only():
+    text = (
+        "# comment\n"
+        "--extra-index-url https://download.pytorch.org/whl/cpu\n"
+        "\n"
+        "torch==2.14.1+cpu\n"
+        "--find-links ./wheelhouse\n"
+    )
+    assert pack_release.requirement_option_lines(text) == [
+        "--extra-index-url https://download.pytorch.org/whl/cpu",
+        "--find-links ./wheelhouse",
+    ]
+
+
+def test_resolve_requirements_injects_options_only_for_online_download(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    req_text = (
+        "# torch cpu\n"
+        "--extra-index-url https://download.pytorch.org/whl/cpu\n"
+        "torch==2.14.1+cpu\n"
+    )
+    monkeypatch.setattr(pack_release, "_uv_compile_pins",
+                        lambda *a, **k: "torch==2.14.1+cpu\n")
+    seen_cmd = []
+    seen_req_text = []
+
+    class R:
+        def __init__(self, rc):
+            self.returncode = rc
+            self.stdout = ""
+            self.stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen_cmd.append(list(cmd))
+        req_file = Path(cmd[cmd.index("-r") + 1])
+        seen_req_text.append(req_file.read_text(encoding="utf-8"))
+        dest = Path(cmd[cmd.index("-d") + 1])
+        if "--no-index" in cmd:
+            return R(1)  # 离线缓存未命中 → 走在线分支
+        (dest / "torch-2.14.1+cpu-cp312-cp312-manylinux_2_28_x86_64.whl").write_bytes(b"whl")
+        return R(0)
+
+    monkeypatch.setattr(pack_release.subprocess, "run", fake_run)
+    wheels = pack_release.resolve_requirements_text(
+        req_text, pack_release.TARGETS["linux-x86_64"], "linux-x86_64", cache, "tool torch-demo"
+    )
+    assert wheels == ["torch-2.14.1+cpu-cp312-cp312-manylinux_2_28_x86_64.whl"]
+    assert len(seen_cmd) == 2
+    assert "--no-index" in seen_cmd[0]
+    assert "--no-index" not in seen_cmd[1]
+    assert "--extra-index-url" not in seen_req_text[0]
+    assert "torch==2.14.1+cpu" in seen_req_text[0]
+    assert "--extra-index-url https://download.pytorch.org/whl/cpu" in seen_req_text[1]
+    assert "torch==2.14.1+cpu" in seen_req_text[1]
+    # 解析缓存为 uv3 版本键（避免旧缓存掩盖新选项注入逻辑）
+    cached = list((cache / "resolved").glob("*.json"))
+    assert len(cached) == 1
+    assert cached[0].name.startswith(pack_release.sha256_text("uv3|linux-x86_64\n" + req_text))

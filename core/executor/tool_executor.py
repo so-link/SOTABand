@@ -640,7 +640,7 @@ class ToolExecutor:
         else:
             cls._resolve_file_params(params)
         project_root = str(cls._project_root())
-        impl_dir = cls._resolve_impl_dir(tool_id)
+        impl_dir = await asyncio.to_thread(cls._resolve_impl_dir, tool_id)
         python_exe = cls._get_python_exe(tool_id)
 
         # 是否按 tool_id 从注册目录加载代码（vs 调用方直传 code 的调试路径）。

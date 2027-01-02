@@ -570,6 +570,22 @@ def ensure_packer_uv(cache_root: Path) -> Path:
     return dest
 
 
+def requirement_option_lines(text: str) -> list[str]:
+    """提取 requirements 中的 pip 索引/源选项行（--extra-index-url 等）。
+
+    uv compile 求解时会读取这些选项，但锁定输出默认不含选项行；下载阶段需原样
+    带回（仅在线下载分支），否则 torch==...+cpu 等本地版本在默认索引找不到。
+    """
+    opts: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("-"):
+            opts.append(line)
+    return opts
+
+
 def _uv_compile_pins(text: str, target: dict, cache_root: Path, label: str) -> str:
     """用 uv 按目标平台/版本求解依赖（正确处理目标平台的环境 marker）。"""
     uv = ensure_packer_uv(cache_root)
@@ -611,7 +627,7 @@ def resolve_requirements_text(text: str, target: dict, target_name: str,
     resolved_dir = cache_root / "resolved"
     wheels_dir.mkdir(parents=True, exist_ok=True)
     resolved_dir.mkdir(parents=True, exist_ok=True)
-    key = sha256_text("uv2|" + target_name + "\n" + text)
+    key = sha256_text("uv3|" + target_name + "\n" + text)
     cache_file = resolved_dir / f"{key}.json"
 
     if cache_file.is_file():
@@ -626,30 +642,34 @@ def resolve_requirements_text(text: str, target: dict, target_name: str,
     if not locked_text.strip():
         cache_file.write_text(json.dumps({"wheels": []}, ensure_ascii=False), encoding="utf-8")
         return []
+    option_lines = requirement_option_lines(text)
+    online_locked = "".join(f"{ln}\n" for ln in option_lines) + locked_text
 
     with tempfile.TemporaryDirectory(dir=str(cache_root), prefix="req-") as td:
         tmp = Path(td)
-        req_file = tmp / "locked.txt"
-        req_file.write_text(locked_text, encoding="utf-8")
+        offline_req = tmp / "locked.offline.txt"
+        offline_req.write_text(locked_text, encoding="utf-8")
+        online_req = tmp / "locked.online.txt"
+        online_req.write_text(online_locked, encoding="utf-8")
         dest = tmp / "downloads"
         dest.mkdir()
         base = _pip_download_base(target)
         # 1) 先尝试完全离线地从既有缓存解析（改 requirements 后仅新增包时才走网络）
         offline_cmd = base + ["--no-index", "--find-links", str(wheels_dir),
-                              "--no-deps", "-r", str(req_file), "-d", str(dest)]
+                              "--no-deps", "-r", str(offline_req), "-d", str(dest)]
         r = subprocess.run(offline_cmd, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", check=False)
         if r.returncode != 0:
             for p in dest.iterdir():
                 if p.is_file():
                     p.unlink()
-            online_cmd = base + ["--no-deps", "-r", str(req_file), "-d", str(dest)]
+            online_cmd = base + ["--no-deps", "-r", str(online_req), "-d", str(dest)]
             print(f"  [resolve] {label} ...", flush=True)
             r = subprocess.run(online_cmd, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", check=False)
             if r.returncode != 0:
                 tail = (r.stderr or r.stdout or "").strip()[-1200:]
-                raise RuntimeError(f"依赖下载失败（{label}）:\n{tail}\n锁定依赖:\n{locked_text[-800:]}")
+                raise RuntimeError(f"依赖下载失败（{label}）:\n{tail}\n锁定依赖:\n{online_locked[-800:]}")
 
         names: list[str] = []
         for p in sorted(dest.iterdir()):

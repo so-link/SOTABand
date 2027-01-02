@@ -17,14 +17,14 @@ python scripts/serve.py setup
 
 1. 创建 `venv/`，装后端依赖（`uv pip install -e '.[dev]'`；发布包内为 `-e .`）
 2. 构建前端（`frontend/dist` 已存在时跳过，不要求 Node）
-3. **默认最小运行态**：不全量播种出厂资源、不全量预装工具依赖、不建 YOLO 环境。工具仓库展示出厂工具目录，用户真正「添加到工具空间」时才把该工具材料化到系统根并按其 `requirements.txt` 安装依赖（离线时从本地 wheelhouse 安装）。
+3. **默认最小运行态**：不全量播种出厂资源、不全量预装工具依赖、不建 YOLO 环境。工具仓库与各工具发现入口（`ToolRegistry._read()` 统一合并，含交互 Agent 仓库候选）都会展示出厂工具目录；用户添加工具到工具空间（或查看详情/导入执行等按 id 操作）时才把该工具材料化到系统根。依赖检查与安装由仓库页「添加到工具空间」的 `check-deps → install-deps` 弹窗或执行前流程触发（对话卡直接添加暂不自动检查依赖），离线时从本地 wheelhouse 安装。
 4. 需要旧版全量行为时显式加开关：
 
 ```bash
 python scripts/serve.py setup --seed-all --install-all-tools --with-yolo
 ```
 
-全部步骤幂等，重复执行只会补缺。`dev` / `start` / `foreground` 也走同一套准备步骤（`start` 后台常驻、`foreground` 前台、`dev` 带 Vite 热更新；`start.sh` 与 `serve.py status/stop/restart` 见 `docs/release.md`）。
+全部步骤幂等，重复执行只会补缺。`dev` / `start` / `foreground` 也走同一套准备步骤（`start` 后台常驻、`foreground` 前台、`dev` 带 Vite 热更新；`start.sh` 与 `serve.py status/stop/restart` 见 `docs/release.md`）。**CLI 变更**：旧版 `serve.py start` 为前台阻塞运行，现改为后台常驻并返回；需要前台阻塞语义（旧脚本/systemd 单元）请改用 `serve.py foreground`。
 
 旧版全量实测规模（53 个工具、GPU 版 YOLO，仅作参考）：
 
@@ -43,8 +43,8 @@ python scripts/serve.py setup --seed-all --install-all-tools --with-yolo
 | ② 登记 | `resources/tools/registry.json` + `definitions/<id>.md` | git |
 | ③ 出厂目录 | `resources/`（只读展示 `source="seed"`） | 自动 |
 | ④ 懒材料化 | `SB-USER/100/tools/`（单条复制） | `POST /api/tool/workspace` / `check-deps` / `install-deps` / 执行时 |
-| ⑤ 运行期读 | `ToolRegistry._read()` 合并 `[私有根, 系统根]`，同 id 私有优先 | 自动 |
-| ⑥ 全量列表 | `GET /api/tool/list` = 运行期条目 + 未材料化的出厂工具 | 自动 |
+| ⑤ 运行期读 | `ToolRegistry._read()` 合并 `[私有根, 系统根]` 与未材料化出厂条目（`source="seed"`），同 id 运行期优先 | 自动 |
+| ⑥ 全量列表/发现 | `GET /api/tool/list`、发现器、交互 Agent/平台工具等所有 `ToolRegistry` 读入口 = 运行期条目 + 未材料化出厂工具 | 自动 |
 | ⑦ 工具空间 | `USER_HOME/workspace_tools.json`，`GET/POST/DELETE /api/tool/workspace` | **用户手动添加** |
 | （可选）全量播种 | `SB-USER/100/`（工具/Agent/数据集/模型全部） | `python scripts/seed_system_resources.py` 或 `serve.py --seed-all` |
 

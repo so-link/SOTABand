@@ -63,6 +63,7 @@ export function RepositoryView() {
     done: boolean
     error: string
   } | null>(null)
+  const [importMsg, setImportMsg] = useState<{ ok: boolean; text: string } | null>(null)
 
   const handleDelete = async (tool: RepositoryTool) => {
     // 删除按命中的层生效：内置删内置登记、个人版删个人版，互不牵连；
@@ -86,8 +87,17 @@ export function RepositoryView() {
         const { useWorkspaceToolStore } = await import('@/stores/workspace-tool-store')
         useWorkspaceToolStore.getState().removeTool(tool.id)
         fetchTools()
+      } else {
+        let detail = ''
+        try {
+          const data = await res.json()
+          detail = typeof data?.detail === 'string' ? data.detail : ''
+        } catch { /* ignore */ }
+        setImportMsg({ ok: false, text: `删除失败：${detail || `HTTP ${res.status}`}` })
       }
-    } catch { /* ignore */ }
+    } catch (e) {
+      setImportMsg({ ok: false, text: `删除请求失败：${String(e)}` })
+    }
   }
 
   // ── 依赖检查弹窗 ──────────────────────────────────────────
@@ -152,7 +162,6 @@ export function RepositoryView() {
 
   // ── 导入 zip 工具包 ────────────────────────────────────────
   const [importing, setImporting] = useState(false)
-  const [importMsg, setImportMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const importInputRef = useRef<HTMLInputElement>(null)
 
   const handleImportFile = async (file: File) => {

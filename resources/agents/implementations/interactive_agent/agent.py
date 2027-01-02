@@ -1868,7 +1868,10 @@ class InteractiveAgent(BaseAgent):
                 outside = [t for t in active if t.get("id") not in ws_set]
                 active = [t for t in active if t.get("id") in ws_set]
             else:
-                outside = []
+                # 工具空间为空时把所有可用工具都视为“仓库候选”，否则最小运行态下
+                # 出厂工具既不在 active 也不在 outside，聊天里永远看不到也推荐不了
+                outside = active
+                active = []
         except Exception:
             return [], None, []
 

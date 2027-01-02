@@ -943,9 +943,9 @@
       ]
     },
     "GET /{full_path}": {
-      "mode": "uncovered",
+      "mode": "excluded",
       "spec": "",
-      "reason": "",
+      "reason": "后端 SPA 静态回退；E2E 前端走 Vite dev 不经过后端静态托管，逻辑由 tests/unit/test_static_frontend.py 覆盖",
       "method": "GET",
       "path": "/{full_path}",
       "tags": []

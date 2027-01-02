@@ -111,8 +111,36 @@ def entry_files(entry: dict, space: str, seed_root: Path | None = None) -> list[
     return out
 
 
-def list_seed_tool_entries() -> list[dict]:
-    """出厂工具目录（只读）：未材料化的工具虚拟条目，source="seed"。"""
+def _seed_hidden_file() -> Path:
+    return paths.system_space_dir("tools") / "seed_hidden.json"
+
+
+def hidden_seed_ids() -> set[str]:
+    """被系统身份显式删除/隐藏的出厂工具 id（避免删除后从出厂目录复活）。"""
+    p = _seed_hidden_file()
+    if not p.is_file():
+        return set()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    return {str(x) for x in data if isinstance(x, str)} if isinstance(data, list) else set()
+
+
+def hide_seed_tool(tool_id: str) -> None:
+    """把出厂工具 id 写入隐藏清单（仅影响出厂目录合并展示，不动 git 种子包）。"""
+    if not tool_id:
+        return
+    p = _seed_hidden_file()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        ids = hidden_seed_ids() | {tool_id}
+        write_json_atomic(p, sorted(ids))
+    except OSError:
+        logger.debug("hide_seed_tool 写入失败", exc_info=True)
+
+
+def _all_seed_tool_entries() -> list[dict]:
     raw = load_registry(SEED_ROOT / "tools" / "registry.json")
     items: list[dict] = []
     for e in raw:
@@ -133,11 +161,67 @@ def list_seed_tool_entries() -> list[dict]:
     return items
 
 
-def find_seed_entry(tool_id: str) -> dict | None:
-    for e in list_seed_tool_entries():
+def list_seed_tool_entries(*, include_hidden: bool = False) -> list[dict]:
+    """出厂工具目录（只读）：未材料化的工具虚拟条目，source="seed"。"""
+    items = _all_seed_tool_entries()
+    if include_hidden or is_onboard_mode():
+        return items
+    hidden = hidden_seed_ids()
+    if not hidden:
+        return items
+    return [e for e in items if e["id"] not in hidden]
+
+
+def is_seed_tool_id(tool_id: str) -> bool:
+    """该 id 是否存在于出厂种子 registry（忽略隐藏标记）。"""
+    return any(e["id"] == tool_id for e in _all_seed_tool_entries())
+
+
+def find_seed_entry(tool_id: str, *, include_hidden: bool = False) -> dict | None:
+    for e in list_seed_tool_entries(include_hidden=include_hidden):
         if e["id"] == tool_id:
             return e
     return None
+
+
+def seed_def_file(tool_id: str, suffix: str = ".md") -> Path | None:
+    """定位出厂种子的定义文件（只读；不参与写路径解析）。"""
+    if is_onboard_mode() or not paths.is_valid_resource_id(tool_id):
+        return None
+    if not is_seed_tool_id(tool_id):
+        return None
+    p = SEED_ROOT / "tools" / "definitions" / f"{tool_id}{suffix}"
+    return p if p.exists() else None
+
+
+def seed_impl_dir(tool_id: str) -> Path | None:
+    """定位出厂种子的实现目录（只读；不参与写路径解析）。"""
+    if is_onboard_mode() or not paths.is_valid_resource_id(tool_id):
+        return None
+    d = SEED_ROOT / "tools" / "implementations" / tool_id
+    if (d / "tool.py").exists():
+        return d
+    return None
+
+
+def seed_def_text(tool_id: str, suffix: str = ".md") -> tuple[str, bool]:
+    p = seed_def_file(tool_id, suffix)
+    if p is None:
+        return "", False
+    try:
+        return p.read_text(encoding="utf-8"), True
+    except OSError:
+        return "", False
+
+
+def seed_code_text(tool_id: str) -> str:
+    d = seed_impl_dir(tool_id)
+    if d is None:
+        return ""
+    try:
+        return (d / "tool.py").read_text(encoding="utf-8")
+    except OSError:
+        return ""
 
 
 def merge_seed_tool_entries(runtime_entries: list[dict]) -> list[dict]:

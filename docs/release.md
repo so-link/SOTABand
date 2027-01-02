@@ -67,6 +67,7 @@ cd sotaband-<version>-linux-x86_64
 - 可选重依赖卷：把 `packs/<name>` 目录拷到目标包 `runtime/wheelhouse/packs/<name>` 下即可自动被识别（连通/离线安装工具依赖时生效）。
 - 幂等：重复 `./start.sh` 若服务已健康运行只打印地址并退出 0；bootstrap 的 venv/依赖/`.env`/目录均按存在性/指纹跳过；锁文件串行化避免并发重复启动；端口被其他进程占用时明确报错不误杀。
 - 开机自启不在脚本内；可用 systemd（示例：`ExecStart=<pkg>/start.sh foreground`、`Restart=on-failure`）。
+- CLI 变更说明：`scripts/serve.py start` 已改为后台常驻并返回；依赖旧版前台阻塞行为的部署脚本/systemd 单元请改用 `foreground`（发布包 `start.sh foreground` 等同）。
 
 ## 升级
 

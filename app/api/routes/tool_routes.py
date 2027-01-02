@@ -56,6 +56,12 @@ from core.resource.spec_outline import (
     update_table_cell,
 )
 
+
+async def _materialize_tool(tool_id: str) -> None:
+    """按需材料化出厂工具（复制/加锁放到工作线程，避免阻塞事件循环）。"""
+    await _asyncio.to_thread(ensure_materialized, tool_id)
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -1805,7 +1811,7 @@ async def check_deps(tool_id: str):
     否则工具加进来后第一次调用才报 ModuleNotFoundError，用户看到的是
     「Missing module: xxx」，无从下手。
     """
-    ensure_materialized(tool_id)
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -1872,7 +1878,7 @@ async def install_deps(tool_id: str, req: dict):
     deps = req.get("dependencies", [])
     if not deps:
         raise HTTPException(400, "dependencies 不能为空")
-    ensure_materialized(tool_id)
+    await _materialize_tool(tool_id)
     result = await builder.install_deps(tool_id, deps)
     return result
 
@@ -2229,7 +2235,7 @@ async def get_workspace():
 @router.post("/workspace")
 async def add_workspace_tool(item: WorkspaceToolItem):
     # 出厂工具在真正加入工具空间时才材料化到运行期根（懒播种）
-    ensure_materialized(item.id)
+    await _materialize_tool(item.id)
     with _WORKSPACE_LOCK:
         items = _read_workspace_locked()
         if not any(t.get("id") == item.id for t in items):
@@ -2294,6 +2300,7 @@ async def repository():
 @router.post("/{tool_id}/tags")
 async def update_tool_tags(tool_id: str, req: dict):
     """更新工具标签"""
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -2310,7 +2317,7 @@ async def update_tool_tags(tool_id: str, req: dict):
 
 @router.get("/{tool_id}")
 async def get_tool(tool_id: str):
-    ensure_materialized(tool_id)
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry: raise HTTPException(404, f"Tool '{tool_id}' not found")
     # 公共层工具（SB-USER/100/）与私有工具（用户家目录）的内容都要能读到，
@@ -2346,6 +2353,7 @@ async def get_spec_outline(tool_id: str, req: SpecOutlineRequest):
     概览与摘要本身不依赖注册信息——给了 spec_md 就能解析，
     因此新建工具流程同样可用，不必先注册。
     """
+    await _materialize_tool(tool_id)
     spec_md = req.spec_md
     is_draft = tool_id in ("", "_draft_", "draft", "@new")
     if not spec_md.strip() and not is_draft:
@@ -2646,6 +2654,7 @@ async def update_table_cell_api(tool_id: str, req: UpdateTableCellRequest):
     若需**语义层面**的修改（如"补充说明小于 1 时怎么处理"），
     应改用 refine-spec-node。
     """
+    await _materialize_tool(tool_id)
     spec_md = req.spec_md
     is_draft = tool_id in ("", "_draft_", "draft", "@new")
     if not spec_md.strip() and not is_draft:
@@ -2692,6 +2701,7 @@ async def get_spec_table(tool_id: str, req: SpecOutlineRequest):
 
     返回表头、各行数据、对齐方式；无表格时返回 has_table=False。
     """
+    await _materialize_tool(tool_id)
     spec_md = req.spec_md
     is_draft = tool_id in ("", "_draft_", "draft", "@new")
     if not spec_md.strip() and not is_draft:
@@ -2751,6 +2761,7 @@ async def refine_spec_node(tool_id: str, req: RefineSpecNodeRequest):
     同样支持占位 tool_id（`_draft_`）：新建工具未注册时也能精化，
     只是 save 必须为 False（无注册项可写）。
     """
+    await _materialize_tool(tool_id)
     spec_md = req.spec_md
     is_draft = tool_id in ("", "_draft_", "draft", "@new")
     if not spec_md.strip() and not is_draft:
@@ -2955,6 +2966,7 @@ def _detect_overflow(new_md: str, outline, node_id: str) -> str | None:
 @router.post("/{tool_id}/modify-code")
 async def modify_code(tool_id: str, req: "ModifyCodeRequest"):
     """AI 修改工具代码（SSE 流式：delta 逐 token 推送，done 返回清理后的完整代码）。"""
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry: raise HTTPException(404, f"Tool '{tool_id}' not found")
     current_code = req.current_code or ""
@@ -3013,6 +3025,7 @@ Modified code:"""
 @router.post("/{tool_id}/modify-and-debug")
 async def modify_and_debug(tool_id: str, req: "ModifyAndDebugRequest"):
     """AI 辅助修改 + 自动调试（SSE 流式）"""
+    await _materialize_tool(tool_id)
     from sse_starlette.sse import EventSourceResponse
 
     from config.settings import get_debug_max_rounds
@@ -3376,6 +3389,7 @@ async def refine_spec_node_stream(tool_id: str, req: RefineSpecNodeRequest):
     - done  : 完成，data 含完整结果（与 refine-spec-node 响应一致）
     - error : 失败
     """
+    await _materialize_tool(tool_id)
     spec_md = req.spec_md
     is_draft = tool_id in ("", "_draft_", "draft", "@new")
     if not spec_md.strip() and not is_draft:
@@ -3554,6 +3568,7 @@ async def refine_spec_chat(tool_id: str, req: RefineSpecChatRequest, request: Re
     用于「整体改成表格输出」「默认值统一改成 4」这类跨段落纠偏。不落盘，
     保存仍由 Step 2 的「保存文档」按钮负责。
     """
+    await _materialize_tool(tool_id)
     spec_md = req.spec_md
     is_draft = tool_id in ("", "_draft_", "draft", "@new")
     if not spec_md.strip() and not is_draft:
@@ -3652,6 +3667,7 @@ async def refine_spec_chat(tool_id: str, req: RefineSpecChatRequest, request: Re
 @router.post("/{tool_id}/save-code")
 async def save_code(tool_id: str, req: dict):
     """保存工具代码到文件系统"""
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry: raise HTTPException(404, f"Tool '{tool_id}' not found")
     # 就地写回命中的层：内置版本仅超级管理员可改，普通用户先 fork
@@ -3720,6 +3736,7 @@ def _version_diff(store, code: str, seq: int) -> str:
 @router.get("/{tool_id}/business-flow")
 async def tool_business_flow(tool_id: str):
     """业务流程图：规范执行流程 + 错误处理 + 代码里的工具/API 调用。"""
+    await _materialize_tool(tool_id)
     if not await registry.get(tool_id):
         raise HTTPException(404, f"Tool '{tool_id}' not found")
     from core.resource.business_flow import business_flow_cached
@@ -3731,6 +3748,7 @@ async def tool_business_flow(tool_id: str):
 @router.get("/{tool_id}/flowchart")
 async def tool_flowchart(tool_id: str):
     """代码预览旁的流程图（AST 调用图）；失败时返回 available=False。"""
+    await _materialize_tool(tool_id)
     if not await registry.get(tool_id):
         raise HTTPException(404, f"Tool '{tool_id}' not found")
     from core.resource.flowchart import flowchart_for
@@ -3741,6 +3759,7 @@ async def tool_flowchart(tool_id: str):
 @router.get("/{tool_id}/versions")
 async def list_tool_versions(tool_id: str):
     """列出工具代码的历史版本（按 seq 升序）。"""
+    await _materialize_tool(tool_id)
     if not await registry.get(tool_id):
         raise HTTPException(404, f"Tool '{tool_id}' not found")
     return {"versions": _version_store(tool_id).list_versions()}
@@ -3749,6 +3768,7 @@ async def list_tool_versions(tool_id: str):
 @router.get("/{tool_id}/versions/{seq}")
 async def get_tool_version(tool_id: str, seq: int):
     """读取某个历史版本的代码，并返回与当前代码的 unified diff。"""
+    await _materialize_tool(tool_id)
     if not await registry.get(tool_id):
         raise HTTPException(404, f"Tool '{tool_id}' not found")
     store = _version_store(tool_id)
@@ -3762,6 +3782,7 @@ async def get_tool_version(tool_id: str, seq: int):
 @router.post("/{tool_id}/versions/{seq}/rollback")
 async def rollback_tool_version(tool_id: str, seq: int):
     """回滚到指定版本：先快照当前代码，再写回目标版本。"""
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -3800,6 +3821,7 @@ async def rollback_tool_version(tool_id: str, seq: int):
 @router.post("/{tool_id}/versions/{seq}/pin")
 async def pin_tool_version(tool_id: str, seq: int, req: dict):
     """标记/取消标记版本；pinned 版本不会被保留策略淘汰。"""
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -3827,6 +3849,7 @@ class SaveSpecRequest(BaseModel):
 @router.post("/{tool_id}/save-spec")
 async def save_spec(tool_id: str, req: SaveSpecRequest):
     """保存规范。空文档只接受显式治理更新，正文与文件保持不变。"""
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -3881,6 +3904,7 @@ async def save_step1(tool_id: str, req: SaveStep1Request):
     这里给出独立落盘通道：写 definitions/<id>-demand.md 与
     definitions/<id>-reference.md，与详情接口读取的文件一致。
     """
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -3908,6 +3932,7 @@ async def save_step1(tool_id: str, req: SaveStep1Request):
 @router.get("/{tool_id}/fork-status")
 async def get_fork_status(tool_id: str):
     """fork 状态：是否已复制为副本、内置是否存在、上游（内置）是否有更新。"""
+    await _materialize_tool(tool_id)
     from core.resource import fork as _fork
 
     entry = await registry.get(tool_id)
@@ -3952,6 +3977,7 @@ async def get_fork_status(tool_id: str):
 @router.post("/{tool_id}/fork")
 async def fork_tool(tool_id: str):
     """把内置工具复制为当前用户的私有副本（已存在则按当前内置重新复制）。"""
+    await _materialize_tool(tool_id)
     from core.resource import fork as _fork
 
     entry = await registry.get(tool_id)
@@ -3991,6 +4017,7 @@ class ForkSyncRequest(BaseModel):
 @router.get("/{tool_id}/fork-diff")
 async def tool_fork_diff(tool_id: str):
     """上游 vs 本地副本的三方差异（按文件，含 unified diff）。"""
+    await _materialize_tool(tool_id)
     from core.resource import fork as _fork
 
     entry = await registry.get(tool_id)
@@ -4007,6 +4034,7 @@ async def tool_fork_diff(tool_id: str):
 @router.post("/{tool_id}/fork-base")
 async def rebuild_tool_fork_base(tool_id: str):
     """按当前上游重建 fork 基准快照（只写私有根，不覆盖本地文件）。"""
+    await _materialize_tool(tool_id)
     from core.resource import fork as _fork
 
     entry = await registry.get(tool_id)
@@ -4021,6 +4049,7 @@ async def rebuild_tool_fork_base(tool_id: str):
 @router.post("/{tool_id}/fork-sync")
 async def tool_fork_sync(tool_id: str, req: ForkSyncRequest):
     """把上游选中的文件同步到私有副本；本地改动默认受保护。"""
+    await _materialize_tool(tool_id)
     from app.api.deps import ensure_can_touch_builtin
     from core.resource import fork as _fork
 
@@ -4056,6 +4085,7 @@ async def tool_fork_sync(tool_id: str, req: ForkSyncRequest):
 @router.delete("/{tool_id}/fork")
 async def discard_tool_fork(tool_id: str):
     """丢弃私有副本：删除私有文件与私有条目，恢复为直接使用内置版本。"""
+    await _materialize_tool(tool_id)
     from core.resource import fork as _fork
 
     entry = await registry.get(tool_id)
@@ -4089,6 +4119,7 @@ async def sync_spec_from_code(tool_id: str, req: SyncSpecRequest):
     打通「文档 → 代码 → 文档」的双向闭环：AI 生成的文档产出代码，
     使用者手工微调代码后，再由 AI 把改动同步回文档，避免文档与代码脱节。
     """
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -4170,7 +4201,7 @@ async def sync_spec_from_code(tool_id: str, req: SyncSpecRequest):
 
 @router.post("/{tool_id}/execute")
 async def execute_tool(tool_id: str, req: ExecuteToolRequest):
-    ensure_materialized(tool_id)
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry: raise HTTPException(404, f"Tool '{tool_id}' not found")
 
@@ -4199,6 +4230,7 @@ async def delete_tool(tool_id: str):
       删除后合并视图回落到公共原样，公共条目与文件都不动。
     若工具不存在于任何 registry 则返回 404。
     """
+    await _materialize_tool(tool_id)
     entry = await registry.get(tool_id)
     if not entry:
         raise HTTPException(404, f"Tool '{tool_id}' not found")
@@ -4219,6 +4251,7 @@ async def export_tool(tool_id: str):
     来源信息，可在其它环境用「导入工具包」直接还原。直接在内存打包并经浏览器
     下载，不写入服务器磁盘。
     """
+    await _materialize_tool(tool_id)
     import asyncio
 
     from fastapi.responses import Response

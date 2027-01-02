@@ -1,11 +1,12 @@
 """出厂工具目录懒播种（材料化）单测：隔离临时 SB-USER 与临时种子树。"""
 
+import asyncio
 import json
 
 import pytest
 
 from core import user_paths
-from core.resource import paths, seed_catalog
+from core.resource import seed_catalog
 from core.resource.registry.tool_registry import ToolRegistry
 
 
@@ -46,7 +47,6 @@ def isolated(monkeypatch, tmp_path):
 
 
 def test_list_seed_tool_entries(isolated):
-    home, _ = isolated
     entries = seed_catalog.list_seed_tool_entries()
     assert [e["id"] for e in entries] == ["demo-tool"]
     e = entries[0]
@@ -115,3 +115,69 @@ def test_unknown_or_invalid_tool_returns_none(isolated):
     assert seed_catalog.ensure_materialized("no-such-tool") is None
     assert seed_catalog.ensure_materialized("../evil") is None
     assert seed_catalog.ensure_materialized("") is None
+
+def test_registry_read_includes_seed_entries(isolated):
+    from core.resource.registry.tool_registry import iter_tool_entries
+
+    reg = ToolRegistry()
+    entries = asyncio.run(reg.list_all())
+    demo = next(e for e in entries if e["id"] == "demo-tool")
+    assert demo["source"] == "seed" and demo["materialized"] is False
+    assert asyncio.run(reg.get("demo-tool"))["id"] == "demo-tool"
+    assert any(e["id"] == "demo-tool" for e in iter_tool_entries())
+    assert "demo" in reg.read_code_text("demo-tool")
+    text, found = reg.read_def_text("demo-tool")
+    assert found and "# demo" in text
+    # 写路径解析仍只认运行期根，不把 seed 目录当写目标
+    assert reg.find_impl_dir("demo-tool") is None
+    assert reg.find_def_file("demo-tool") is None
+
+
+def test_update_seed_tool_materializes_before_private_fork(isolated):
+    home, _ = isolated
+    reg = ToolRegistry()
+    asyncio.run(reg.update("demo-tool", {"tags": ["updated"]}))
+    # 材料化到系统根
+    assert (home / "100" / "tools" / "implementations" / "demo-tool" / "tool.py").exists()
+    # 私有覆盖条目由运行期条目派生，不带 seed source 空壳
+    priv = json.loads((home / "0" / "tools" / "registry.json").read_text(encoding="utf-8"))
+    row = next(e for e in priv if e["id"] == "demo-tool")
+    assert row["tags"] == ["updated"] and "source" not in row
+    entry = asyncio.run(reg.get("demo-tool"))
+    assert entry["source"] == "private" and entry["tags"] == ["updated"]
+
+
+def test_delete_materialized_seed_hides_from_catalog(isolated):
+    home, _ = isolated
+    reg = ToolRegistry()
+    seed_catalog.ensure_materialized("demo-tool")
+    asyncio.run(reg.unregister("demo-tool", scope="system"))
+    assert "demo-tool" in json.loads(
+        (home / "100" / "tools" / "seed_hidden.json").read_text(encoding="utf-8"))
+    assert asyncio.run(reg.get("demo-tool")) is None
+    assert all(e["id"] != "demo-tool" for e in asyncio.run(reg.list_all()))
+    assert seed_catalog.is_seed_tool_id("demo-tool")
+
+def test_id_read_routes_work_on_unmaterialized_seed(isolated):
+    from app.api.routes import tool_routes as tr
+
+    outline = asyncio.run(tr.get_spec_outline("demo-tool", tr.SpecOutlineRequest()))
+    assert outline["tool_id"] == "demo-tool"
+    versions = asyncio.run(tr.list_tool_versions("demo-tool"))
+    assert "versions" in versions
+    home, _ = isolated
+    assert (home / "100" / "tools" / "implementations" / "demo-tool" / "tool.py").exists()
+
+
+def test_materialize_helper_offloads_to_worker_thread(monkeypatch):
+    import threading
+
+    from app.api.routes import tool_routes as tr
+
+    seen = []
+    monkeypatch.setattr(tr, "ensure_materialized",
+                        lambda tid: seen.append((tid, threading.current_thread().name)))
+    asyncio.run(tr._materialize_tool("demo-tool"))
+    assert len(seen) == 1 and seen[0][0] == "demo-tool"
+    assert seen[0][1] != "MainThread"
+
